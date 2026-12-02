@@ -49,10 +49,17 @@ export function createOptionService(db: AppDatabase, fields: FieldService) {
       requireSelectable(inventoryId, fieldId);
       return db.transaction((transaction) => {
         const options = createOptionRepository(transaction);
+        const position = options.nextPosition(fieldId);
+        if (!Number.isSafeInteger(position)) {
+          throw new DomainError(
+            "invalid_inventory_field_configuration",
+            "The field option order has no remaining positions.",
+          );
+        }
         return options.create({
           fieldId,
           name: data.name,
-          position: options.count(fieldId),
+          position,
         });
       });
     },
