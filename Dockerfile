@@ -24,6 +24,7 @@ FROM backend-dependencies AS backend-build
 COPY package.json /build/package.json
 COPY scripts/generate-app-version.mjs /build/scripts/generate-app-version.mjs
 COPY backend/tsconfig.json ./
+COPY backend/scripts/copy-doc-assets.mjs ./scripts/copy-doc-assets.mjs
 COPY backend/src/ ./src/
 RUN npm run build
 

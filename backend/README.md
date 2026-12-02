@@ -11,7 +11,7 @@ npm ci
 npm run dev
 ```
 
-`better-sqlite3` is a native dependency; its installation script must run. Compiling it from source requires C/C++ build tools and Node headers.
+`better-sqlite3` is a native dependency. The locked package includes prebuilt binaries. Compiling it from source requires C/C++ build tools and Node headers.
 
 For the compiled backend:
 
@@ -20,7 +20,7 @@ npm run build
 npm start
 ```
 
-The default address is `http://127.0.0.1:8000`. `/health` checks readiness. API documentation is served at `/docs`, `/redoc` and `/openapi.json`. Startup applies database migrations.
+The default address is `http://127.0.0.1:8000`. `/health` checks readiness. Offline API documentation is served at `/docs`, `/redoc` and `/openapi.json`. Startup applies database migrations.
 
 Copy `.env.example` to `.env` for local overrides. See [storage and configuration](../docs/storage.md) for environment variables, paths and recovery behavior. Stop the backend before starting another runtime or a manual migration against the same application root.
 

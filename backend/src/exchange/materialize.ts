@@ -73,8 +73,8 @@ export function materializeInventory(
     for (const [index, item] of manifest.items.entries()) {
       const itemId = randomUUID();
       items.set(item.key, itemId);
-      // Reconstruct the archive's explicit newest-first order with fresh distinct timestamps.
-      // Ordinary listing sorts by createdAt; regenerated UUIDs must not change that order.
+      // Imported rows share the default position. Distinct descending creation times
+      // preserve the archive array order even when the source used manual positions.
       transaction
         .insert(inventoryItems)
         .values({
