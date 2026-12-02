@@ -399,3 +399,74 @@ test("limits duration values to non-negative safe integer seconds", async (conte
       .expect(422);
   }
 });
+
+test("reads legacy field and option position ties by ID", async (context) => {
+  const { inventory, services, sqlite, api } = fixture(context);
+  const fields = `/inventories/${inventory.id}/fields`;
+  const condition = services.fields.create(inventory.id, {
+    name: "Condition",
+    field_type: "select",
+    options: [{ name: "Ready" }, { name: "Repair" }, { name: "Spare" }],
+  });
+  const last = services.fields.create(inventory.id, { name: "Last" });
+  const appended = services.fields.create(inventory.id, { name: "Appended" });
+  const options = `${fields}/${condition.id}/options`;
+
+  // Recreate pre-fix ties with IDs in reverse insertion order.
+  const earlierId = "00000000-0000-4000-8000-000000000001";
+  const laterId = "00000000-0000-4000-8000-000000000002";
+  const tieField = sqlite.prepare(
+    "UPDATE inventory_fields SET id = ?, position = 2 WHERE id = ?",
+  );
+  tieField.run(laterId, last.id);
+  tieField.run(earlierId, appended.id);
+  const tieOption = sqlite.prepare(
+    "UPDATE inventory_field_options SET id = ?, position = 2 WHERE id = ?",
+  );
+  tieOption.run(laterId, condition.options[1]!.id);
+  tieOption.run(earlierId, condition.options[2]!.id);
+
+  const fieldList = (await api.get(fields).expect(200)).body;
+  const optionList = (await api.get(options).expect(200)).body;
+  const fieldDetail = (await api.get(`${fields}/${condition.id}`).expect(200))
+    .body;
+  assert.deepEqual(
+    fieldList.map((field: { name: string }) => field.name),
+    ["Condition", "Appended", "Last"],
+  );
+  assert.deepEqual(
+    optionList.map((option: { name: string }) => option.name),
+    ["Ready", "Spare", "Repair"],
+  );
+  assert.deepEqual(fieldList[0].options, optionList);
+  assert.deepEqual(fieldDetail.options, optionList);
+});
+
+test("rejects appending after the largest safe field or option position", async (context) => {
+  const { inventory, services, sqlite, api } = fixture(context);
+  const fields = `/inventories/${inventory.id}/fields`;
+  const condition = services.fields.create(inventory.id, {
+    name: "Condition",
+    field_type: "select",
+    options: [{ name: "Ready" }],
+  });
+  const options = `${fields}/${condition.id}/options`;
+  await api
+    .patch(`${fields}/${condition.id}`)
+    .send({ position: Number.MAX_SAFE_INTEGER })
+    .expect(200);
+  sqlite
+    .prepare("UPDATE inventory_field_options SET position = ? WHERE id = ?")
+    .run(Number.MAX_SAFE_INTEGER, condition.options[0]!.id);
+
+  for (const path of [fields, options]) {
+    const failure = await api.post(path).send({ name: "New" }).expect(422);
+    assert.equal(
+      failure.body.detail.code,
+      "invalid_inventory_field_configuration",
+    );
+    const current = (await api.get(path).expect(200)).body;
+    assert.equal(current.length, 1);
+    assert.equal(current[0].position, Number.MAX_SAFE_INTEGER);
+  }
+});

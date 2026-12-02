@@ -1,11 +1,11 @@
-import { and, asc, count, eq, inArray, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, max } from "drizzle-orm";
 import { inventoryFieldOptions } from "../db/schema.js";
 import type { AppDatabase } from "../db/types.js";
 
 /**
  * Creates a repository for managing inventory field options.
  * @param db - The application's database connection.
- * @returns An object with methods to list, find, count, create, rename, and tombstone options.
+ * @returns An object with methods to list, find, compute the next position, create, rename, and tombstone options.
  */
 export function createOptionRepository(db: AppDatabase) {
   const activeField = (fieldId: string) =>
@@ -21,7 +21,10 @@ export function createOptionRepository(db: AppDatabase) {
         .select()
         .from(inventoryFieldOptions)
         .where(activeField(fieldId))
-        .orderBy(asc(inventoryFieldOptions.position))
+        .orderBy(
+          asc(inventoryFieldOptions.position),
+          asc(inventoryFieldOptions.id),
+        )
         .all(),
     listForFields: (fieldIds: string[]) =>
       fieldIds.length
@@ -34,7 +37,10 @@ export function createOptionRepository(db: AppDatabase) {
                 isNull(inventoryFieldOptions.deletedAt),
               ),
             )
-            .orderBy(asc(inventoryFieldOptions.position))
+            .orderBy(
+              asc(inventoryFieldOptions.position),
+              asc(inventoryFieldOptions.id),
+            )
             .all()
         : [],
     find: (fieldId: string, optionId: string) =>
@@ -43,12 +49,13 @@ export function createOptionRepository(db: AppDatabase) {
         .from(inventoryFieldOptions)
         .where(activeOption(fieldId, optionId))
         .get(),
-    count: (fieldId: string) =>
-      db
-        .select({ count: count() })
+    // Existing positions can have gaps after deletions.
+    nextPosition: (fieldId: string) =>
+      (db
+        .select({ position: max(inventoryFieldOptions.position) })
         .from(inventoryFieldOptions)
         .where(activeField(fieldId))
-        .get()?.count ?? 0,
+        .get()?.position ?? -1) + 1,
     create: (data: typeof inventoryFieldOptions.$inferInsert) =>
       db.insert(inventoryFieldOptions).values(data).returning().get(),
     createInitial(fieldId: string, options: { name: string }[]) {

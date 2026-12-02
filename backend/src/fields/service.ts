@@ -94,6 +94,13 @@ export function createFieldService(
       inventories.get(inventoryId);
       return db.transaction((transaction) => {
         const fields = createFieldRepository(transaction);
+        const position = fields.nextPosition(inventoryId);
+        if (!Number.isSafeInteger(position)) {
+          throw new DomainError(
+            "invalid_inventory_field_configuration",
+            "The inventory field order has no remaining positions.",
+          );
+        }
         const field = fields.create({
           inventoryId,
           name: data.name,
@@ -102,7 +109,7 @@ export function createFieldService(
           isRequired: data.is_required,
           isSortable: data.is_sortable,
           reuseDeletedIds: data.reuse_deleted_ids,
-          position: fields.count(inventoryId),
+          position,
         });
         createOptionRepository(transaction).createInitial(
           field.id,

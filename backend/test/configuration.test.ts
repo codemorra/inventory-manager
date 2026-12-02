@@ -366,7 +366,7 @@ test("field and inventory deletion clears child content and retains tombstones",
 });
 
 // Test suite for verifying the behavior of field positions and validation in direct services.
-test("positions use active counts without renumbering, and direct services apply validation", (context) => {
+test("positions append after the last active entry without renumbering, and direct services apply validation", (context) => {
   const { services, db } = fixture(context);
   const inventory = services.inventories.create({ name: "Synthetic" });
   const fields = ["First", "Middle", "Last"].map((name) =>
@@ -374,10 +374,10 @@ test("positions use active counts without renumbering, and direct services apply
   );
   services.fields.delete(inventory.id, fields[1]!.id);
   const added = services.fields.create(inventory.id, { name: "Added" });
-  assert.equal(added.position, 2);
+  assert.equal(added.position, 3);
   assert.deepEqual(
     services.fields.list(inventory.id).map((field) => field.position),
-    [0, 2, 2],
+    [0, 2, 3],
   );
   const noChange = services.fields.update(inventory.id, added.id, {
     name: null,
@@ -393,12 +393,12 @@ test("positions use active counts without renumbering, and direct services apply
   const option = services.options.create(inventory.id, selection.id, {
     name: "D",
   });
-  assert.equal(option.position, 2);
+  assert.equal(option.position, 3);
   assert.deepEqual(
     services.options
       .list(inventory.id, selection.id)
       .map((option) => option.position),
-    [0, 2, 2],
+    [0, 2, 3],
   );
   assert.throws(
     () => services.inventories.update(inventory.id, { name: 42 }),

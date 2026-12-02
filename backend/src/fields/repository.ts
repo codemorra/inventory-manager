@@ -1,11 +1,11 @@
-import { and, asc, count, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, isNull, max } from "drizzle-orm";
 import { inventoryFields } from "../db/schema.js";
 import type { AppDatabase } from "../db/types.js";
 
 /**
  * Creates a repository for managing inventory fields.
  * @param db - The application's database connection.
- * @returns An object with methods to list, find, count, create, update, and tombstone inventory fields.
+ * @returns An object with methods to list, find, compute the next position, create, update, and tombstone inventory fields.
  */
 export function createFieldRepository(db: AppDatabase) {
   const activeInventory = (inventoryId: string) =>
@@ -21,7 +21,7 @@ export function createFieldRepository(db: AppDatabase) {
         .select()
         .from(inventoryFields)
         .where(activeInventory(inventoryId))
-        .orderBy(asc(inventoryFields.position))
+        .orderBy(asc(inventoryFields.position), asc(inventoryFields.id))
         .all(),
     find: (inventoryId: string, fieldId: string) =>
       db
@@ -29,12 +29,13 @@ export function createFieldRepository(db: AppDatabase) {
         .from(inventoryFields)
         .where(activeField(inventoryId, fieldId))
         .get(),
-    count: (inventoryId: string) =>
-      db
-        .select({ count: count() })
+    // Existing positions can have gaps after deletions.
+    nextPosition: (inventoryId: string) =>
+      (db
+        .select({ position: max(inventoryFields.position) })
         .from(inventoryFields)
         .where(activeInventory(inventoryId))
-        .get()?.count ?? 0,
+        .get()?.position ?? -1) + 1,
     create: (data: typeof inventoryFields.$inferInsert) =>
       db.insert(inventoryFields).values(data).returning().get(),
     update: (
