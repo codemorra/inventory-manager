@@ -11,7 +11,7 @@ npm --prefix frontend ci
 npm --prefix desktop ci
 ```
 
-The root, frontend, backend and desktop packages have separate lockfiles. `better-sqlite3` requires its native installation step; see the [backend README](../backend/README.md).
+The root, frontend, backend and desktop packages have separate lockfiles. The [backend README](../backend/README.md) describes the native SQLite dependency.
 
 Start the backend and frontend in separate terminals:
 
@@ -52,6 +52,26 @@ npm run check
 This runs type checking, linting, tests, builds and `prettier --check .` across the project. Individual stages are available as `npm run typecheck`, `npm run lint`, `npm test`, `npm run build` and `npm run format:check`. Package-specific scripts can be run with `npm --prefix frontend`, `npm --prefix backend` or `npm --prefix desktop`.
 
 Frontend tests use Vitest and Testing Library; backend and desktop unit tests use `node:test`. Tests use synthetic data and temporary storage. HTTP integration tests need local socket access. On Windows, tests that create real file symlinks require a terminal with the appropriate symlink privilege, such as an elevated PowerShell; an ordinary VS Code terminal may fail during fixture creation with `EPERM`. Keep these security checks enabled. Normal application use does not require elevated rights for these test fixtures. Do not point tests or experimental migrations at a real installation.
+
+## Dependency audit
+
+Pull requests audit the root, backend, frontend and desktop lockfiles before
+installing dependencies for the quality checks. Critical reports in any tree
+and high or critical reports in npm's production trees fail the workflow.
+Review the full reports as well. npm classifies Electron as a development
+dependency, although its binary ships in desktop packages. Check Electron,
+the embedded Node runtime and the native SQLite module in the actual artifact.
+
+The remaining `esbuild` report comes from the Drizzle Kit schema tool's
+development server. The project uses the CLI to generate migrations.
+The remaining `minimatch` reports come from Electron packaging, where patterns
+come from build configuration, including a macOS-only transitive dependency.
+The inspected packaging paths do not call `minimatch.escape()` with user input.
+The remaining `tar` reports affect build tooling that processes build
+artifacts, including checksum-pinned tool archives. Use the project's default
+sources for build tooling and keep application backup and archive input on the
+existing ZIP paths. No affected version of these three dependencies is in the
+packaged backend. Reassess the reports as the upstream dependency ranges change.
 
 ## Desktop smoke tests
 

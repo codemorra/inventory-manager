@@ -5,20 +5,20 @@ import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { prepareRuntime } from "./prepare.mjs";
 
-export const nodeVersion = "v24.22.2";
+export const nodeVersion = "v24.23.0";
 
 const distributions = {
   linux: {
     archive: `node-${nodeVersion}-linux-x64.tar.gz`,
     checksum:
-      "361718c444e49af2ca5a110c83ba6a8901143f23ab285ebbef0341f391f482a9",
+      "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a",
     executable: "bin/node",
     npmDirectory: "lib/node_modules/npm",
   },
   win32: {
     archive: `node-${nodeVersion}-win-x64.zip`,
     checksum:
-      "ca1bff5d8ead13c9f2ea404a176db46bd430704d5b5113734049fa365e7799e2",
+      "7f8cb5585b380e593928948c25f94dedea987f5f5a8d51fbbf3b2a1511cc8772",
     executable: "node.exe",
     npmDirectory: "node_modules/npm",
   },

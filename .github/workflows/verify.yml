@@ -14,8 +14,46 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  dependency-audit:
+    name: Audit npm lockfile (${{ matrix.package }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: root
+            directory: .
+          - package: backend
+            directory: backend
+          - package: frontend
+            directory: frontend
+          - package: desktop
+            directory: desktop
+
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Audit all locked dependencies
+        working-directory: ${{ matrix.directory }}
+        run: npm audit --package-lock-only --audit-level=critical
+
+      - name: Audit locked production dependencies
+        if: always()
+        working-directory: ${{ matrix.directory }}
+        run: npm audit --package-lock-only --omit=dev --audit-level=high
+
   verify:
     name: Verify Inventory Manager
+    needs: dependency-audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
