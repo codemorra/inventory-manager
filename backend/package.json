@@ -16,6 +16,7 @@
     "test": "node --import tsx --test test/*.test.ts",
     "prebuild": "node ../scripts/generate-app-version.mjs backend",
     "build": "tsc",
+    "postbuild": "node scripts/copy-doc-assets.mjs",
     "format:check": "prettier --check .",
     "db:generate": "node --env-file-if-exists=.env node_modules/drizzle-kit/bin.cjs generate",
     "db:migrate": "node --env-file-if-exists=.env --import tsx src/db/migrate.ts"

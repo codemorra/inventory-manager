@@ -25,6 +25,8 @@
 !backend/package.json
 !backend/package-lock.json
 !backend/tsconfig.json
+!backend/scripts/
+!backend/scripts/copy-doc-assets.mjs
 !backend/src/
 !backend/src/**
 !backend/drizzle/

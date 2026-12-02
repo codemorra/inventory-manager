@@ -4,7 +4,7 @@ Inventory Manager uses Electron for the window and a separate Node.js process fo
 
 ## Build locally
 
-Install Node.js 24 or later, npm and `tar` capable of extracting the platform's Node archive (`.tar.gz` on Linux, `.zip` on Windows). Internet access is required for dependencies and runtimes.
+Install Node.js 24 or later and npm. The build extracts the Node runtime with `tar` on Linux and PowerShell `Expand-Archive` on Windows. Internet access is required for dependencies and runtimes.
 
 From the repository root, choose one format:
 

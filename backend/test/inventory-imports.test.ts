@@ -296,6 +296,21 @@ test("round-trips all field types, original files, saved history, counters and e
     field_type: "text",
     is_required: true,
   });
+  // Explicitly save the opposite of the default newest-first row order.
+  const manualOrder = sourceRows.toReversed();
+  f.services.items.updateMany(source.id, {
+    expected_configuration_revision: f.services.inventories.get(source.id)
+      .configurationRevision,
+    items: [],
+    order: manualOrder.map((row) => ({
+      item_id: row.id,
+      expected_revision: f.services.items.read(source.id, row.id).revision,
+    })),
+  });
+  assert.deepEqual(
+    f.services.items.list(source.id).map((row) => row.id),
+    manualOrder.map((row) => row.id),
+  );
   const sourceSnapshot = readExportSnapshot(f.db, source.id);
   const before = state(f);
   const exported = await f.services.exports!.create(source.id);

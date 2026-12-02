@@ -76,10 +76,42 @@ test("browser runtime separates API paths, assets and deep links without hiding 
     for (const prefix of ["", "/api"]) {
       const specification = await api.get(`${prefix}/openapi.json`).expect(200);
       assert.deepEqual(specification.body.servers, [{ url: "/api" }]);
-      await api.get(`${prefix}/docs`).expect(200, /url: "\/api\/openapi.json"/);
-      await api
-        .get(`${prefix}/redoc`)
-        .expect(200, /spec-url="\/api\/openapi.json"/);
+      for (const [page, expected] of [
+        [
+          "docs",
+          [
+            "/api/docs-assets/swagger-ui/swagger-ui.css",
+            "/api/docs-assets/swagger-ui/swagger-ui-bundle.js",
+            "/api/docs-assets/swagger-init.js",
+          ],
+        ],
+        [
+          "redoc",
+          ["/api/openapi.json", "/api/docs-assets/redoc/redoc.standalone.js"],
+        ],
+      ] as const) {
+        const document = await api.get(`${prefix}/${page}`).expect(200);
+        assert.match(
+          document.headers["content-security-policy"] ?? "",
+          /connect-src 'self'/,
+        );
+        const resources = Array.from(
+          document.text.matchAll(/(?:src|href|spec-url)="([^"]+)"/g),
+          (match) => match[1]!,
+        );
+        assert.deepEqual(resources, [...expected]);
+        for (const resource of resources) {
+          const asset = await api.get(resource).expect(200);
+          assert.match(
+            asset.headers["content-type"] ?? "",
+            resource.endsWith(".css")
+              ? /text\/css/
+              : resource.endsWith(".js")
+                ? /javascript/
+                : /application\/json/,
+          );
+        }
+      }
     }
   } finally {
     await runtime?.stop();
