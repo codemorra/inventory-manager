@@ -51,3 +51,34 @@ and `frontend`. From the repository root on Linux:
 INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
   npm --prefix frontend run test -- test/local-python.integration.test.ts
 ```
+
+## Desktop test package
+
+From the repository root on AMD64 Linux or Windows, build with Node.js 24 and
+uv 0.13.10 or later. Set `INVENTORY_QUALIFICATION_UV` to select a specific uv
+binary. The build obtains managed CPython 3.14.10 and installs the locked
+`local` extra and `package` group in its staging directory.
+
+```sh
+npm run build:desktop:python-qualification
+node desktop/scripts/smoke-python-qualification.mjs
+```
+
+Copy the entire output directory in
+`dist/python-qualification/inventory-manager-python-qualification`. The app
+starts without installed development runtimes. The frozen CLI is
+`resources/app-runtime/python/inventory-local` (`inventory-local.exe` on
+Windows). Its `--data-root ABSOLUTE_PATH --prepare-example` command creates a
+fresh sample with automatic IDs from the bundled synthetic backup. Open the
+Electron application with `--data-root ABSOLUTE_PATH` to edit the sample.
+The bundled `backup.zip`, `inventory.zip` and `attachment.txt` are under
+`resources/app-runtime/python/_internal/inventory_local/example`.
+
+The desktop parent and frozen backend communicate over inherited private
+streams. The frontend and API use the same bound loopback origin. CI builds
+AMD64 packages on Ubuntu 24.04 and Windows Server 2025 and verifies the Linux
+glibc ABI. The frozen backend uses glibc and `libz.so.1`, provided by
+`libc6` and `zlib1g` in the tested Debian Stable and Ubuntu LTS base images.
+SQLite is bundled with CPython. Manual acceptance covers Arch Linux and
+Windows 11. Debian and Ubuntu desktop testing follows in the later platform
+qualification.

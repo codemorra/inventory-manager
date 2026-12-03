@@ -6,13 +6,16 @@ from secrets import compare_digest
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 
 from .persistence import InventoryStore, LocalError
 from .routes import local_routes
 
 
-def create_app(port: int, state: str, api_token: str | None, root: Path) -> FastAPI:
+def create_app(
+    port: int, state: str, api_token: str | None, root: Path, frontend: Path | None = None,
+) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database."""
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
@@ -64,5 +67,25 @@ def create_app(port: int, state: str, api_token: str | None, root: Path) -> Fast
     @app.get("/api/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "profile": "local", "database": state}
+
+    if frontend is not None:
+        index = frontend / "index.html"
+        if not index.is_file():
+            raise ValueError("The packaged frontend index is missing.")
+        app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
+
+        @app.api_route("/", methods=["GET", "HEAD"])
+        @app.api_route("/settings", methods=["GET", "HEAD"])
+        @app.api_route("/inventories/{inventory_id}/items", methods=["GET", "HEAD"])
+        @app.api_route("/inventories/{inventory_id}/fields", methods=["GET", "HEAD"])
+        def frontend_page() -> FileResponse:
+            return FileResponse(index, headers={
+                "Cache-Control": "no-cache",
+                "Content-Security-Policy": (
+                    "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                    "frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+            })
 
     return app

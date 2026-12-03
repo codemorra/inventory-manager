@@ -1,0 +1,300 @@
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
+import { runApplication } from "./packaged-test-runner.mjs";
+
+const run = promisify(execFile);
+const windows = process.platform === "win32";
+const packagePath = resolve(
+  process.argv[2] ??
+    "dist/python-qualification/inventory-manager-python-qualification",
+);
+const electronName = windows
+  ? "Inventory Manager Python Qualification.exe"
+  : "inventory-manager-python-qualification";
+const backendName = windows ? "inventory-local.exe" : "inventory-local";
+const backendDir = join(packagePath, "resources/app-runtime/python");
+const binary = join(backendDir, backendName);
+const example = join(backendDir, "_internal/inventory_local/example");
+const work = await mkdtemp(join(tmpdir(), "inventory-frozen-qualification-"));
+
+/** Call the frozen CLI with an isolated environment and a bounded runtime. */
+async function frozen(args) {
+  const { stdout } = await run(binary, args, {
+    timeout: 20000,
+    windowsHide: true,
+  });
+  return JSON.parse(stdout);
+}
+
+/** Check a same-origin API read via the bound server address. */
+async function read(origin, path) {
+  const response = await fetch(origin + "/api" + path, {
+    signal: AbortSignal.timeout(3000),
+  });
+  assert.equal(response.status, 200, path);
+  return response.json();
+}
+
+/** Poll renderer or process state within the real package startup deadline. */
+async function until(check, description) {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    if (await check()) return;
+    await delay(100);
+  }
+  throw new Error(description);
+}
+
+/** Read the readiness message from the private stream and bound the wait. */
+async function controlEvent(child) {
+  const messages = createInterface({ input: child.stdout });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  child.stderr.on("data", (chunk) => process.stderr.write(chunk));
+  try {
+    const [line] = await once(messages, "line", { signal: controller.signal });
+    return JSON.parse(line);
+  } finally {
+    clearTimeout(timer);
+    messages.close();
+    child.stdout.resume();
+  }
+}
+
+/** Qualify stoppage by closing the private stream and through real parent loss. */
+async function checkControl(root) {
+  const args = ["--data-root", root, "--desktop-control"];
+  const child = spawn(binary, args, { stdio: "pipe", windowsHide: true });
+  const exited = once(child, "exit", { signal: AbortSignal.timeout(20000) });
+  let origin;
+  try {
+    const ready = await controlEvent(child);
+    assert.equal(ready.event, "ready");
+    origin = `http://127.0.0.1:${ready.port}`;
+    assert.equal((await read(origin, "/health")).database, "initialized");
+    assert.deepEqual(await read(origin, "/inventories"), []);
+    await assert.rejects(run(binary, args, { timeout: 10000 }), (error) => {
+      assert.equal(JSON.parse(error.stdout).event, "failed");
+      assert.match(error.stderr, /already in use/);
+      return true;
+    });
+  } finally {
+    child.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+  }
+
+  const parentScript = `
+    import { spawn } from "node:child_process";
+    const [binary, root] = process.argv.slice(1);
+    const child = spawn(binary, ["--data-root", root, "--desktop-control"], { stdio: "pipe" });
+    child.stdout.pipe(process.stdout);
+    child.stderr.pipe(process.stderr);
+    child.on("exit", code => process.exit(code ?? 1));
+  `;
+  const parent = spawn(
+    process.execPath,
+    ["--input-type=module", "-e", parentScript, binary, root],
+    {
+      stdio: "pipe",
+      windowsHide: true,
+    },
+  );
+  const parentExited = once(parent, "exit", {
+    signal: AbortSignal.timeout(20000),
+  });
+  try {
+    const message = await controlEvent(parent);
+    assert.equal(message.event, "ready");
+    origin = `http://127.0.0.1:${message.port}`;
+    assert.equal((await read(origin, "/health")).database, "existing");
+  } finally {
+    parent.kill("SIGKILL");
+    await parentExited;
+  }
+  await until(async () => {
+    try {
+      await read(origin, "/health");
+      return false;
+    } catch (error) {
+      if (
+        error.cause?.code !== "ECONNREFUSED" &&
+        error.cause?.code !== "ECONNRESET"
+      )
+        throw error;
+      return true;
+    }
+  }, "The packaged Python process survived losing its parent.");
+}
+
+/** Save a draft through the real packaged React controls in the Electron renderer. */
+async function editTable(origin, renderer, inventoryId) {
+  await renderer.navigate(`${origin}/inventories/${inventoryId}/items`);
+  const edit =
+    'button:is([aria-label="Edit table"], [aria-label="Tabelle bearbeiten"])';
+  const label = 'textarea[aria-label="Label"]';
+  const attach = 'input[type="file"][aria-label="Files"]';
+  await until(
+    () =>
+      renderer.evaluate(`!!document.querySelector(${JSON.stringify(edit)})`),
+    "The table editor did not appear.",
+  );
+  assert.equal(
+    await renderer.evaluate(
+      `document.querySelector(${JSON.stringify(edit)}).click(); true`,
+    ),
+    true,
+  );
+  await until(
+    () =>
+      renderer.evaluate(
+        `document.querySelectorAll(${JSON.stringify(label)}).length === 2`,
+      ),
+    "The old rows did not load for editing.",
+  );
+  await renderer.evaluate(
+    `[...document.querySelectorAll("button")].find(button => /^(Add row|Zeile hinzufügen)$/.test(button.textContent.trim())).click()`,
+  );
+  await until(
+    () =>
+      renderer.evaluate(
+        `document.querySelectorAll(${JSON.stringify(label)}).length === 3`,
+      ),
+    "The editor did not add the new row.",
+  );
+  await renderer.evaluate(`(() => {
+    const labels = document.querySelectorAll(${JSON.stringify(label)});
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+    for (const [field, value] of [[labels[0], "Packaged A"], [labels[2], "Packaged new row"]]) {
+      set.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    const filesInput = document.querySelectorAll(${JSON.stringify(attach)})[2];
+    const transfer = new DataTransfer();
+    transfer.items.add(new File(["Qualification original"], "packaged.txt", { type: "text/plain" }));
+    filesInput.files = transfer.files;
+    filesInput.dispatchEvent(new Event("change", { bubbles: true }));
+    const handle = [...document.querySelectorAll("button")].filter(button => /^(Move row|Zeile verschieben)$/.test(button.getAttribute("aria-label") ?? ""))[2];
+    handle.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+  })()`);
+  const save = `[...document.querySelectorAll("button")].find(button => /^(Save changes|Änderungen speichern)$/.test(button.textContent.trim()))`;
+  await until(
+    () =>
+      renderer.evaluate(
+        `Boolean((${save}) && !(${save}).disabled && document.body.textContent.includes("packaged.txt"))`,
+      ),
+    "The attachment stage did not reach the draft.",
+  );
+  await renderer.evaluate(`(${save}).click()`);
+  await until(
+    () =>
+      renderer.evaluate(`!!document.querySelector(${JSON.stringify(edit)})`),
+    "The packaged table save did not finish.",
+  );
+}
+
+try {
+  for (const line of (await readFile(join(example, "SHA256SUMS"), "utf8"))
+    .trim()
+    .split(/\r?\n/)) {
+    const [expected, name] = line.split("  ");
+    const actual = createHash("sha256")
+      .update(await readFile(join(example, name)))
+      .digest("hex");
+    assert.equal(actual, expected, name);
+  }
+  const wrong = join(work, "incompatible");
+  await mkdir(join(wrong, "data"), { recursive: true });
+  const foreign = new DatabaseSync(join(wrong, "data/inventory.db"));
+  foreign.exec("CREATE TABLE unrelated (value text)");
+  foreign.close();
+  await assert.rejects(
+    run(binary, ["--data-root", wrong, "--desktop-control"], {
+      timeout: 15000,
+    }),
+    ({ stdout }) => JSON.parse(stdout).event === "failed",
+  );
+  await checkControl(join(work, "empty"));
+
+  const copy = join(work, "example");
+  await frozen(["--data-root", copy, "--prepare-example"]);
+  const originalArchive = await frozen([
+    "--inspect-archive",
+    join(example, "inventory.zip"),
+  ]);
+  assert.equal(originalArchive.attachments.length, 1);
+  let identity;
+  let saved;
+  const args = ["--data-root", copy];
+  await runApplication(
+    join(packagePath, electronName),
+    copy,
+    async (origin, renderer) => {
+      const [inventory] = await read(origin, "/inventories");
+      assert.equal(inventory.name, "Synthetic equipment");
+      identity = inventory.id;
+      const path = `/inventories/${identity}`;
+      const fields = await read(origin, path + "/fields");
+      const auto = fields.find((field) => field.field_type === "id");
+      const label = fields.find((field) => field.name === "Label");
+      await editTable(origin, renderer, identity);
+      saved = await read(origin, path + "/items");
+      assert.deepEqual(
+        saved.map(
+          (row) => row.values.find((cell) => cell.field_id === label.id).value,
+        ),
+        ["Packaged A", "Packaged new row", "Gerät B"],
+      );
+      assert.equal(
+        saved[1].values.find((cell) => cell.field_id === auto.id).value,
+        3,
+      );
+      const [attachment] = saved[1].attachments;
+      assert.equal(attachment.item_id, saved[1].id);
+      const download = await fetch(
+        `${origin}/api${path}/fields/${attachment.field_id}/attachments/${attachment.id}/download`,
+      );
+      assert.equal(await download.text(), "Qualification original");
+    },
+    args,
+  );
+
+  const output = join(work, "packaged-export.zip");
+  const archive = await frozen([
+    "--data-root",
+    copy,
+    "--export-archive",
+    identity,
+    output,
+  ]);
+  assert.deepEqual(await frozen(["--inspect-archive", output]), archive);
+  assert.equal(archive.attachments.length, 2);
+  const replacement = join(work, "replacement-package");
+  await cp(packagePath, replacement, {
+    recursive: true,
+    verbatimSymlinks: true,
+  });
+  await runApplication(
+    join(replacement, electronName),
+    copy,
+    async (origin) => {
+      assert.deepEqual(
+        await read(origin, `/inventories/${identity}/items`),
+        saved,
+      );
+    },
+    args,
+  );
+  console.log(
+    "PASS: frozen migration, process control, parent loss, Electron table save, files, v1 exchange and restart with a replacement package.",
+  );
+} finally {
+  await rm(work, { recursive: true, force: true });
+}

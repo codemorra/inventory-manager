@@ -21,10 +21,16 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 
 /**
  * Assemble the Electron application with the version from the root package.
+ * @param {{appDirectory?: string, name?: string, productName?: string, main?: string}} options Package identity and staging overrides.
  * @returns {Promise<void>} Resolves when the application files are ready.
  * @throws {Error} When the application version or files are invalid.
  */
-export async function prepareDesktopApp() {
+export async function prepareDesktopApp({
+  appDirectory = join(root, "build/.work/app"),
+  name = "inventory-manager",
+  productName = "Inventory Manager",
+  main = "dist/main.js",
+} = {}) {
   const { version } = JSON.parse(
     await readFile(join(root, "package.json"), "utf8"),
   );
@@ -32,7 +38,7 @@ export async function prepareDesktopApp() {
     throw new Error(
       "The root package.json must define an X.Y.Z application version.",
     );
-  const app = join(root, "build/.work/app");
+  const app = appDirectory;
   await mkdir(app, { recursive: true });
   await rm(join(app, "dist"), { recursive: true, force: true });
   await cp(join(root, "desktop/dist"), join(app, "dist"), { recursive: true });
@@ -41,13 +47,13 @@ export async function prepareDesktopApp() {
     join(app, "package.json"),
     JSON.stringify(
       {
-        name: "inventory-manager",
-        productName: "Inventory Manager",
+        name,
+        productName,
         version,
         description: "Local inventory management",
         author: "Christopher Kranz",
         type: "module",
-        main: "dist/main.js",
+        main,
       },
       null,
       2,
