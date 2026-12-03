@@ -2,16 +2,19 @@
 
 import argparse
 import json
+import os
 import re
 import socket
 import sqlite3
 import sys
 from pathlib import Path
+from threading import Event, Thread
 from zipfile import BadZipFile
 
 import uvicorn
 
 from .database import hold_storage_lock, load_migrations, prepare_database
+from .example import prepare_example
 from .exchange import export_archive, inspect_archive, restore_backup
 from .http import create_app
 from .persistence import LocalError
@@ -20,11 +23,33 @@ from .persistence import LocalError
 class LocalServer(uvicorn.Server):
     """Report the bound port after Uvicorn has started accepting connections."""
 
+    def __init__(self, config: uvicorn.Config, parent_closed: Event | None):
+        super().__init__(config)
+        self.parent_closed = parent_closed
+
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         """Publish readiness only after application and listener initialization."""
+        if self.parent_closed is not None and self.parent_closed.is_set():
+            self.should_exit = True
+            return
         await super().startup(sockets)
         if self.started:
             print(json.dumps({"event": "ready", "port": self.config.port}), flush=True)
+
+    async def on_tick(self, counter: int) -> bool:
+        """Stop serving when the desktop parent closes its control stream."""
+        return (
+            self.parent_closed is not None and self.parent_closed.is_set()
+        ) or await super().on_tick(counter)
+
+
+def watch_parent(descriptor: int, pipe_closed: Event) -> None:
+    """Treat EOF on the private parent pipe as shutdown, including if the parent is killed."""
+    try:
+        while os.read(descriptor, 1):
+            pass
+    finally:
+        pipe_closed.set()
 
 
 def validate_storage(root: Path) -> None:
@@ -48,10 +73,13 @@ def main() -> int:
     parser.add_argument("--data-root", type=Path)
     parser.add_argument("--port", type=int, default=0, help="Loopback port (0 selects a free port)")
     parser.add_argument("--api-token-file", type=Path, help="File containing a random API token")
+    parser.add_argument("--frontend-dir", type=Path, help="Directory containing the built qualification UI")
+    parser.add_argument("--desktop-control", action="store_true", help=argparse.SUPPRESS)
     exchange = parser.add_mutually_exclusive_group()
     exchange.add_argument("--restore-backup", type=Path, metavar="ARCHIVE")
     exchange.add_argument("--inspect-archive", type=Path, metavar="ARCHIVE")
     exchange.add_argument("--export-archive", nargs=2, metavar=("INVENTORY_ID", "OUTPUT"))
+    exchange.add_argument("--prepare-example", action="store_true", help="Restore the bundled qualification example")
     args = parser.parse_args()
     if not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
@@ -69,10 +97,25 @@ def main() -> int:
         config_directory = root / "config"
         if config_directory.is_symlink() or config_directory.is_junction():
             raise ValueError("The copied data root must use a regular config directory.")
-        migrations = load_migrations(Path(__file__).resolve().parents[2] / "drizzle")
+        source_root = Path(__file__).resolve().parents[2]
+        bundle = Path(__file__).resolve().parent
+        frozen = getattr(sys, "frozen", False)
+        migrations = load_migrations((bundle if frozen else source_root) / "drizzle")
+        frontend = args.frontend_dir or (bundle / "frontend" if frozen else None)
+        parent_closed = Event() if args.desktop_control else None
+        if parent_closed is not None:
+            Thread(target=watch_parent, args=(sys.stdin.fileno(), parent_closed), daemon=True).start()
         with hold_storage_lock(root):
             validate_storage(root)
             database = root / "data" / "inventory.db"
+            if args.prepare_example:
+                example_dir = (
+                    bundle / "example" if frozen
+                    else source_root / "test" / "fixtures" / "compatibility-1.1.0"
+                )
+                prepare_example(example_dir / "backup.zip", root, migrations)
+                print(json.dumps({"data_root": str(root), "example": "Synthetic equipment"}))
+                return 0
             if args.restore_backup is not None:
                 if database.parent.exists():
                     raise ValueError("Choose a fresh copied root for backup restore.")
@@ -85,20 +128,29 @@ def main() -> int:
                 print(export_archive(root, inventory_id, Path(output)).model_dump_json())
                 return 0
             state = prepare_database(database, migrations)
-            serve(root, args.port, state, token)
+            serve(root, args.port, state, token, frontend, parent_closed)
     except (OSError, sqlite3.Error, ValueError, BadZipFile, LocalError, KeyError) as error:
         print(f"Local backend startup failed: {error}", file=sys.stderr)
+        if args.desktop_control:
+            try:
+                print(json.dumps({"event": "failed", "message": str(error)}), flush=True)
+            except BrokenPipeError:
+                # The parent has already closed the control pipe.
+                pass
         return 1
     return 0
 
 
-def serve(root: Path, requested_port: int, state: str, api_token: str | None) -> None:
+def serve(
+    root: Path, requested_port: int, state: str, api_token: str | None,
+    frontend: Path | None, parent_closed: Event | None,
+) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", requested_port))
         port = listener.getsockname()[1]
         config = uvicorn.Config(
-            create_app(port, state, api_token, root),
+            create_app(port, state, api_token, root, frontend),
             host="127.0.0.1",
             port=port,
             proxy_headers=False,
@@ -106,8 +158,9 @@ def serve(root: Path, requested_port: int, state: str, api_token: str | None) ->
             loop="asyncio",
             http="h11",
             ws="none",
+            timeout_graceful_shutdown=10,
         )
-        LocalServer(config).run(sockets=[listener])
+        LocalServer(config, parent_closed).run(sockets=[listener])
 
 
 if __name__ == "__main__":

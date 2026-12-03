@@ -1,0 +1,101 @@
+name: Qualify the Python Local desktop package
+
+on:
+  pull_request:
+    branches: [dev]
+    paths:
+      - ".github/workflows/qualify-python-desktop.yml"
+      - "assets/**"
+      - "backend/drizzle/**"
+      - "backend/python/**"
+      - "backend/test/fixtures/compatibility-1.1.0/**"
+      - "desktop/**"
+      - "frontend/**"
+      - "scripts/**"
+      - "package.json"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Python Local package (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-amd64
+            runner: ubuntu-24.04
+            uv-archive: uv-x86_64-unknown-linux-gnu.tar.gz
+            uv-sha256: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
+            artifact: inventory-python-local-linux-amd64.tar.gz
+          - platform: windows-amd64
+            runner: windows-2025
+            uv-archive: uv-x86_64-pc-windows-msvc.zip
+            uv-sha256: 297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683
+            artifact: inventory-python-local-windows-amd64.zip
+    env:
+      APP_PACKAGE: dist/python-qualification/inventory-manager-python-qualification
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+
+      - name: Install uv 0.13.10
+        shell: pwsh
+        env:
+          UV_ARCHIVE: ${{ matrix.uv-archive }}
+          UV_ARCHIVE_SHA256: ${{ matrix.uv-sha256 }}
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP $env:UV_ARCHIVE
+          Invoke-WebRequest "https://github.com/astral-sh/uv/releases/download/0.13.10/$env:UV_ARCHIVE" -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:UV_ARCHIVE_SHA256) {
+            throw 'Unexpected uv archive checksum'
+          }
+          if ($IsWindows) {
+            $destination = Join-Path $env:RUNNER_TEMP 'uv-tools'
+            Expand-Archive -Path $archive -DestinationPath $destination
+          } else {
+            tar -xf $archive -C $env:RUNNER_TEMP
+            if ($LASTEXITCODE -ne 0) { throw 'uv archive extraction failed' }
+            $destination = Join-Path $env:RUNNER_TEMP 'uv-x86_64-unknown-linux-gnu'
+          }
+          $destination >> $env:GITHUB_PATH
+
+      - name: Build the native qualification package
+        run: npm run build:desktop:python-qualification
+
+      - name: Check Linux glibc requirements
+        if: runner.os == 'Linux'
+        run: python3 backend/python/tests/check_linux_package.py "$APP_PACKAGE"
+
+      - name: Exercise the frozen backend and Electron
+        run: node desktop/scripts/smoke-python-qualification.mjs
+
+      - name: Archive the Linux package with executable permissions
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.artifact }}" -C dist/python-qualification inventory-manager-python-qualification
+
+      - name: Archive the Windows package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path $env:APP_PACKAGE -DestinationPath '${{ matrix.artifact }}'
+
+      - name: Upload the test package
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-local-${{ matrix.platform }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
