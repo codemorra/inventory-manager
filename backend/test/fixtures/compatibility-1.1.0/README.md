@@ -31,3 +31,28 @@ node --import ./backend/node_modules/tsx/dist/loader.mjs \
 The regenerated data has the same logical contents. Generated identifiers,
 timestamps, ZIP metadata and order within legacy ties can vary, so only the
 committed originals have the digests recorded in this directory.
+
+## HTTP comparison
+
+Run the same cases against the base URL of a disposable backend with an empty
+data root. The command uploads copies of the reference archives, replaces the
+empty inventory data and writes additional test records. It accepts loopback
+URLs only. Discard the test data root afterward.
+
+```sh
+node backend/test/fixtures/compatibility-1.1.0/compare.ts http://127.0.0.1:8000/api current
+```
+
+Use `legacy` with the original 1.1.0 backend. Both modes check restore,
+generation, error shapes, independent imports, saved row order, attachment bytes,
+and download headers and lifecycle. The modes differ only in K1
+ordering expectations:
+
+| Case                         | 1.1.0 (`legacy`)      | Corrected (`current`)         |
+| ---------------------------- | --------------------- | ----------------------------- |
+| Existing tied positions      | Tie order unspecified | Ascending ID at each position |
+| Append field after deletion  | Position 4            | Position 5                    |
+| Append option after deletion | Position 3            | Position 4                    |
+
+The backend test suite also validates a copy of the standalone database
+against the original migration and schema contract.
