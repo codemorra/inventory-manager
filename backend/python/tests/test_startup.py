@@ -1,0 +1,139 @@
+"""Verify the SQLite and HTTP startup contracts on real database copies."""
+
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from inventory_local.database import (
+    MIGRATION_HISTORY,
+    SCHEMA_QUERY,
+    IncompatibleDatabase,
+    apply_migrations,
+    connect,
+    load_migrations,
+    prepare_database,
+)
+
+
+BACKEND = Path(__file__).resolve().parents[2]
+FIXTURE = BACKEND / "test" / "fixtures" / "compatibility-1.1.0" / "inventory.db"
+MIGRATIONS = load_migrations(BACKEND / "drizzle")
+
+
+def fingerprint(path: Path) -> tuple[list[tuple], list[tuple]]:
+    """Read the schema text and ordered Drizzle journal without modifying the input."""
+    with closing(connect(path)) as db:
+        return db.execute(SCHEMA_QUERY).fetchall(), db.execute(MIGRATION_HISTORY).fetchall()
+
+
+class DatabaseStartupTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.root / "inventory.db"
+
+    def test_new_and_existing_databases_match_the_legacy_contract(self) -> None:
+        self.assertEqual(prepare_database(self.path, MIGRATIONS), "initialized")
+        source = self.root / "reference.db"
+        shutil.copyfile(FIXTURE, source)
+        self.assertEqual(fingerprint(self.path), fingerprint(source))
+        copied_bytes = source.read_bytes()
+        self.assertEqual(prepare_database(source, MIGRATIONS), "existing")
+        self.assertEqual(source.read_bytes(), copied_bytes)
+
+    def test_upgrade_exact_prefix(self) -> None:
+        with closing(connect(self.path)) as db:
+            apply_migrations(db, MIGRATIONS[:1])
+            db.execute(
+                "INSERT INTO inventories (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                ("an-old-id", "Legacy inventory", "2026-01-01", "2026-01-01"),
+            )
+        self.assertEqual(prepare_database(self.path, MIGRATIONS), "upgraded")
+        source = self.root / "reference.db"
+        shutil.copyfile(FIXTURE, source)
+        self.assertEqual(fingerprint(self.path), fingerprint(source))
+        with closing(connect(self.path)) as db:
+            self.assertEqual(db.execute("SELECT id FROM inventories").fetchall(), [("an-old-id",)])
+
+    def test_reject_incompatible_schema_and_history_without_writes(self) -> None:
+        changes = (
+            "CREATE TABLE alembic_version (version_num text)",
+            "UPDATE __drizzle_migrations SET hash = 'invalid' WHERE rowid = 1",
+        )
+        for change in changes:
+            with self.subTest(change=change):
+                shutil.copyfile(FIXTURE, self.path)
+                with closing(connect(self.path)) as db:
+                    db.execute(change)
+                original = self.path.read_bytes()
+                with self.assertRaises(IncompatibleDatabase):
+                    prepare_database(self.path, MIGRATIONS)
+                self.assertEqual(self.path.read_bytes(), original)
+
+
+class LocalStartupTest(unittest.TestCase):
+    def test_process_binds_and_rejects_another_backend_on_the_same_root(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            command = [sys.executable, "-m", "inventory_local", "--data-root", str(root)]
+            with subprocess.Popen(
+                command,
+                cwd=BACKEND / "python",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as process:
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as threads:
+                        ready_line = threads.submit(process.stdout.readline)
+                        try:
+                            readiness = json.loads(ready_line.result(timeout=15))
+                        except BaseException:
+                            process.kill()
+                            raise
+                    self.assertEqual(readiness["event"], "ready")
+                    port = readiness["port"]
+                    self.assertGreater(port, 0)
+                    with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as client:
+                        client.request("GET", "/api/health")
+                        healthy = client.getresponse()
+                        self.assertEqual(healthy.status, 200)
+                        self.assertEqual(json.load(healthy)["database"], "initialized")
+                        client.request("GET", "/api/health", headers={"Host": "127.0.0.1:42"})
+                        self.assertEqual(client.getresponse().status, 400)
+                    second = subprocess.run(
+                        command, cwd=BACKEND / "python", capture_output=True, text=True, timeout=15
+                    )
+                    self.assertNotEqual(second.returncode, 0)
+                    self.assertIn("already in use", second.stderr)
+                    self.assertEqual(second.stdout, "")
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    _, diagnostics = process.communicate(timeout=10)
+                if os.name != "nt":
+                    self.assertIn("Application shutdown complete", diagnostics)
+
+    def test_wrong_schema_fails_before_readiness(self) -> None:
+        with TemporaryDirectory() as directory:
+            data = Path(directory) / "data"
+            data.mkdir()
+            with closing(connect(data / "inventory.db")) as db:
+                db.execute("CREATE TABLE unexpected_data (value text)")
+            failed = subprocess.run(
+                [sys.executable, "-m", "inventory_local", "--data-root", directory],
+                cwd=BACKEND / "python",
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(failed.returncode, 1)
+            self.assertEqual(failed.stdout, "")
+            self.assertIn("no Drizzle migration table", failed.stderr)

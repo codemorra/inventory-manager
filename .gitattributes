@@ -4,3 +4,7 @@
 
 # Preserve the fixture's original attachment bytes for checksum verification.
 /backend/test/fixtures/compatibility-1.1.0/attachment.txt -text
+
+# Drizzle stores the hash of each migration file, including its line endings.
+/backend/drizzle/*.sql text eol=lf
+/backend/drizzle/meta/_journal.json text eol=lf

@@ -14,6 +14,37 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  python-local:
+    name: Verify the Python Local profile
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend/python
+    steps:
+      - name: Check out pull request
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install uv 0.11.18
+        run: |
+          archive=uv-x86_64-unknown-linux-gnu.tar.gz
+          curl --fail --silent --show-error --location \
+            "https://github.com/astral-sh/uv/releases/download/0.11.18/$archive" \
+            --output "$RUNNER_TEMP/$archive"
+          echo "588f3e360f69ce02b6982aa99f2240e803933a6b7e176ac01617830adf955add  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/uv-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
+
+      - name: Audit locked dependencies
+        run: |
+          uv audit --locked --python-platform x86_64-unknown-linux-gnu
+          uv audit --locked --python-platform x86_64-pc-windows-msvc
+
+      - name: Test the Local profile
+        run: uv run --locked --extra local python -m unittest discover -s tests -v
+
   dependency-audit:
     name: Audit npm lockfile (${{ matrix.package }})
     runs-on: ubuntu-latest
