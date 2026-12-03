@@ -54,6 +54,9 @@ export async function request<T>(
     ...options,
     headers: {
       "Content-Type": "application/json",
+      ...(import.meta.env.VITE_PYTHON_LOCAL_QUALIFICATION === "true"
+        ? { "X-Inventory-Local": "1" }
+        : {}),
       ...(dataGeneration ? { "X-Inventory-Generation": dataGeneration } : {}),
       ...options.headers,
     },

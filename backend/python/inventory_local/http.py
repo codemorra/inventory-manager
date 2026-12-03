@@ -1,17 +1,28 @@
 """HTTP entry point and loopback request checks for the Local profile."""
 
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from secrets import compare_digest
+from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
+from .persistence import InventoryStore, LocalError
+from .routes import local_routes
 
-def create_app(port: int, state: str, api_token: str | None) -> FastAPI:
+
+def create_app(port: int, state: str, api_token: str | None, root: Path) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database."""
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
+    generation = str(uuid4())
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.include_router(local_routes(root, InventoryStore(root / "data" / "inventory.db")))
+
+    @app.exception_handler(LocalError)
+    async def local_error(request: Request, error: LocalError) -> JSONResponse:
+        return JSONResponse({"detail": error.detail}, status_code=error.status)
 
     @app.middleware("http")
     async def require_local_request(
@@ -36,7 +47,19 @@ def create_app(port: int, state: str, api_token: str | None) -> FastAPI:
                 )
             if not allowed:
                 return JSONResponse({"detail": "Local write authorization required."}, status_code=403)
-        return await call_next(request)
+            seen = request.headers.getlist("x-inventory-generation")
+            if seen and seen != [generation]:
+                return JSONResponse(
+                    {"detail": {
+                        "code": "application_data_changed",
+                        "message": "The application data has changed. Reload before editing.",
+                    }},
+                    status_code=409,
+                    headers={"X-Inventory-Generation": generation},
+                )
+        response = await call_next(request)
+        response.headers["X-Inventory-Generation"] = generation
+        return response
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:
