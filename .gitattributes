@@ -1,3 +1,6 @@
 # Keep the verified upstream browser distributions byte-for-byte on every platform.
 /backend/src/docs-assets/swagger-ui/** -text -whitespace linguist-vendored
 /backend/src/docs-assets/redoc/** -text -whitespace linguist-vendored
+
+# Preserve the fixture's original attachment bytes for checksum verification.
+/backend/test/fixtures/compatibility-1.1.0/attachment.txt -text
