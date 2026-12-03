@@ -64,3 +64,15 @@ Database migrations run at startup and are not undone by replacing the applicati
 Packaged resources live under `resources/app-runtime/`, including backend production dependencies, the built frontend, Linux window icon and an ordinary Node.js runtime. `npm --prefix desktop run prepare:build-runtime` prepares these in `build/.work/runtime/`, verifies the Node download's SHA-256 checksum and uses its Node/npm versions to install compatible backend dependencies. Packaging verifies the prepared runtime files, including dependency license files.
 
 See the [development guide](development.md#desktop-smoke-tests) for unit checks, runtime smoke tests and packaged replacement tests using temporary data.
+
+On Ubuntu 24.04, AppArmor restricts unprivileged user namespaces. An unpacked
+Electron package or AppImage can fail at startup under that policy, even
+when the same package starts on other distributions. The qualification
+workflow temporarily allows user namespaces for the two test executables
+so Chromium can start its namespace sandbox.
+
+For regular Ubuntu distribution, verify startup under the default policy
+at the actual installation path for each Linux package format. If the
+policy blocks startup, assess a package-specific AppArmor profile for the
+executable path.
+[Ubuntu 24.04 release notes](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)
