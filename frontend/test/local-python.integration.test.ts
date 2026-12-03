@@ -1,0 +1,494 @@
+// @vitest-environment node
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { expect, test, vi } from "vitest";
+import type {
+  InventoryItem,
+  UpdateInventoryItemsInput,
+} from "../src/types/inventoryItem";
+
+const backend = fileURLToPath(new URL("../../backend/", import.meta.url));
+const pythonDirectory = join(backend, "python");
+const fixture = join(backend, "test/fixtures/compatibility-1.1.0");
+const python = process.env.INVENTORY_QUALIFICATION_PYTHON;
+const run = promisify(execFile);
+const networkFetch = globalThis.fetch;
+const tsEntry = `
+import { loadConfig } from "./src/config.ts";
+import { startServer } from "./src/server.ts";
+const runtime = await startServer({
+  ...loadConfig({ INVENTORY_DATA_DIR: process.env.INVENTORY_DATA_DIR }), port: 0,
+});
+console.log(JSON.stringify({ event: "ready", port: runtime.server.address().port }));
+process.once("SIGTERM", () => void runtime.stop());
+`;
+
+/** Wait for the bound port from either backend and preserve startup diagnostics. */
+async function endpoint(child: ChildProcess) {
+  let diagnostics = "";
+  child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+    diagnostics += chunk;
+  });
+  if (!child.stdout) throw new Error("Missing backend stdout.");
+  const lines = createInterface({ input: child.stdout });
+  try {
+    for await (const line of lines) {
+      if (!line.startsWith('{"event"')) continue;
+      const event = JSON.parse(line) as { event: string; port: number };
+      if (event.event === "ready") return `http://127.0.0.1:${event.port}`;
+    }
+    throw new Error(`Backend stopped before readiness. ${diagnostics}`);
+  } finally {
+    lines.close();
+    child.stdout.resume();
+  }
+}
+
+/** Add a deterministic ID field to the shared disposable baseline. */
+function addAutomaticField(root: string) {
+  const database = new DatabaseSync(join(root, "data", "inventory.db"));
+  const id = randomUUID();
+  try {
+    const inventory = database.prepare("SELECT id FROM inventories").get();
+    const timestamp = "2026-12-03T00:00:00.000Z";
+    database
+      .prepare(
+        `
+      INSERT INTO inventory_fields
+        (id, inventory_id, name, field_type, position, created_at, updated_at, last_assigned_id)
+      VALUES (?, ?, 'Number', 'id', 4, ?, ?, 2)
+    `,
+      )
+      .run(id, String(inventory?.id), timestamp, timestamp);
+    const insert = database.prepare(`
+      INSERT INTO inventory_item_values
+        (id, item_id, field_id, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    database
+      .prepare("SELECT id FROM inventory_items ORDER BY position")
+      .all()
+      .forEach((item, index) => {
+        insert.run(
+          randomUUID(),
+          String(item.id),
+          id,
+          String(index + 1),
+          timestamp,
+          timestamp,
+        );
+      });
+  } finally {
+    database.close();
+  }
+  return id;
+}
+
+/** Compare public results while accounting for separately generated IDs and dates. */
+function normalized(items: InventoryItem[]) {
+  return items.map(({ revision, values, attachments = [] }) => ({
+    revision,
+    values: values.map(({ field_id, value }) => ({
+      field_id,
+      value: Array.isArray(value)
+        ? value.map(
+            (id: unknown) =>
+              attachments.find((file) => file.id === id)?.filename ?? id,
+          )
+        : value,
+    })),
+    attachments: attachments.map(({ filename, media_type, byte_size }) => ({
+      filename,
+      media_type,
+      byte_size,
+    })),
+  }));
+}
+
+/** Set explicit HTTP transport headers that fetch derives from the request URL. */
+async function patchWithForeignHost(
+  url: string,
+  origin: string,
+  draft: UpdateInventoryItemsInput,
+) {
+  const body = JSON.stringify(draft);
+  return new Promise<number | undefined>((resolve, reject) => {
+    const request = httpRequest(
+      url,
+      {
+        method: "PATCH",
+        headers: {
+          Host: "example.test",
+          Origin: origin,
+          "X-Inventory-Local": "1",
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (response) => {
+        response.resume();
+        response.once("end", () => resolve(response.statusCode));
+      },
+    );
+    request.once("error", reject);
+    request.end(body);
+  });
+}
+
+/** Wait for the process to release its copied data root. */
+async function stopChild(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill();
+  await exited;
+}
+
+test.skipIf(!python)(
+  "the Local table draft matches TypeScript on separate 1.1.0 copies",
+  async () => {
+    const work = await mkdtemp(
+      join(tmpdir(), "inventory-local-qualification-"),
+    );
+    const tsRoot = join(work, "ts");
+    const pyRoot = join(work, "python");
+    const apiToken = randomBytes(32).toString("base64url");
+    const tokenFile = join(work, "token");
+    const children: ChildProcess[] = [];
+
+    function startTs(root: string) {
+      const child = spawn(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", tsEntry],
+        {
+          cwd: backend,
+          env: { ...process.env, INVENTORY_DATA_DIR: root },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      children.push(child);
+      return endpoint(child);
+    }
+
+    function startPython(root: string) {
+      const child = spawn(
+        python!,
+        [
+          "-m",
+          "inventory_local",
+          "--data-root",
+          root,
+          "--api-token-file",
+          tokenFile,
+        ],
+        { cwd: pythonDirectory, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      children.push(child);
+      return endpoint(child);
+    }
+
+    async function clients(origin: string, usePython: boolean) {
+      vi.stubEnv("VITE_API_BASE_URL", `${origin}/api`);
+      vi.stubEnv("VITE_PYTHON_LOCAL_QUALIFICATION", String(usePython));
+      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        if (headers.has("X-Inventory-Local")) headers.set("Origin", origin);
+        return networkFetch(input, { ...init, headers });
+      });
+      vi.resetModules();
+      return Promise.all([
+        import("../src/services/inventories"),
+        import("../src/services/inventoryFields"),
+        import("../src/services/inventoryItems"),
+        import("../src/services/attachments"),
+      ]);
+    }
+
+    try {
+      await run(
+        python!,
+        [
+          "-m",
+          "inventory_local",
+          "--data-root",
+          tsRoot,
+          "--restore-backup",
+          join(fixture, "backup.zip"),
+        ],
+        { cwd: pythonDirectory },
+      );
+      const numberField = addAutomaticField(tsRoot);
+      await cp(join(tsRoot, "data"), join(pyRoot, "data"), { recursive: true });
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const ts = await startTs(tsRoot);
+      const py = await startPython(pyRoot);
+      await expect(
+        run(python!, ["-m", "inventory_local", "--data-root", tsRoot], {
+          cwd: pythonDirectory,
+        }),
+      ).rejects.toMatchObject({
+        stderr: expect.stringContaining("already in use"),
+      });
+
+      const source = await readFile(join(fixture, "attachment.txt"));
+      const expectedHash = createHash("sha256").update(source).digest("hex");
+      const results = [];
+      let writtenRows: InventoryItem[] = [];
+      let writtenInventory = "";
+      for (const [origin, usePython] of [
+        [ts, false],
+        [py, true],
+      ] as const) {
+        const [inventories, definitions, rows, attachments] = await clients(
+          origin,
+          usePython,
+        );
+        const [inventory] = await inventories.getInventories();
+        const savedFields = await definitions.getInventoryFields(inventory.id);
+        const label = savedFields.find((entry) => entry.name === "Label")!.id;
+        const files = savedFields.find((entry) => entry.name === "Files")!.id;
+        const initial = await rows.getInventoryItems(inventory.id);
+        const [first, second] = initial;
+        const original = first.attachments![0];
+        for (const method of ["HEAD", "GET"]) {
+          const downloaded = await networkFetch(
+            attachments.attachmentDownloadUrl(original),
+            { method },
+          );
+          expect(downloaded.status).toBe(200);
+          expect(downloaded.headers.get("content-disposition")).toMatch(
+            /Pr%C3%BCfung\.txt/,
+          );
+          expect(downloaded.headers.get("content-length")).toBe(
+            String(source.length),
+          );
+          expect(downloaded.headers.get("x-content-type-options")).toBe(
+            "nosniff",
+          );
+          const bytes = Buffer.from(await downloaded.arrayBuffer());
+          expect(bytes).toEqual(method === "HEAD" ? Buffer.alloc(0) : source);
+        }
+
+        const staged = await attachments.uploadAttachment(
+          inventory.id,
+          files,
+          new File([new Uint8Array(source)], "Qualified.txt", {
+            type: "text/plain",
+          }),
+        );
+        const draft: UpdateInventoryItemsInput = {
+          expected_configuration_revision: inventory.configuration_revision,
+          items: [
+            {
+              item_id: first.id,
+              expected_revision: first.revision,
+              values: first.values
+                .filter((cell) => cell.field_id !== numberField)
+                .map(({ field_id, value }) => ({
+                  field_id,
+                  value: field_id === label ? "Edited A" : value,
+                })),
+            },
+          ],
+          new_items: [
+            {
+              values: [
+                { field_id: label, value: "New row" },
+                { field_id: files, value: [staged.id] },
+              ],
+            },
+          ],
+          order: [
+            { item_id: second.id, expected_revision: second.revision },
+            { new_item_index: 0 },
+            { item_id: first.id, expected_revision: first.revision },
+          ],
+        };
+        const path = `${origin}/api/inventories/${inventory.id}/items`;
+        if (usePython) {
+          const unauthorizedHeaders: Record<string, string>[] = [
+            { Origin: "http://example.test", "X-Inventory-Local": "1" },
+            { Origin: origin.replace(/:\d+$/, ":9"), "X-Inventory-Local": "1" },
+            { Origin: "null", Authorization: `Bearer ${apiToken}` },
+            { Origin: origin },
+            { "X-Inventory-Local": "1" },
+            { Authorization: "Bearer unauthorized" },
+          ];
+          for (const headers of unauthorizedHeaders) {
+            const denied = await networkFetch(path, {
+              method: "PATCH",
+              headers: {
+                "Content-Type": "application/json",
+                ...headers,
+              },
+              body: JSON.stringify(draft),
+            });
+            expect(denied.status).toBe(403);
+            await denied.arrayBuffer();
+          }
+          expect(await patchWithForeignHost(path, origin, draft)).toBe(400);
+          expect(await rows.getInventoryItems(inventory.id)).toEqual(initial);
+        }
+        await expect(
+          rows.updateInventoryItems(inventory.id, {
+            ...draft,
+            order: undefined,
+            new_items: [
+              ...draft.new_items!,
+              { values: [{ field_id: label, value: false }] },
+            ],
+          }),
+        ).rejects.toMatchObject({
+          status: 422,
+          code: "invalid_inventory_item_value",
+        });
+        expect(await rows.getInventoryItems(inventory.id)).toEqual(initial);
+        const stagedMetadata = await networkFetch(
+          attachments.attachmentDownloadUrl(staged).replace(/\/download$/, ""),
+        );
+        expect(await stagedMetadata.json()).toMatchObject({ item_id: null });
+        const database = new DatabaseSync(
+          join(usePython ? pyRoot : tsRoot, "data", "inventory.db"),
+          { readOnly: true },
+        );
+        try {
+          expect(
+            database
+              .prepare(
+                "SELECT last_assigned_id FROM inventory_fields WHERE id = ?",
+              )
+              .get(numberField),
+          ).toMatchObject({ last_assigned_id: 2 });
+        } finally {
+          database.close();
+        }
+
+        const saved = await rows.updateInventoryItems(inventory.id, draft);
+        const ordered = await rows.getInventoryItems(inventory.id);
+        expect(
+          ordered.map(
+            (row) => row.values.find((cell) => cell.field_id === label)?.value,
+          ),
+        ).toEqual(["Gerät B", "New row", "Edited A"]);
+        expect(
+          ordered[1].values.find((cell) => cell.field_id === numberField)
+            ?.value,
+        ).toBe(3);
+        expect(ordered[1].attachments![0].item_id).toBe(ordered[1].id);
+        const content = await networkFetch(
+          attachments.attachmentDownloadUrl(staged),
+        );
+        const hash = createHash("sha256")
+          .update(Buffer.from(await content.arrayBuffer()))
+          .digest("hex");
+        expect(hash).toBe(expectedHash);
+        await expect(
+          rows.updateInventoryItems(inventory.id, {
+            ...draft,
+            order: undefined,
+            new_items: undefined,
+          }),
+        ).rejects.toMatchObject({
+          status: 409,
+          code: "inventory_item_conflict",
+          itemId: first.id,
+          message: "The inventory item has changed. Reload it before saving.",
+        });
+        results.push({
+          initial,
+          saved: normalized(saved),
+          ordered: normalized(ordered),
+          hash,
+        });
+
+        if (usePython) {
+          const write = {
+            ...draft,
+            order: undefined,
+            new_items: undefined,
+            items: [
+              { ...draft.items[0], expected_revision: ordered[2].revision },
+            ],
+          };
+          const concurrent = await Promise.all(
+            [0, 1].map(() =>
+              networkFetch(path, {
+                method: "PATCH",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${apiToken}`,
+                },
+                body: JSON.stringify(write),
+              }),
+            ),
+          );
+          expect(concurrent.map((response) => response.status).sort()).toEqual([
+            200, 409,
+          ]);
+          await Promise.all(
+            concurrent.map((response) => response.arrayBuffer()),
+          );
+          writtenRows = await rows.getInventoryItems(inventory.id);
+          writtenInventory = inventory.id;
+          expect(writtenRows[2].revision).toBe(ordered[2].revision + 1);
+        }
+      }
+      expect(results[1]).toEqual(results[0]);
+      await stopChild(children[1]);
+      const output = join(work, "export.zip");
+      await run(
+        python!,
+        [
+          "-m",
+          "inventory_local",
+          "--data-root",
+          pyRoot,
+          "--export-archive",
+          writtenInventory,
+          output,
+        ],
+        { cwd: pythonDirectory },
+      );
+      const imported = await networkFetch(`${ts}/api/inventory-imports`, {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: new Uint8Array(await readFile(output)),
+      });
+      expect(imported.status).toBe(201);
+      const preview = (await imported.json()) as {
+        id: string;
+        item_count: number;
+        attachment_count: number;
+      };
+      expect([preview.item_count, preview.attachment_count]).toEqual([3, 2]);
+      const confirmed = await networkFetch(
+        `${ts}/api/inventory-imports/${preview.id}/confirm`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: "Python export" }),
+        },
+      );
+      expect(confirmed.status).toBe(200);
+      await confirmed.arrayBuffer();
+      const reopened = await startTs(pyRoot);
+      const [, , reopenedRows] = await clients(reopened, false);
+      expect(await reopenedRows.getInventoryItems(writtenInventory)).toEqual(
+        writtenRows,
+      );
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);

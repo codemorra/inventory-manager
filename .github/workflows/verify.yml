@@ -17,7 +17,7 @@ jobs:
   python-local:
     name: Verify the Python Local profile
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: backend/python
@@ -44,6 +44,23 @@ jobs:
 
       - name: Test the Local profile
         run: uv run --locked --extra local python -m unittest discover -s tests -v
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            backend/package-lock.json
+            frontend/package-lock.json
+
+      - name: Compare TypeScript and Python through the frontend services
+        working-directory: .
+        run: |
+          npm --prefix backend ci
+          npm --prefix frontend ci
+          INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
+            npm --prefix frontend run test -- test/local-python.integration.test.ts
 
   dependency-audit:
     name: Audit npm lockfile (${{ matrix.package }})
