@@ -44,3 +44,11 @@ class SqliteInventories:
         )
         # The metadata trigger runs after the update; read its revision and timestamp.
         return self.get(inventory_id)
+
+    def claim_configuration(self, inventory_id: str, expected: int, limit: int, updated_at: str) -> bool:
+        # Only the revision and timestamp change, so the metadata trigger does not fire.
+        return self.db.exec_driver_sql(
+            """UPDATE inventories SET configuration_revision = configuration_revision + 1, updated_at = ?
+            WHERE id = ? AND deleted_at IS NULL AND configuration_revision = ? AND configuration_revision < ?""",
+            (updated_at, inventory_id, expected, limit),
+        ).rowcount == 1

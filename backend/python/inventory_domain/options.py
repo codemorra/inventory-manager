@@ -18,26 +18,38 @@ class OptionUpdate(TypedDict, total=False):
     name: str | None
 
 
-def parse_option(body: object, location: Location = ()) -> OptionInput:
+def parse_option(body: object, location: Location = (), *, strict: bool = False) -> OptionInput:
     """Validate a new option; also used for the options of a new field.
+
+    Args:
+        strict: Reject unknown members, as the configuration editor does.
 
     Raises:
         InputError: The body is not an object with a valid name.
     """
     data = object_value(body, location)
     issues = Issues()
-    name = issues.check(lambda: member(data, "name", name_value, location))
-    issues.raise_any()
-    return {"name": name}
+    value = {"name": issues.check(lambda: member(data, "name", name_value, location))}
+    if strict:
+        issues.reject_unknown(data, ("name",), location)
+    issues.raise_any(value)
+    return value
 
 
-def parse_option_update(body: object) -> OptionUpdate:
-    """Validate an option rename; an absent or ``null`` name means unchanged."""
-    data = object_value(body)
+def parse_option_update(body: object, location: Location = (), *, strict: bool = False) -> OptionUpdate:
+    """Validate an option rename; an absent or ``null`` name means unchanged.
+
+    Args:
+        strict: Reject unknown members, as the configuration editor does.
+    """
+    data = object_value(body, location)
     issues = Issues()
-    name = issues.check(lambda: member(data, "name", name_value, nullable=True, optional=True))
-    issues.raise_any()
-    return {} if "name" not in data else {"name": name}
+    name = issues.check(lambda: member(data, "name", name_value, location, nullable=True, optional=True))
+    if strict:
+        issues.reject_unknown(data, ("name",), location)
+    value = {} if "name" not in data else {"name": name}
+    issues.raise_any(value)
+    return value
 
 
 def _require_selectable(tx: Transaction, inventory_id: str, field_id: str) -> Field:

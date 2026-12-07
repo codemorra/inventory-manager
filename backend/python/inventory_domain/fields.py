@@ -1,8 +1,8 @@
 """Field definitions and their initial choices."""
 
-from typing import NotRequired, TypedDict
+from typing import TypedDict
 
-from .errors import DomainError, InputError, Issue
+from .errors import DomainError, Issue
 from .identity import new_id, timestamp
 from .inventories import require_inventory
 from .json_values import MAX_SAFE_INTEGER
@@ -10,7 +10,7 @@ from .options import OptionInput, parse_option
 from .ports import Transaction
 from .records import FIELD_TYPES, Field, FieldType, Option
 from .validation import (
-    UNDEFINED, Issues, array_value, boolean_value, case_fold, enum_value, integer_value,
+    UNDEFINED, Issues, Location, array_value, boolean_value, case_fold, enum_value, integer_value,
     member, name_value, object_value,
 )
 
@@ -37,35 +37,39 @@ def supports_options(field_type: str) -> bool:
     return field_type in {"select", "multiselect"}
 
 
-def parse_field_create(body: object) -> FieldCreate:
-    """Validate a new field like ``fieldCreateSchema``.
+def parse_field_create(body: object, location: Location = ()) -> FieldCreate:
+    """Validate a new field like ``fieldCreateSchema``; unknown members are ignored.
 
-    Type-dependent rules run only when every member is valid. Text fields
-    default to a maximum length of 255; other types store no length.
+    Type-dependent rules run unless a member failed with an aborting issue,
+    as in Zod. Text fields default to a maximum length of 255; other types
+    store no length.
 
     Raises:
         InputError: Invalid members or an inconsistent combination.
     """
-    data = object_value(body)
+    data = object_value(body, location)
     issues = Issues()
     values = {
-        "name": issues.check(lambda: member(data, "name", name_value)),
+        "name": issues.check(lambda: member(data, "name", name_value, location)),
         "field_type": issues.check(lambda: member(
-            data, "field_type", lambda value, location: enum_value(value, FIELD_TYPES, location), default="text"
+            data, "field_type", lambda value, at: enum_value(value, FIELD_TYPES, at), location, default="text"
         )),
         "max_length": issues.check(lambda: member(
-            data, "max_length", lambda value, location: integer_value(value, 1, 1000, location),
+            data, "max_length", lambda value, at: integer_value(value, 1, 1000, at), location,
             nullable=True, default=None,
         )),
         "options": issues.check(lambda: member(
-            data, "options", lambda value, location: array_value(value, parse_option, location, maximum=100),
+            data, "options", lambda value, at: array_value(value, parse_option, at, maximum=100), location,
             default=[],
         )),
-        "is_required": issues.check(lambda: member(data, "is_required", boolean_value, default=False)),
-        "is_sortable": issues.check(lambda: member(data, "is_sortable", boolean_value, default=True)),
-        "reuse_deleted_ids": issues.check(lambda: member(data, "reuse_deleted_ids", boolean_value, default=False)),
+        "is_required": issues.check(lambda: member(data, "is_required", boolean_value, location, default=False)),
+        "is_sortable": issues.check(lambda: member(data, "is_sortable", boolean_value, location, default=True)),
+        "reuse_deleted_ids": issues.check(
+            lambda: member(data, "reuse_deleted_ids", boolean_value, location, default=False)
+        ),
     }
-    issues.raise_any()
+    if issues.aborted:
+        issues.raise_any()
     rules = []
     if values["field_type"] != "id" and values["reuse_deleted_ids"]:
         rules.append("Only ID fields can reuse deleted numbers.")
@@ -79,32 +83,44 @@ def parse_field_create(body: object) -> FieldCreate:
             rules.append("Field options must have unique names.")
     elif values["options"]:
         rules.append("Only select and multiselect fields can define options.")
-    if rules:
-        raise InputError([Issue((), "value_error", message) for message in rules])
+    issues.items.extend(Issue(location, "value_error", message) for message in rules)
+    # Like Zod, the transform that fills in the default length runs only on valid input.
+    issues.raise_any(values)
     values["max_length"] = (values["max_length"] or 255) if values["field_type"] == "text" else None
     return values
 
 
-def parse_field_update(body: object) -> FieldUpdate:
+UPDATE_KEYS = ("name", "position", "is_required", "is_sortable", "reuse_deleted_ids")
+
+
+def parse_field_update(body: object, location: Location = (), *, strict: bool = False) -> FieldUpdate:
     """Validate a partial field update; ``null`` name or position means unchanged.
+
+    Args:
+        strict: Reject unknown members, as the configuration editor does.
 
     Raises:
         InputError: Invalid members, reported together.
     """
-    data = object_value(body)
+    data = object_value(body, location)
     issues = Issues()
     values = {
-        "name": issues.check(lambda: member(data, "name", name_value, nullable=True, optional=True)),
+        "name": issues.check(lambda: member(data, "name", name_value, location, nullable=True, optional=True)),
         "position": issues.check(lambda: member(
-            data, "position", lambda value, location: integer_value(value, 0, None, location),
+            data, "position", lambda value, at: integer_value(value, 0, None, at), location,
             nullable=True, optional=True,
         )),
-        "is_required": issues.check(lambda: member(data, "is_required", boolean_value, optional=True)),
-        "is_sortable": issues.check(lambda: member(data, "is_sortable", boolean_value, optional=True)),
-        "reuse_deleted_ids": issues.check(lambda: member(data, "reuse_deleted_ids", boolean_value, optional=True)),
+        "is_required": issues.check(lambda: member(data, "is_required", boolean_value, location, optional=True)),
+        "is_sortable": issues.check(lambda: member(data, "is_sortable", boolean_value, location, optional=True)),
+        "reuse_deleted_ids": issues.check(
+            lambda: member(data, "reuse_deleted_ids", boolean_value, location, optional=True)
+        ),
     }
-    issues.raise_any()
-    return {key: value for key, value in values.items() if value is not UNDEFINED}
+    if strict:
+        issues.reject_unknown(data, UPDATE_KEYS, location)
+    present = {key: value for key, value in values.items() if value is not UNDEFINED}
+    issues.raise_any(present)
+    return present
 
 
 def require_field(tx: Transaction, inventory_id: str, field_id: str) -> Field:

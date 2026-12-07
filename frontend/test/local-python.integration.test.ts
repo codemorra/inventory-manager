@@ -834,6 +834,8 @@ async function configurationScenario(call: Call) {
     { name: "a", options: [{ name: "" }, 5] },
     { name: "a", field_type: "unknown", is_required: "yes" },
     { name: "a", max_length: 1001 },
+    { name: "a", max_length: 0.5 },
+    { name: "", reuse_deleted_ids: true, options: [{ name: "" }] },
   ])
     await call("POST", fields, body);
   await call("PATCH", `${fields}/${label.id}`, {
@@ -859,8 +861,283 @@ async function configurationScenario(call: Call) {
   await call("GET", "/inventories");
 }
 
+/** Exercise atomic editor drafts, their validation, conflicts and rollbacks. */
+async function editorScenario(call: Call) {
+  const inventory = await call("POST", "/inventories", { name: "Draft" });
+  const base = `/inventories/${inventory.id}`;
+  const configuration = `${base}/configuration`;
+  const label = await call("POST", `${base}/fields`, { name: "Label" });
+  const state = (await call("POST", `${base}/fields`, {
+    name: "State",
+    field_type: "select",
+    options: [{ name: "New" }],
+  })) as unknown as { id: string; options: { id: string }[] };
+  const revision = async () =>
+    (
+      (await call("GET", configuration)) as unknown as {
+        inventory: { configuration_revision: number };
+      }
+    ).inventory.configuration_revision;
+  const twice = [
+    { action: "delete", field_id: "a" },
+    { action: "delete", field_id: "a" },
+  ];
+  for (const body of [
+    {},
+    { expected_revision: "1" },
+    { expected_revision: 1.5, inventory: 5 },
+    { expected_revision: 2 ** 53 },
+    { expected_revision: 0, fields: twice },
+    { expected_revision: 1, extra: 1, fields: twice },
+    { expected_revision: 1, inventory: { group_id: null, name: 3 } },
+    { expected_revision: 1, inventory: null, fields: null, field_order: null },
+    { expected_revision: 1, fields: [{ action: "nope" }, 5, {}] },
+    {
+      expected_revision: 1,
+      fields: [{ action: "update", field_id: "", data: { x: 1 } }],
+    },
+    {
+      expected_revision: 1,
+      fields: [{ action: "create", data: { name: "a" }, extra: 1 }],
+    },
+    {
+      expected_revision: 1,
+      field_order: [{}, { field_id: "a", client_id: "b" }, { field_id: 5 }, 5],
+    },
+    {
+      expected_revision: 1,
+      fields: [
+        { action: "update", field_id: "a", data: { position: null } },
+        { action: "delete", field_id: "a" },
+        { action: "create", client_id: "", data: { name: "x" } },
+        { action: "create", client_id: "", data: { name: "" } },
+      ],
+      options: [
+        { action: "delete", field_id: "a", option_id: "o" },
+        { action: "update", field_id: "b", option_id: "o", data: {} },
+        { action: "update", field_id: "b", option_id: "o", data: { y: 1 } },
+      ],
+      field_order: [],
+    },
+    { expected_revision: 1, fields: Array(1001).fill(twice[0]) },
+  ])
+    await call("PATCH", configuration, body);
+  await call("PATCH", "/inventories/unknown/configuration", {
+    expected_revision: 1,
+  });
+  await call("PATCH", configuration, { expected_revision: 1 });
+  const current = await revision();
+  // Each failure below must leave the revision and the configuration unchanged.
+  for (const body of [
+    {
+      inventory: { name: "Lost" },
+      fields: [{ action: "update", field_id: "unknown", data: {} }],
+    },
+    {
+      fields: [
+        {
+          action: "update",
+          field_id: label.id,
+          data: { reuse_deleted_ids: true },
+        },
+      ],
+    },
+    { fields: [{ action: "delete", field_id: "unknown" }] },
+    {
+      options: [{ action: "delete", field_id: state.id, option_id: "unknown" }],
+    },
+    {
+      options: [{ action: "create", field_id: label.id, data: { name: "x" } }],
+    },
+    {
+      fields: [{ action: "create", client_id: "c", data: { name: "Size" } }],
+      field_order: [{ client_id: "c" }, { field_id: label.id }],
+    },
+  ])
+    await call("PATCH", configuration, { expected_revision: current, ...body });
+  await call("PATCH", configuration, {
+    expected_revision: current,
+    inventory: { name: " Draft 2 ", description: "Notes" },
+    fields: [
+      {
+        action: "create",
+        client_id: "size",
+        data: { name: "Size", field_type: "number", extra: true },
+      },
+      {
+        action: "create",
+        client_id: "seq",
+        data: { name: "No.", field_type: "id" },
+      },
+      {
+        action: "update",
+        field_id: label.id,
+        data: { name: "Title", is_required: true },
+      },
+    ],
+    options: [
+      { action: "create", field_id: state.id, data: { name: "Used" } },
+      {
+        action: "update",
+        field_id: state.id,
+        option_id: state.options[0].id,
+        data: { name: "Fresh" },
+      },
+    ],
+    field_order: [
+      { client_id: "size" },
+      { field_id: state.id },
+      { client_id: "seq" },
+      { field_id: label.id },
+    ],
+  });
+  await call("PATCH", configuration, { expected_revision: current });
+  await call("PATCH", configuration, { expected_revision: current + 1 });
+}
+
+/** Exercise template validation, revisions, capture, instantiation and deletion. */
+async function templateScenario(call: Call) {
+  const templates = "/inventory-templates";
+  for (const body of [
+    {},
+    [],
+    { name: "a" },
+    { name: 5, fields: 3 },
+    { name: "", fields: [] },
+    { name: "a", description: 5, fields: [] },
+    { name: "a", fields: null },
+    { name: "a", fields: [], extra: 1 },
+    { name: "a", fields: [{ name: "x" }] },
+    { name: "a", fields: [{ name: "x", field_type: "number", max_length: 3 }] },
+    {
+      name: "a",
+      fields: [
+        {
+          name: "x",
+          field_type: "text",
+          max_length: "5",
+          options: [{ name: "o" }],
+        },
+        {
+          name: "y",
+          field_type: "text",
+          options: [{ name: "o" }],
+          extra: 1,
+        },
+      ],
+    },
+    { name: "a", source_inventory_id: "x" },
+    {
+      name: "a",
+      source_inventory_id: "s",
+      expected_configuration_revision: 1.5,
+    },
+    { name: "a", source_inventory_id: "", expected_configuration_revision: 0 },
+    {
+      name: "a",
+      source_inventory_id: "x",
+      expected_configuration_revision: 1,
+      fields: [],
+    },
+  ])
+    await call("POST", templates, body);
+  const kit = await call("POST", templates, {
+    name: " Kit ",
+    description: "Parts",
+    fields: [
+      { name: "Label", field_type: "text" },
+      {
+        name: "State",
+        field_type: "select",
+        is_required: true,
+        options: [{ name: "A" }, { name: "A" }],
+      },
+      { name: "No.", field_type: "id", reuse_deleted_ids: true },
+      { name: "Note", field_type: "text", max_length: 20, is_sortable: false },
+    ],
+  });
+  const source = await call("POST", "/inventories", { name: "Source" });
+  await call("POST", `/inventories/${source.id}/fields`, {
+    name: "Size",
+    field_type: "number",
+  });
+  await call("POST", `/inventories/${source.id}/fields`, {
+    name: "Kind",
+    field_type: "multiselect",
+    options: [{ name: "x" }, { name: "y" }],
+  });
+  const capture = { name: "Captured", source_inventory_id: source.id };
+  await call("POST", templates, {
+    ...capture,
+    expected_configuration_revision: 4,
+  });
+  const captured = await call("POST", templates, {
+    ...capture,
+    expected_configuration_revision: 5,
+  });
+  await call("POST", templates, {
+    name: "x",
+    source_inventory_id: "unknown",
+    expected_configuration_revision: 1,
+  });
+  const path = `${templates}/${kit.id}`;
+  await call("GET", templates);
+  await call("GET", path);
+  await call("GET", `${templates}/unknown`);
+  await call("PATCH", path, { expected_revision: 0 });
+  await call("PATCH", path, { expected_revision: 1, name: null, x: 1 });
+  await call("PATCH", path, { expected_revision: 2, name: "Late" });
+  await call("PATCH", path, { expected_revision: 1 });
+  await call("PATCH", path, {
+    expected_revision: 2,
+    name: "Kit 2",
+    description: null,
+    fields: [
+      { name: "Only", field_type: "text" },
+      { name: "Pick", field_type: "select", options: [{ name: "p" }] },
+      { name: "Seq", field_type: "id" },
+    ],
+  });
+  await call("PATCH", `${templates}/unknown`, { expected_revision: 1 });
+  const instances = `${path}/inventories`;
+  for (const body of [
+    { name: "a", expected_revision: 3, field_indexes: [0, 0] },
+    { name: "a", expected_revision: 3, field_indexes: [-1, 1.5] },
+    { name: "a", expected_revision: 3, field_indexes: [-1, -1] },
+    { name: "a", expected_revision: 3, other: 1 },
+    { name: "a", expected_revision: 2 },
+    { name: "a", expected_revision: 3, field_indexes: [5] },
+    { name: "a", expected_revision: 3, group_id: "unknown" },
+  ])
+    await call("POST", instances, body);
+  await call("POST", `${templates}/unknown/inventories`, {
+    name: "a",
+    expected_revision: 1,
+  });
+  await call("POST", instances, {
+    name: "From kit",
+    description: "x",
+    expected_revision: 3,
+    field_indexes: [2, 0],
+  });
+  await call("POST", instances, { name: "Full kit", expected_revision: 3 });
+  await call("POST", `${templates}/${captured.id}/inventories`, {
+    name: "Copy",
+    expected_revision: 1,
+    field_indexes: [],
+  });
+  await call("DELETE", path);
+  await call("DELETE", path, { expected_revision: 1 });
+  await call("DELETE", path, { expected_revision: 3, x: 1 });
+  await call("DELETE", path, { expected_revision: 3 });
+  await call("GET", path);
+  await call("DELETE", path, { expected_revision: 4 });
+  await call("GET", templates);
+  await call("GET", "/inventories");
+}
+
 test.skipIf(!python)(
-  "group, inventory, field and option writes match TypeScript",
+  "group, inventory, field, option, editor and template writes match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
     const children: ChildProcess[] = [];
@@ -873,12 +1150,18 @@ test.skipIf(!python)(
         startPythonBackend(join(work, "python"), tokenFile, children),
       ]);
       const [ts, py] = origins.map((origin) => recorder(origin, apiToken));
-      await configurationScenario(ts.call);
-      await configurationScenario(py.call);
+      for (const scenario of [
+        configurationScenario,
+        editorScenario,
+        templateScenario,
+      ]) {
+        await scenario(ts.call);
+        await scenario(py.call);
+      }
       // Guard against both backends failing the scenario in the same way.
       expect(
         new Set(ts.log.map((entry) => (entry as { status: number }).status)),
-      ).toEqual(new Set([200, 201, 204, 404, 422]));
+      ).toEqual(new Set([200, 201, 204, 404, 409, 422]));
       expect(py.log).toEqual(ts.log);
     } finally {
       await Promise.all(children.map(stopChild));

@@ -15,6 +15,7 @@ from .groups import SqliteGroups
 from .inventories import SqliteInventories
 from .items import SqliteItems
 from .options import SqliteOptions
+from .templates import SqliteTemplates
 from .views import SqliteViews
 
 
@@ -29,6 +30,7 @@ class SqliteTransaction:
         self.connection = connection
         self.groups = SqliteGroups(connection)
         self.inventories = SqliteInventories(connection)
+        self.templates = SqliteTemplates(connection)
         self.fields = SqliteFields(connection)
         self.options = SqliteOptions(connection)
         self.items = SqliteItems(connection)

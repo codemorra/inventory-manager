@@ -10,6 +10,7 @@ from .groups import group_routes
 from .inventories import inventory_routes
 from .items import item_routes
 from .preferences import preference_routes
+from .templates import template_routes
 
 
 def local_routes(root: Path, store: SqliteStore) -> ApiRouter:
@@ -17,6 +18,7 @@ def local_routes(root: Path, store: SqliteStore) -> ApiRouter:
     router = ApiRouter(prefix="/api")
     router.include_router(group_routes(store))
     router.include_router(inventory_routes(store))
+    router.include_router(template_routes(store))
     router.include_router(field_routes(store))
     router.include_router(item_routes(store))
     router.include_router(attachment_routes(root / "data" / "attachments", store))

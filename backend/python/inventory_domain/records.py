@@ -66,6 +66,24 @@ class Field:
 
 
 @dataclass(frozen=True, slots=True)
+class Template:
+    """A structure-only blueprint with its own revision.
+
+    ``fields`` holds the ordered field definitions as stored JSON objects with
+    the members ``name``, ``field_type``, ``max_length``, ``is_required``,
+    ``is_sortable``, ``reuse_deleted_ids`` and ``options`` (``[{"name": …}]``).
+    """
+
+    id: str
+    name: str
+    description: str | None
+    revision: int
+    fields: tuple[dict[str, JSONValue], ...]
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
 class Attachment:
     """Managed file metadata; ``item_id`` is ``None`` while the upload is staged."""
 

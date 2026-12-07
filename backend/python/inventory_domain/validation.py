@@ -6,7 +6,7 @@ API clients receive the same ``loc``/``type``/``msg`` lists.
 
 import math
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Final
 
 from pydantic import ValidationError
@@ -71,8 +71,15 @@ def received(value: object) -> str:
 
 
 def type_issue(location: Location, expected: str, value: object) -> Issue:
-    """Describe a value of the wrong JSON type."""
-    return Issue(location, "invalid_type", f"Invalid input: expected {expected}, received {received(value)}")
+    """Describe a value of the wrong JSON type; Zod skips enclosing refinements after it."""
+    return Issue(
+        location, "invalid_type", f"Invalid input: expected {expected}, received {received(value)}", aborts=True
+    )
+
+
+def aborted(issues: Iterable[Issue]) -> bool:
+    """Tell whether Zod would skip enclosing refinements after these issues."""
+    return any(issue.aborts for issue in issues)
 
 
 def name_value(value: object, location: Location = ()) -> str:
@@ -87,45 +94,54 @@ def name_value(value: object, location: Location = ()) -> str:
     if not isinstance(value, str):
         raise InputError([type_issue(location, "string", value)])
     if len(value) > 255:
-        raise InputError([Issue(location, "value_error", "Name must contain at most 255 characters.")])
+        raise InputError([Issue(location, "value_error", "Name must contain at most 255 characters.")], value)
     trimmed = NAME_EDGES.sub("", value)
     if not trimmed:
-        raise InputError([Issue(location, "value_error", "Name must not be empty.")])
+        raise InputError([Issue(location, "value_error", "Name must not be empty.")], trimmed)
     return trimmed
 
 
 def integer_value(
-    value: object, minimum: int, maximum: int | None = None, location: Location = ()
+    value: object, minimum: int, maximum: int | None = None, location: Location = (),
+    *, coerce: bool = True, exclusive_minimum: bool = False,
 ) -> int:
-    """Accept a safe integer, a boolean or an integer string like ``integerSchema``.
+    """Accept a safe integer like ``integerSchema`` or a strict ``z.number().int()``.
 
-    Strings may use ``_`` digit separators and a ``.0`` suffix.
+    With ``coerce``, booleans and integer strings (with ``_`` digit separators
+    and a ``.0`` suffix) are accepted as well. ``exclusive_minimum`` reproduces
+    ``.positive()``-style bounds.
 
     Raises:
         InputError: The value is not an integer or lies outside the bounds.
     """
-    if isinstance(value, bool):
+    if coerce and isinstance(value, bool):
         value = int(value)
-    elif isinstance(value, str):
+    elif coerce and isinstance(value, str):
         candidate = JS_TRIM_EDGES.sub("", value)
         if INTEGER_TEXT.fullmatch(candidate):
             # Like ``Number(text)``: overlong literals round or overflow to Infinity.
             value = float(candidate.replace("_", ""))
-    if not isinstance(value, (int, float)) or (isinstance(value, float) and not math.isfinite(value)):
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
         raise InputError([type_issue(location, "number", value)])
-    issues = []
     if not float(value).is_integer():
-        issues.append(type_issue(location, "int", value))
-    elif value > MAX_SAFE_INTEGER:
+        # Zod stops the remaining checks of the number after this issue.
+        raise InputError([type_issue(location, "int", value)])
+    issues = []
+    if value > MAX_SAFE_INTEGER:
         issues.append(Issue(location, "too_big", f"Too big: expected int to be <={MAX_SAFE_INTEGER}"))
     elif value < -MAX_SAFE_INTEGER:
         issues.append(Issue(location, "too_small", f"Too small: expected int to be >=-{MAX_SAFE_INTEGER}"))
-    if value < minimum:
+    if exclusive_minimum and value <= minimum:
+        issues.append(Issue(location, "too_small", f"Too small: expected number to be >{minimum}"))
+    elif not exclusive_minimum and value < minimum:
         issues.append(Issue(location, "too_small", f"Too small: expected number to be >={minimum}"))
     if maximum is not None and value > maximum:
         issues.append(Issue(location, "too_big", f"Too big: expected number to be <={maximum}"))
     if issues:
-        raise InputError(issues)
+        raise InputError(issues, int(value))
     return int(value)
 
 
@@ -151,21 +167,39 @@ class Issues:
         self.items: list[Issue] = []
 
     def check[T](self, parse: Callable[[], T]) -> T | None:
-        """Run a member parser and keep its issues instead of stopping."""
+        """Run a member parser and keep its issues instead of stopping.
+
+        Returns:
+            The parsed value, the partial value of a failure that does not
+            abort, or ``None``.
+        """
         try:
             return parse()
         except InputError as error:
             self.items.extend(error.issues)
-            return None
+            return error.value
 
-    def raise_any(self) -> None:
-        """Raise the collected issues, if any."""
+    @property
+    def aborted(self) -> bool:
+        """Whether enclosing refinements must be skipped, as in Zod."""
+        return aborted(self.items)
+
+    def reject_unknown(self, data: dict, known: Iterable[str], location: Location = ()) -> None:
+        """Report members outside ``known`` like a Zod ``strictObject``."""
+        unknown = [key for key in data if key not in known]
+        if unknown:
+            label = "key" if len(unknown) == 1 else "keys"
+            names = ", ".join(f'"{key}"' for key in unknown)
+            self.items.append(Issue(location, "unrecognized_keys", f"Unrecognized {label}: {names}"))
+
+    def raise_any(self, value: object = None) -> None:
+        """Raise the collected issues, if any, with ``value`` as the partial result."""
         if self.items:
-            raise InputError(self.items)
+            raise InputError(self.items, None if self.aborted else value)
 
 
 def object_value(value: object, location: Location = ()) -> dict:
-    """Require a JSON object; unknown keys are ignored by the callers like Zod's ``strip``."""
+    """Require a JSON object; callers ignore unknown keys like Zod's ``strip`` or reject them."""
     if not isinstance(value, dict):
         raise InputError([type_issue(location, "object", value)])
     return value
@@ -176,7 +210,9 @@ def string_value(value: object, location: Location = (), *, min_length: int = 0)
     if not isinstance(value, str):
         raise InputError([type_issue(location, "string", value)])
     if len(value.encode("utf-16-le")) // 2 < min_length:
-        raise InputError([Issue(location, "too_small", f"Too small: expected string to have >={min_length} characters")])
+        raise InputError(
+            [Issue(location, "too_small", f"Too small: expected string to have >={min_length} characters")], value
+        )
     return value
 
 
@@ -191,7 +227,7 @@ def enum_value[T: str](value: object, choices: tuple[T, ...], location: Location
     """Require one of the given strings."""
     if not isinstance(value, str) or value not in choices:
         expected = "|".join(f'"{choice}"' for choice in choices)
-        raise InputError([Issue(location, "invalid_value", f"Invalid option: expected one of {expected}")])
+        raise InputError([Issue(location, "invalid_value", f"Invalid option: expected one of {expected}", aborts=True)])
     return value
 
 
@@ -202,11 +238,44 @@ def array_value[T](
     if not isinstance(value, list):
         raise InputError([type_issue(location, "array", value)])
     if len(value) > maximum:
-        raise InputError([Issue(location, "too_big", f"Too big: expected array to have <={maximum} items")])
+        raise InputError([Issue(location, "too_big", f"Too big: expected array to have <={maximum} items", aborts=True)])
     issues = Issues()
     parsed = [issues.check(lambda: parse(entry, (*location, index))) for index, entry in enumerate(value)]
-    issues.raise_any()
+    issues.raise_any(parsed)
     return parsed
+
+
+def union_value[T](value: object, parsers: Iterable[Callable[[object, Location], T]], location: Location = ()) -> T:
+    """Return the first successful alternative like ``z.union``.
+
+    If exactly one alternative failed without aborting, its issues are reported;
+    otherwise a single ``invalid_union`` issue replaces the alternatives' issues.
+    """
+    failures = []
+    for parse in parsers:
+        try:
+            return parse(value, location)
+        except InputError as error:
+            failures.append(error)
+    viable = [error for error in failures if not aborted(error.issues)]
+    if len(viable) == 1:
+        raise viable[0]
+    raise InputError([Issue(location, "invalid_union", "Invalid input", aborts=True)])
+
+
+def tagged_value[T](
+    value: object, key: str, branches: dict[str, Callable[[dict, Location], T]], location: Location = ()
+) -> T:
+    """Select an object parser by the string in ``key`` like ``z.discriminatedUnion``."""
+    data = object_value(value, location)
+    tag = data.get(key)
+    parse = branches.get(tag) if isinstance(tag, str) else None
+    if parse is None:
+        choices = " | ".join(f"'{choice}'" for choice in branches)
+        raise InputError([Issue(
+            (*location, key), "invalid_union", f"Invalid discriminator value. Expected {choices}", aborts=True
+        )])
+    return parse(data, location)
 
 
 def member[T](

@@ -4,7 +4,7 @@ Key order follows the TypeScript responses; internal columns such as hashes,
 purge flags and automatic ID high-water marks are never exposed.
 """
 
-from inventory_domain.records import Attachment, Field, Group, Inventory, Item, Option, ViewPreference
+from inventory_domain.records import Attachment, Field, Group, Inventory, Item, Option, Template, ViewPreference
 
 
 def group_response(group: Group) -> dict:
@@ -21,6 +21,23 @@ def inventory_response(inventory: Inventory) -> dict:
         "created_at": inventory.created_at,
         "updated_at": inventory.updated_at,
     }
+
+
+def template_response(template: Template) -> dict:
+    return {
+        "id": template.id,
+        "name": template.name,
+        "description": template.description,
+        "revision": template.revision,
+        "fields": list(template.fields),
+        "created_at": template.created_at,
+        "updated_at": template.updated_at,
+    }
+
+
+def configuration_response(inventory: Inventory, fields: list[Field]) -> dict:
+    """Project the editor's consistent view of an inventory and its fields."""
+    return {"inventory": inventory_response(inventory), "fields": [field_response(field) for field in fields]}
 
 
 def option_response(option: Option) -> dict:

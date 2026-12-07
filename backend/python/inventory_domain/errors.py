@@ -1,6 +1,6 @@
 """Stable domain failures and request validation issues."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 
@@ -45,16 +45,27 @@ class Issue:
         loc: Path inside the request body, without the leading ``"body"``.
         type: Zod issue code, with ``custom`` reported as ``value_error``.
         msg: Human-readable explanation.
+        aborts: Whether Zod stops refinements of enclosing schemas after this
+            issue (type, enum and union mismatches, oversized arrays). Range,
+            length, key and rule issues let enclosing refinements still run.
     """
 
     loc: tuple[str | int, ...]
     type: str
     msg: str
+    aborts: bool = field(default=False, compare=False)
 
 
 class InputError(Exception):
-    """Reject new user input before any persistence change."""
+    """Reject new user input before any persistence change.
 
-    def __init__(self, issues: list[Issue]):
+    Attributes:
+        issues: The problems found, in Zod's reporting order.
+        value: The parsed value despite the issues, which enclosing rules
+            inspect like Zod refinements; ``None`` if parsing aborted.
+    """
+
+    def __init__(self, issues: list[Issue], value: object = None):
         super().__init__("; ".join(issue.msg for issue in issues))
         self.issues = tuple(issues)
+        self.value = value

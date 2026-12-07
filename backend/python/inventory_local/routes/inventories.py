@@ -1,7 +1,8 @@
-"""Inventory metadata routes and the editor's configuration read."""
+"""Inventory metadata routes and the configuration editor."""
 
 from fastapi import Request
 
+from inventory_domain.editor import parse_draft, save_draft
 from inventory_domain.inventories import (
     create_inventory, parse_inventory_create, parse_inventory_update, require_inventory, update_inventory,
 )
@@ -9,7 +10,7 @@ from inventory_domain.inventories import (
 from ..contract import ApiRouter, read_json
 from ..sqlite import SqliteStore
 from .transactions import in_transaction
-from .responses import field_response, inventory_response
+from .responses import configuration_response, inventory_response
 
 
 def inventory_routes(store: SqliteStore) -> ApiRouter:
@@ -41,9 +42,11 @@ def inventory_routes(store: SqliteStore) -> ApiRouter:
     def configuration(inventory_id: str) -> dict:
         with store.transaction() as tx:
             inventory = require_inventory(tx, inventory_id)
-            return {
-                "inventory": inventory_response(inventory),
-                "fields": [field_response(field) for field in tx.fields.list(inventory_id)],
-            }
+            return configuration_response(inventory, tx.fields.list(inventory_id))
+
+    @router.patch("/inventories/{inventory_id}/configuration")
+    async def save_configuration(inventory_id: str, request: Request) -> dict:
+        draft = parse_draft(await read_json(request))
+        return await in_transaction(store, lambda tx: configuration_response(*save_draft(tx, inventory_id, draft)))
 
     return router

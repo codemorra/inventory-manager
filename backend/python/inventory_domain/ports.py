@@ -16,7 +16,7 @@ from contextlib import AbstractContextManager
 from typing import Protocol
 
 from .json_values import JSONValue
-from .records import Attachment, Field, Group, Inventory, Item, Option, ViewPreference
+from .records import Attachment, Field, Group, Inventory, Item, Option, Template, ViewPreference
 
 
 class GroupRepository(Protocol):
@@ -51,6 +51,42 @@ class InventoryRepository(Protocol):
 
     def update(self, inventory_id: str, changes: dict[str, object], updated_at: str) -> Inventory:
         """Change ``name``, ``description`` or ``group_id`` and advance the configuration revision."""
+        ...
+
+    def claim_configuration(self, inventory_id: str, expected: int, limit: int, updated_at: str) -> bool:
+        """Advance the configuration revision if it equals ``expected`` and stays below ``limit``.
+
+        Returns:
+            Whether the active inventory matched and was advanced.
+        """
+        ...
+
+
+class TemplateRepository(Protocol):
+    def list(self) -> list[Template]:
+        """Return active templates ordered by name, then ID."""
+        ...
+
+    def get(self, template_id: str) -> Template | None:
+        ...
+
+    def create(self, template: Template) -> Template:
+        ...
+
+    def claim(self, template_id: str, expected: int, limit: int, updated_at: str) -> bool:
+        """Advance the revision if it equals ``expected`` and stays below ``limit``.
+
+        Returns:
+            Whether the active template matched and was advanced.
+        """
+        ...
+
+    def update(self, template_id: str, changes: dict[str, object], updated_at: str) -> Template | None:
+        """Change ``name``, ``description``, ``fields`` or ``deleted_at`` of an active template.
+
+        Returns:
+            The changed template, or ``None`` if it is now deleted.
+        """
         ...
 
 
@@ -175,6 +211,7 @@ class ViewRepository(Protocol):
 class Transaction(Protocol):
     groups: GroupRepository
     inventories: InventoryRepository
+    templates: TemplateRepository
     fields: FieldRepository
     options: OptionRepository
     items: ItemRepository
