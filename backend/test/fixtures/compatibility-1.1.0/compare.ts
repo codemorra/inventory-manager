@@ -14,15 +14,34 @@ type Item = {
   attachments?: Attachment[];
 };
 
+/** Adjust the comparison for backends without the HTTP restore and archive routes. */
+export interface CompatibilityOptions {
+  /** Headers sent with every request, such as a bearer token. */
+  headers?: Record<string, string>;
+  /**
+   * The runtime already holds the restored 1.1.0 backup, so the empty-runtime,
+   * readiness, CORS and HTTP restore checks are skipped.
+   */
+  restored?: boolean;
+  /** Check the HTTP export and import round trip (default true). */
+  exchange?: boolean;
+}
+
 /**
  * Verify the published 1.1.0 HTTP contracts using copied backup and archive bytes.
  * @param url A loopback API base URL on an isolated, empty runtime.
  * @param mode Use legacy expectations before K1 or current expectations after it.
+ * @param options Skip the parts a backend under qualification does not serve over HTTP.
  * @throws AssertionError on a contract mismatch or when the runtime is not empty.
  */
 export async function compareCompatibility(
   url: string,
   mode: "legacy" | "current" = "current",
+  {
+    headers = {},
+    restored = false,
+    exchange = true,
+  }: CompatibilityOptions = {},
 ) {
   const base = new URL(url);
   assert.equal(base.protocol, "http:");
@@ -55,7 +74,11 @@ export async function compareCompatibility(
     expected: number,
     init?: RequestInit,
   ) => {
-    const response = await fetch(api + path, { redirect: "error", ...init });
+    const response = await fetch(api + path, {
+      redirect: "error",
+      ...init,
+      headers: { ...headers, ...init?.headers },
+    });
     if (response.status !== expected)
       assert.fail(
         `${init?.method ?? "GET"} ${path}: expected ${expected}, got ${response.status}: ${await response.text()}`,
@@ -86,45 +109,54 @@ export async function compareCompatibility(
     return entry;
   };
 
-  assert.deepEqual(await json("/inventories"), [], "Use an empty test runtime");
-  const readiness = await request("/health", 200, {
-    headers: { Origin: "http://localhost:5173" },
-  });
-  assert.deepEqual(await readiness.json(), { status: "ok" });
-  assert.equal(
-    readiness.headers.get("access-control-allow-origin"),
-    "http://localhost:5173",
-  );
-  const generation = readiness.headers.get("x-inventory-generation");
-  assert.ok(generation);
-  const head = await request("/health", 200, { method: "HEAD" });
-  assert.equal(await head.text(), "");
+  if (!restored) await restoreBackup();
 
-  const restore = await json<{ id: string; status: string; counts: object }>(
-    "/backup-restores",
-    201,
-    upload(backup),
-  );
-  assert.equal(restore.status, "ready");
-  assert.deepEqual(restore.counts, {
-    inventories: 1,
-    items: 2,
-    attachments: 1,
-  });
-  assert.deepEqual(await json("/inventories"), []);
-  const confirmation = await request(
-    `/backup-restores/${restore.id}/confirm`,
-    200,
-    {
-      method: "POST",
-      headers: { "X-Inventory-Generation": generation },
-    },
-  );
-  await confirmation.json();
-  const after = await request("/health", 200);
-  assert.ok(after.headers.get("x-inventory-generation"));
-  assert.notEqual(after.headers.get("x-inventory-generation"), generation);
-  await after.json();
+  /** Restore the backup over HTTP on an empty runtime, checking readiness and CORS. */
+  async function restoreBackup() {
+    assert.deepEqual(
+      await json("/inventories"),
+      [],
+      "Use an empty test runtime",
+    );
+    const readiness = await request("/health", 200, {
+      headers: { Origin: "http://localhost:5173" },
+    });
+    assert.deepEqual(await readiness.json(), { status: "ok" });
+    assert.equal(
+      readiness.headers.get("access-control-allow-origin"),
+      "http://localhost:5173",
+    );
+    const generation = readiness.headers.get("x-inventory-generation");
+    assert.ok(generation);
+    const head = await request("/health", 200, { method: "HEAD" });
+    assert.equal(await head.text(), "");
+
+    const restore = await json<{ id: string; status: string; counts: object }>(
+      "/backup-restores",
+      201,
+      upload(backup),
+    );
+    assert.equal(restore.status, "ready");
+    assert.deepEqual(restore.counts, {
+      inventories: 1,
+      items: 2,
+      attachments: 1,
+    });
+    assert.deepEqual(await json("/inventories"), []);
+    const confirmation = await request(
+      `/backup-restores/${restore.id}/confirm`,
+      200,
+      {
+        method: "POST",
+        headers: { "X-Inventory-Generation": generation },
+      },
+    );
+    await confirmation.json();
+    const after = await request("/health", 200);
+    assert.ok(after.headers.get("x-inventory-generation"));
+    assert.notEqual(after.headers.get("x-inventory-generation"), generation);
+    await after.json();
+  }
 
   /**
    * Check saved cells and the attachment through public routes, resolving generated IDs by name.
@@ -244,44 +276,52 @@ export async function compareCompatibility(
     ),
   );
 
-  const exported = await json<{ id: string }>(`${saved.path}/exports`, 201, {
-    method: "POST",
-  });
-  const download = `${saved.path}/exports/${exported.id}/download`;
-  await request(download, 405, { method: "HEAD" });
-  const result = await request(download, 200);
-  assert.equal(result.headers.get("content-type"), "application/zip");
-  assert.match(result.headers.get("content-disposition") ?? "", /^attachment;/);
-  assert.equal(result.headers.get("cache-control"), "no-store");
-  const zip = new Uint8Array(await result.arrayBuffer());
-  assert.equal(result.headers.get("content-length"), String(zip.length));
-  await json(download, 404);
+  if (exchange) await roundTrip();
 
-  for (const [name, bytes] of [
-    ["K0 archive", archive],
-    ["Export round trip", zip],
-  ] as const) {
-    const preview = await json<{
-      id: string;
-      status: string;
-      field_count: number;
-      item_count: number;
-      attachment_count: number;
-    }>("/inventory-imports", 201, upload(bytes));
-    assert.equal(preview.status, "ready");
-    assert.deepEqual(
-      [preview.field_count, preview.item_count, preview.attachment_count],
-      [4, 2, 1],
+  /** Export the restored inventory and import it and the K0 archive again. */
+  async function roundTrip() {
+    const exported = await json<{ id: string }>(`${saved.path}/exports`, 201, {
+      method: "POST",
+    });
+    const download = `${saved.path}/exports/${exported.id}/download`;
+    await request(download, 405, { method: "HEAD" });
+    const result = await request(download, 200);
+    assert.equal(result.headers.get("content-type"), "application/zip");
+    assert.match(
+      result.headers.get("content-disposition") ?? "",
+      /^attachment;/,
     );
-    const imported = await json<Inventory>(
-      `/inventory-imports/${preview.id}/confirm`,
-      200,
-      write({ name }),
-    );
-    assert.equal(imported.name, name);
-    assert.notEqual(imported.id, inventory.id);
-    const importedState = await checkInventory(imported);
-    assert.notEqual(importedState.first.id, saved.first.id);
+    assert.equal(result.headers.get("cache-control"), "no-store");
+    const zip = new Uint8Array(await result.arrayBuffer());
+    assert.equal(result.headers.get("content-length"), String(zip.length));
+    await json(download, 404);
+
+    for (const [name, bytes] of [
+      ["K0 archive", archive],
+      ["Export round trip", zip],
+    ] as const) {
+      const preview = await json<{
+        id: string;
+        status: string;
+        field_count: number;
+        item_count: number;
+        attachment_count: number;
+      }>("/inventory-imports", 201, upload(bytes));
+      assert.equal(preview.status, "ready");
+      assert.deepEqual(
+        [preview.field_count, preview.item_count, preview.attachment_count],
+        [4, 2, 1],
+      );
+      const imported = await json<Inventory>(
+        `/inventory-imports/${preview.id}/confirm`,
+        200,
+        write({ name }),
+      );
+      assert.equal(imported.name, name);
+      assert.notEqual(imported.id, inventory.id);
+      const importedState = await checkInventory(imported);
+      assert.notEqual(importedState.first.id, saved.first.id);
+    }
   }
 
   // The added entries make the gap visible to the old count-based append rule.
