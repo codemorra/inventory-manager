@@ -6,11 +6,12 @@ from secrets import compare_digest
 from uuid import uuid4
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from .persistence import InventoryStore, LocalError
+from .contract import ApiResponse, error_response, install_error_handlers
 from .routes import local_routes
+from .sqlite import SqliteStore
 
 
 def create_app(
@@ -20,21 +21,25 @@ def create_app(
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
     generation = str(uuid4())
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
-    app.include_router(local_routes(root, InventoryStore(root / "data" / "inventory.db")))
-
-    @app.exception_handler(LocalError)
-    async def local_error(request: Request, error: LocalError) -> JSONResponse:
-        return JSONResponse({"detail": error.detail}, status_code=error.status)
+    app = FastAPI(
+        docs_url=None, redoc_url=None, openapi_url=None,
+        default_response_class=ApiResponse, redirect_slashes=False,
+    )
+    app.include_router(local_routes(root, SqliteStore(root / "data" / "inventory.db")))
+    install_error_handlers(app)
 
     @app.middleware("http")
     async def require_local_request(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
+        path = request.scope["path"]
+        if path.startswith("/api/") and len(path) > len("/api/") and path.endswith("/"):
+            # Express routes ignore one trailing slash instead of redirecting.
+            request.scope["path"] = path[:-1]
         # Treat duplicate authority or Origin headers as ambiguous. The custom header
         # prevents browser forms from issuing a write, and we never grant CORS.
         if request.headers.getlist("host") != [authority]:
-            return JSONResponse({"detail": "Invalid local Host."}, status_code=400)
+            return error_response(400, "Invalid local Host.")
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origins = request.headers.getlist("origin")
             if origins:
@@ -49,15 +54,15 @@ def create_app(
                     and compare_digest(authorization[0].encode(), f"Bearer {api_token}".encode())
                 )
             if not allowed:
-                return JSONResponse({"detail": "Local write authorization required."}, status_code=403)
+                return error_response(403, "Local write authorization required.")
             seen = request.headers.getlist("x-inventory-generation")
             if seen and seen != [generation]:
-                return JSONResponse(
-                    {"detail": {
+                return error_response(
+                    409,
+                    {
                         "code": "application_data_changed",
                         "message": "The application data has changed. Reload before editing.",
-                    }},
-                    status_code=409,
+                    },
                     headers={"X-Inventory-Generation": generation},
                 )
         response = await call_next(request)

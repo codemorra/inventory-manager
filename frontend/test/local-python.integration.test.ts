@@ -143,6 +143,43 @@ async function patchWithForeignHost(
   });
 }
 
+/** Start the TypeScript backend on a data root and return its origin. */
+function startTsBackend(root: string, children: ChildProcess[]) {
+  const child = spawn(
+    process.execPath,
+    ["--import", "tsx", "--input-type=module", "-e", tsEntry],
+    {
+      cwd: backend,
+      env: { ...process.env, INVENTORY_DATA_DIR: root },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  children.push(child);
+  return endpoint(child);
+}
+
+/** Start the Python backend with a bearer token file and return its origin. */
+function startPythonBackend(
+  root: string,
+  tokenFile: string,
+  children: ChildProcess[],
+) {
+  const child = spawn(
+    python!,
+    [
+      "-m",
+      "inventory_local",
+      "--data-root",
+      root,
+      "--api-token-file",
+      tokenFile,
+    ],
+    { cwd: pythonDirectory, stdio: ["ignore", "pipe", "pipe"] },
+  );
+  children.push(child);
+  return endpoint(child);
+}
+
 /** Wait for the process to release its copied data root. */
 async function stopChild(child: ChildProcess) {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -163,36 +200,9 @@ test.skipIf(!python)(
     const tokenFile = join(work, "token");
     const children: ChildProcess[] = [];
 
-    function startTs(root: string) {
-      const child = spawn(
-        process.execPath,
-        ["--import", "tsx", "--input-type=module", "-e", tsEntry],
-        {
-          cwd: backend,
-          env: { ...process.env, INVENTORY_DATA_DIR: root },
-          stdio: ["ignore", "pipe", "pipe"],
-        },
-      );
-      children.push(child);
-      return endpoint(child);
-    }
-
-    function startPython(root: string) {
-      const child = spawn(
-        python!,
-        [
-          "-m",
-          "inventory_local",
-          "--data-root",
-          root,
-          "--api-token-file",
-          tokenFile,
-        ],
-        { cwd: pythonDirectory, stdio: ["ignore", "pipe", "pipe"] },
-      );
-      children.push(child);
-      return endpoint(child);
-    }
+    const startTs = (root: string) => startTsBackend(root, children);
+    const startPython = (root: string) =>
+      startPythonBackend(root, tokenFile, children);
 
     async function clients(origin: string, usePython: boolean) {
       vi.stubEnv("VITE_API_BASE_URL", `${origin}/api`);
@@ -486,6 +496,257 @@ test.skipIf(!python)(
     } finally {
       vi.unstubAllEnvs();
       vi.unstubAllGlobals();
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+const tsRules = `
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { caseFold } from "./src/validation/case-folding.ts";
+import { integerSchema, nameSchema } from "./src/validation/common.ts";
+const input = JSON.parse(readFileSync(process.env.RULE_INPUT, "utf8"));
+const fold = createHash("sha256");
+for (const [start, end] of input.assigned) {
+  for (let point = start; point < end; point++)
+    fold.update(caseFold(String.fromCodePoint(point))).update("\\0");
+}
+const check = (schema, value) => {
+  const result = schema.safeParse(value);
+  return result.success
+    ? { value: result.data }
+    : { issues: result.error.issues.map((issue) => ({
+        type: issue.code === "custom" ? "value_error" : issue.code,
+        msg: issue.message,
+      })) };
+};
+const view = new DataView(new ArrayBuffer(8));
+console.log(JSON.stringify({
+  assigned: input.assigned,
+  fold: fold.digest("hex"),
+  numbers: input.doubles.map((bits) => {
+    view.setBigUint64(0, BigInt("0x" + bits));
+    return JSON.stringify(view.getFloat64(0));
+  }),
+  parsed: input.literals.map((text) => JSON.stringify(JSON.parse(text))),
+  names: input.names.map((value) => check(nameSchema, value)),
+  integers: input.integers.map((value) => check(integerSchema(0, 1000), value)),
+}));
+`;
+
+const pythonRules = `
+import hashlib, struct, sys, unicodedata
+from pathlib import Path
+from inventory_domain import json_values
+from inventory_domain.errors import InputError
+from inventory_domain.validation import case_fold, integer_value, name_value
+data = json_values.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+# Compare the code points assigned in CPython's Unicode database (see case_fold).
+assigned, start = [], None
+for point in range(0x110001):
+    used = point < 0x110000 and unicodedata.category(chr(point)) not in {"Cn", "Cs"}
+    if used and start is None:
+        start = point
+    elif not used and start is not None:
+        assigned.append([start, point])
+        start = None
+fold = hashlib.sha256()
+for first, end in assigned:
+    for point in range(first, end):
+        fold.update(case_fold(chr(point)).encode())
+        fold.update(b"\\0")
+def check(rule, value):
+    try:
+        return {"value": rule(value)}
+    except InputError as error:
+        return {"issues": [{"type": issue.type, "msg": issue.msg} for issue in error.issues]}
+print(json_values.dumps({
+    "assigned": assigned,
+    "fold": fold.hexdigest(),
+    "numbers": [json_values.dumps(struct.unpack(">d", bytes.fromhex(bits))[0]) for bits in data["doubles"]],
+    "parsed": [json_values.dumps(json_values.loads(text)) for text in data["literals"]],
+    "names": [check(name_value, value) for value in data["names"]],
+    "integers": [check(lambda value: integer_value(value, 0, 1000), value) for value in data["integers"]],
+}))
+`;
+
+/** Produce finite IEEE doubles from a fixed-seed generator plus formatting boundaries. */
+function doubleBits() {
+  const bits: string[] = [];
+  const view = new DataView(new ArrayBuffer(8));
+  for (const value of [
+    0,
+    -0,
+    1,
+    0.1,
+    0.1 + 0.2,
+    1e21,
+    1e-7,
+    1e-6,
+    1.5e-7,
+    123e-20,
+    2 ** 53,
+    2 ** 53 + 2,
+    9.999999999999999e20,
+    5e-324,
+    Number.MAX_VALUE,
+    -4.35,
+  ]) {
+    view.setFloat64(0, value);
+    bits.push(view.getBigUint64(0).toString(16).padStart(16, "0"));
+  }
+  let state = 0x2545f4914f6cdd1dn;
+  while (bits.length < 5000) {
+    state =
+      (state * 6364136223846793005n + 1442695040888963407n) & (2n ** 64n - 1n);
+    // Skip NaN and Infinity, which JSON cannot represent.
+    if (((state >> 52n) & 0x7ffn) !== 0x7ffn)
+      bits.push(state.toString(16).padStart(16, "0"));
+  }
+  return bits;
+}
+
+test.skipIf(!python)(
+  "shared value rules match TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-rules-"));
+    try {
+      const input = join(work, "input.json");
+      await writeFile(
+        input,
+        JSON.stringify({
+          doubles: doubleBits(),
+          literals: [
+            "1.0",
+            "-0",
+            "9007199254740993",
+            "1e400",
+            "[1e-7, 2.50]",
+            '"\\ud800"',
+            '{"a":1,"a":2}',
+            "123456789012345678901234567890",
+            "0.1e1",
+            "-1.5E+3",
+            '" ä"',
+          ],
+          names: [
+            5,
+            null,
+            "",
+            "  ",
+            "x".repeat(255),
+            "x".repeat(256),
+            " a ",
+            "　b\n",
+            "﻿c",
+            true,
+            [],
+            {},
+            "\u0085d\u001c",
+          ],
+          integers: [
+            1.5,
+            -1,
+            1001,
+            "3",
+            " 4 ",
+            "1_0",
+            "1.00",
+            "x",
+            true,
+            null,
+            2 ** 60,
+            "٣",
+            "1e2",
+            "-0",
+            "+5",
+            " 7 ",
+            "\u00857",
+            "_1",
+            [],
+          ],
+        }),
+      );
+      const py = JSON.parse(
+        (
+          await run(python!, ["-c", pythonRules, input], {
+            cwd: pythonDirectory,
+          })
+        ).stdout,
+      ) as { assigned: unknown };
+      // Fold exactly the code points known to Python's Unicode database.
+      const rules = JSON.parse(await readFile(input, "utf8")) as object;
+      await writeFile(
+        input,
+        JSON.stringify({ ...rules, assigned: py.assigned }),
+      );
+      const ts = await run(
+        process.execPath,
+        ["--import", "tsx", "--input-type=module", "-e", tsRules],
+        { cwd: backend, env: { ...process.env, RULE_INPUT: input } },
+      );
+      expect(py).toEqual(JSON.parse(ts.stdout));
+    } finally {
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!python)(
+  "HTTP envelopes match TypeScript for routing and body failures",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-contract-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const origins = await Promise.all([
+        startTsBackend(join(work, "ts"), children),
+        startPythonBackend(join(work, "python"), tokenFile, children),
+      ]);
+      const unknown = randomUUID();
+      const items = `/api/inventories/${unknown}/items`;
+      const cases: [string, string, string?][] = [
+        ["GET", "/api/unknown"],
+        ["DELETE", "/api/inventories"],
+        ["GET", "/api/inventories/"],
+        ["HEAD", "/api/inventories"],
+        ["GET", `/api/inventories/${unknown}`],
+        ["GET", items],
+        ["PATCH", items, "{"],
+        ["PATCH", items, '"text"'],
+        ["PATCH", items, "NaN"],
+        ["PATCH", items, " ".repeat(1024 * 1024 + 1)],
+      ];
+      const [tsResults, pyResults] = await Promise.all(
+        origins.map((origin) =>
+          Promise.all(
+            cases.map(async ([method, path, body]) => {
+              const response = await networkFetch(origin + path, {
+                method,
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${apiToken}`,
+                },
+                body,
+              });
+              return {
+                case: `${method} ${path}`,
+                status: response.status,
+                type: response.headers.get("content-type"),
+                body: await response.text(),
+              };
+            }),
+          ),
+        ),
+      );
+      expect(pyResults).toEqual(tsResults);
+    } finally {
       await Promise.all(children.map(stopChild));
       await rm(work, { recursive: true, force: true });
     }
