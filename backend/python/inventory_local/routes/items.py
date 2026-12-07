@@ -1,13 +1,12 @@
 """Row reads and table saves."""
 
-import asyncio
-
 from fastapi import Request
 
 from inventory_domain.items import list_items, parse_batch, save_table
 
 from ..contract import ApiRouter, read_json
 from ..sqlite import SqliteStore
+from .transactions import in_transaction
 from .responses import item_response
 
 
@@ -22,11 +21,8 @@ def item_routes(store: SqliteStore) -> ApiRouter:
     @router.patch("/inventories/{inventory_id}/items")
     async def save_items(inventory_id: str, request: Request) -> list[dict]:
         batch = parse_batch(await read_json(request))
-
-        def save() -> list[dict]:
-            with store.transaction(write=True) as tx:
-                return [item_response(item) for item in save_table(tx, inventory_id, batch)]
-
-        return await asyncio.to_thread(save)
+        return await in_transaction(
+            store, lambda tx: [item_response(item) for item in save_table(tx, inventory_id, batch)]
+        )
 
     return router

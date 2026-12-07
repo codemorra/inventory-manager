@@ -753,3 +753,137 @@ test.skipIf(!python)(
   },
   30_000,
 );
+
+type Call = (
+  method: string,
+  path: string,
+  body?: unknown,
+) => Promise<{ id: string }>;
+
+/** Record one backend's responses with generated IDs and times replaced in order of appearance. */
+function recorder(origin: string, token: string) {
+  const log: unknown[] = [];
+  const ids = new Map<string, string>();
+  const normalize = (text: string) =>
+    text
+      .replace(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,
+        (id) => {
+          if (!ids.has(id)) ids.set(id, `id-${ids.size + 1}`);
+          return ids.get(id)!;
+        },
+      )
+      .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>");
+  const call: Call = async (method, path, body) => {
+    const response = await networkFetch(`${origin}/api${path}`, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await response.text();
+    log.push({
+      request: `${method} ${normalize(path)}`,
+      status: response.status,
+      body: normalize(text),
+    });
+    return (text ? JSON.parse(text) : {}) as { id: string };
+  };
+  return { call, log };
+}
+
+/** Exercise group, inventory, field and option writes including their failures. */
+async function configurationScenario(call: Call) {
+  const group = await call("POST", "/inventory-groups", {
+    name: " Tools\u3000",
+  });
+  await call("POST", "/inventory-groups", { name: "" });
+  await call("POST", "/inventory-groups", {});
+  await call("PATCH", `/inventory-groups/${group.id}`, { name: "Hardware" });
+  await call("PATCH", "/inventory-groups/unknown", { name: "x" });
+  const inventory = await call("POST", "/inventories", {
+    name: "Shelf",
+    group_id: group.id,
+    extra: true,
+  });
+  await call("POST", "/inventories", { name: "Other", group_id: "unknown" });
+  await call("POST", "/inventories", { name: 5, description: 6, group_id: "" });
+  const base = `/inventories/${inventory.id}`;
+  await call("PATCH", base, { description: "Back room", name: null });
+  await call("PATCH", base, { description: "Back room" });
+  await call("PATCH", base, { group_id: "unknown" });
+  const fields = `${base}/fields`;
+  const label = await call("POST", fields, { name: "Label", max_length: "40" });
+  await call("POST", fields, { name: "Count", field_type: "number" });
+  await call("POST", fields, { name: "No.", field_type: "id" });
+  const state = await call("POST", fields, {
+    name: "State",
+    field_type: "select",
+    options: [{ name: "New" }, { name: "Used" }],
+  });
+  for (const body of [
+    { name: "a", field_type: "select" },
+    {
+      name: "a",
+      field_type: "select",
+      options: [{ name: "x" }, { name: "X" }],
+    },
+    { name: "a", field_type: "text", reuse_deleted_ids: true, max_length: 5 },
+    { name: "a", options: [{ name: "" }, 5] },
+    { name: "a", field_type: "unknown", is_required: "yes" },
+    { name: "a", max_length: 1001 },
+  ])
+    await call("POST", fields, body);
+  await call("PATCH", `${fields}/${label.id}`, {
+    name: "Title",
+    position: "9",
+    is_required: true,
+  });
+  await call("PATCH", `${fields}/${label.id}`, { reuse_deleted_ids: true });
+  await call("PATCH", `${fields}/${label.id}`, { position: -1 });
+  await call("GET", `${fields}/${label.id}`);
+  await call("GET", `${fields}/unknown`);
+  const options = `${fields}/${state.id}/options`;
+  const broken = await call("POST", options, { name: "Broken" });
+  await call("POST", `${fields}/${label.id}/options`, { name: "x" });
+  await call("PATCH", `${options}/${broken.id}`, { name: "Defect" });
+  await call("PATCH", `${options}/${broken.id}`, {});
+  await call("PATCH", `${options}/unknown`, { name: "x" });
+  await call("GET", options);
+  await call("GET", `${base}/configuration`);
+  await call("DELETE", `/inventory-groups/${group.id}`);
+  await call("DELETE", `/inventory-groups/${group.id}`);
+  await call("GET", "/inventory-groups");
+  await call("GET", "/inventories");
+}
+
+test.skipIf(!python)(
+  "group, inventory, field and option writes match TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const origins = await Promise.all([
+        startTsBackend(join(work, "ts"), children),
+        startPythonBackend(join(work, "python"), tokenFile, children),
+      ]);
+      const [ts, py] = origins.map((origin) => recorder(origin, apiToken));
+      await configurationScenario(ts.call);
+      await configurationScenario(py.call);
+      // Guard against both backends failing the scenario in the same way.
+      expect(
+        new Set(ts.log.map((entry) => (entry as { status: number }).status)),
+      ).toEqual(new Set([200, 201, 204, 404, 422]));
+      expect(py.log).toEqual(ts.log);
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);

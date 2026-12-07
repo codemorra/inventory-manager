@@ -5,6 +5,10 @@ Domain services receive it explicitly and never commit, roll back or retry;
 any exception raised inside the adapter's transaction scope discards every
 change, including revisions, numbers and file claims. Read methods return only
 active (not deleted) records unless stated otherwise.
+
+Every change to an inventory's metadata, fields or options advances its
+configuration revision inside the same transaction; the Local SQLite schema
+does this with triggers, other adapters must do it explicitly.
 """
 
 from collections.abc import Iterable, Iterator
@@ -12,12 +16,25 @@ from contextlib import AbstractContextManager
 from typing import Protocol
 
 from .json_values import JSONValue
-from .records import Attachment, Field, Group, Inventory, Item, ViewPreference
+from .records import Attachment, Field, Group, Inventory, Item, Option, ViewPreference
 
 
 class GroupRepository(Protocol):
     def list(self) -> list[Group]:
         """Return groups ordered by name."""
+        ...
+
+    def get(self, group_id: str) -> Group | None:
+        ...
+
+    def create(self, group: Group) -> Group:
+        ...
+
+    def rename(self, group_id: str, name: str, updated_at: str) -> Group:
+        ...
+
+    def delete(self, group_id: str, deleted_at: str) -> None:
+        """Delete the group and remove it from its inventories, changing their configuration."""
         ...
 
 
@@ -27,6 +44,13 @@ class InventoryRepository(Protocol):
         ...
 
     def get(self, inventory_id: str) -> Inventory | None:
+        ...
+
+    def create(self, inventory: Inventory) -> Inventory:
+        ...
+
+    def update(self, inventory_id: str, changes: dict[str, object], updated_at: str) -> Inventory:
+        """Change ``name``, ``description`` or ``group_id`` and advance the configuration revision."""
         ...
 
 
@@ -39,8 +63,40 @@ class FieldRepository(Protocol):
         """Return a field only if it belongs to the inventory."""
         ...
 
+    def next_position(self, inventory_id: str) -> int:
+        """Return one past the largest active position, or 0."""
+        ...
+
+    def create(self, field: Field) -> None:
+        """Insert a field without options and advance the inventory's configuration revision."""
+        ...
+
+    def update(self, inventory_id: str, field_id: str, changes: dict[str, object], updated_at: str) -> Field:
+        """Change ``name``, ``position``, ``is_required``, ``is_sortable`` or ``reuse_deleted_ids``.
+
+        Advances the inventory's configuration revision.
+        """
+        ...
+
     def set_last_assigned_id(self, field_id: str, number: int) -> None:
-        """Store the automatic ID high-water mark."""
+        """Store the automatic ID high-water mark without a configuration change."""
+        ...
+
+
+class OptionRepository(Protocol):
+    def get(self, field_id: str, option_id: str) -> Option | None:
+        ...
+
+    def next_position(self, field_id: str) -> int:
+        """Return one past the largest active position, or 0."""
+        ...
+
+    def create(self, option: Option) -> Option:
+        """Insert an option and advance the inventory's configuration revision."""
+        ...
+
+    def rename(self, field_id: str, option_id: str, name: str, updated_at: str) -> Option:
+        """Rename an option and advance the inventory's configuration revision."""
         ...
 
 
@@ -120,6 +176,7 @@ class Transaction(Protocol):
     groups: GroupRepository
     inventories: InventoryRepository
     fields: FieldRepository
+    options: OptionRepository
     items: ItemRepository
     attachments: AttachmentRepository
     views: ViewRepository

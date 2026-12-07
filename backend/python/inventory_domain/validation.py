@@ -6,6 +6,7 @@ API clients receive the same ``loc``/``type``/``msg`` lists.
 
 import math
 import re
+from collections.abc import Callable
 from typing import Final
 
 from pydantic import ValidationError
@@ -141,3 +142,88 @@ def pydantic_issues(error: ValidationError) -> InputError:
             kind = "invalid_type"
         issues.append(Issue(tuple(issue["loc"]), kind, issue["msg"]))
     return InputError(issues)
+
+
+class Issues:
+    """Collect issues across the members of one object like a Zod object schema."""
+
+    def __init__(self) -> None:
+        self.items: list[Issue] = []
+
+    def check[T](self, parse: Callable[[], T]) -> T | None:
+        """Run a member parser and keep its issues instead of stopping."""
+        try:
+            return parse()
+        except InputError as error:
+            self.items.extend(error.issues)
+            return None
+
+    def raise_any(self) -> None:
+        """Raise the collected issues, if any."""
+        if self.items:
+            raise InputError(self.items)
+
+
+def object_value(value: object, location: Location = ()) -> dict:
+    """Require a JSON object; unknown keys are ignored by the callers like Zod's ``strip``."""
+    if not isinstance(value, dict):
+        raise InputError([type_issue(location, "object", value)])
+    return value
+
+
+def string_value(value: object, location: Location = (), *, min_length: int = 0) -> str:
+    """Require a string with at least ``min_length`` UTF-16 code units."""
+    if not isinstance(value, str):
+        raise InputError([type_issue(location, "string", value)])
+    if len(value.encode("utf-16-le")) // 2 < min_length:
+        raise InputError([Issue(location, "too_small", f"Too small: expected string to have >={min_length} characters")])
+    return value
+
+
+def boolean_value(value: object, location: Location = ()) -> bool:
+    """Require a JSON boolean."""
+    if not isinstance(value, bool):
+        raise InputError([type_issue(location, "boolean", value)])
+    return value
+
+
+def enum_value[T: str](value: object, choices: tuple[T, ...], location: Location = ()) -> T:
+    """Require one of the given strings."""
+    if not isinstance(value, str) or value not in choices:
+        expected = "|".join(f'"{choice}"' for choice in choices)
+        raise InputError([Issue(location, "invalid_value", f"Invalid option: expected one of {expected}")])
+    return value
+
+
+def array_value[T](
+    value: object, parse: Callable[[object, Location], T], location: Location = (), *, maximum: int
+) -> list[T]:
+    """Require an array of at most ``maximum`` elements, then parse each element."""
+    if not isinstance(value, list):
+        raise InputError([type_issue(location, "array", value)])
+    if len(value) > maximum:
+        raise InputError([Issue(location, "too_big", f"Too big: expected array to have <={maximum} items")])
+    issues = Issues()
+    parsed = [issues.check(lambda: parse(entry, (*location, index))) for index, entry in enumerate(value)]
+    issues.raise_any()
+    return parsed
+
+
+def member[T](
+    data: dict, key: str, parse: Callable[[object, Location], T], location: Location = (),
+    *, nullable: bool = False, optional: bool = False, default: object = UNDEFINED,
+) -> T | None | _Undefined:
+    """Read one object member with Zod's ``nullable``/``optional``/``default`` modifiers.
+
+    Returns:
+        The parsed value, ``None`` for an accepted ``null``, the default for an absent
+        member, or ``UNDEFINED`` for an absent optional member.
+    """
+    value = data.get(key, UNDEFINED)
+    if value is UNDEFINED and default is not UNDEFINED:
+        return default
+    if value is UNDEFINED and optional:
+        return UNDEFINED
+    if value is None and nullable:
+        return None
+    return parse(value, (*location, key))

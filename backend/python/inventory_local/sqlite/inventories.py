@@ -6,6 +6,7 @@ from inventory_domain.records import Inventory
 
 
 COLUMNS = "id, name, description, group_id, configuration_revision, created_at, updated_at"
+EDITABLE = ("name", "description", "group_id")
 
 
 class SqliteInventories:
@@ -22,3 +23,24 @@ class SqliteInventories:
             f"SELECT {COLUMNS} FROM inventories WHERE id = ? AND deleted_at IS NULL", (inventory_id,)
         ).mappings().one_or_none()
         return None if row is None else Inventory(**row)
+
+    def create(self, inventory: Inventory) -> Inventory:
+        self.db.exec_driver_sql(
+            """INSERT INTO inventories (id, name, description, group_id, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                inventory.id, inventory.name, inventory.description, inventory.group_id,
+                inventory.created_at, inventory.updated_at,
+            ),
+        )
+        return self.get(inventory.id)
+
+    def update(self, inventory_id: str, changes: dict[str, object], updated_at: str) -> Inventory:
+        columns = [name for name in EDITABLE if name in changes]
+        assignments = ", ".join(f"{name} = ?" for name in columns)
+        self.db.exec_driver_sql(
+            f"UPDATE inventories SET {assignments}, updated_at = ? WHERE id = ? AND deleted_at IS NULL",
+            (*(changes[name] for name in columns), updated_at, inventory_id),
+        )
+        # The metadata trigger runs after the update; read its revision and timestamp.
+        return self.get(inventory_id)

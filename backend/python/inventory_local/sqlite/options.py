@@ -1,0 +1,51 @@
+"""Field option rows."""
+
+from sqlalchemy.engine import Connection
+
+from inventory_domain.records import Option
+
+
+COLUMNS = "id, field_id, name, position, created_at, updated_at"
+
+
+class SqliteOptions:
+    def __init__(self, connection: Connection):
+        self.db = connection
+
+    def list(self, field_id: str) -> tuple[Option, ...]:
+        """Return the field's active options ordered by position, then ID."""
+        return tuple(Option(**row) for row in self.db.exec_driver_sql(
+            f"""SELECT {COLUMNS} FROM inventory_field_options
+            WHERE field_id = ? AND deleted_at IS NULL ORDER BY position, id""",
+            (field_id,),
+        ).mappings())
+
+    def get(self, field_id: str, option_id: str) -> Option | None:
+        row = self.db.exec_driver_sql(
+            f"""SELECT {COLUMNS} FROM inventory_field_options
+            WHERE id = ? AND field_id = ? AND deleted_at IS NULL""",
+            (option_id, field_id),
+        ).mappings().one_or_none()
+        return None if row is None else Option(**row)
+
+    def next_position(self, field_id: str) -> int:
+        return self.db.exec_driver_sql(
+            """SELECT COALESCE(MAX(position), -1) + 1 FROM inventory_field_options
+            WHERE field_id = ? AND deleted_at IS NULL""",
+            (field_id,),
+        ).scalar_one()
+
+    def create(self, option: Option) -> Option:
+        self.db.exec_driver_sql(
+            """INSERT INTO inventory_field_options (id, field_id, name, position, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (option.id, option.field_id, option.name, option.position, option.created_at, option.updated_at),
+        )
+        return option
+
+    def rename(self, field_id: str, option_id: str, name: str, updated_at: str) -> Option:
+        self.db.exec_driver_sql(
+            "UPDATE inventory_field_options SET name = ?, updated_at = ? WHERE id = ? AND field_id = ?",
+            (name, updated_at, option_id, field_id),
+        )
+        return self.get(field_id, option_id)
