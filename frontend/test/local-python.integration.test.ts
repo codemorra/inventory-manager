@@ -602,6 +602,51 @@ print(json_values.dumps({
 }))
 `;
 
+/**
+ * List the first differing inputs per rule; a deep comparison of corpora this
+ * large truncates its diff and hides the cause.
+ */
+function ruleDifferences(input: object, python: object, typescript: object) {
+  const sources: Record<string, string> = {
+    numbers: "doubles",
+    parsed: "literals",
+  };
+  const inputs = input as Record<string, unknown[]>;
+  const actual = python as Record<string, unknown>;
+  const expected = typescript as Record<string, unknown>;
+  return Object.keys({ ...expected, ...actual }).flatMap((key) => {
+    const [left, right] = [actual[key], expected[key]];
+    if (!Array.isArray(left) || !Array.isArray(right) || key === "assigned")
+      return JSON.stringify(left) === JSON.stringify(right)
+        ? []
+        : [{ key, python: left, typescript: right }];
+    return right
+      .map((value, index) => ({
+        key,
+        input: inputs[sources[key] ?? key]?.[index],
+        python: left[index],
+        typescript: value,
+      }))
+      .filter(
+        (entry) =>
+          JSON.stringify(entry.python) !== JSON.stringify(entry.typescript),
+      )
+      .concat(
+        left.length === right.length
+          ? []
+          : [
+              {
+                key,
+                input: "length",
+                python: left.length,
+                typescript: right.length,
+              },
+            ],
+      )
+      .slice(0, 5);
+  });
+}
+
 /** Produce finite IEEE doubles from a fixed-seed generator plus formatting boundaries. */
 function doubleBits() {
   const bits: string[] = [];
@@ -881,7 +926,7 @@ test.skipIf(!python)(
           maxBuffer: 64 * 1024 * 1024,
         },
       );
-      expect(py).toEqual(JSON.parse(ts.stdout));
+      expect(ruleDifferences(rules, py, JSON.parse(ts.stdout))).toEqual([]);
     } finally {
       await rm(work, { recursive: true, force: true });
     }
