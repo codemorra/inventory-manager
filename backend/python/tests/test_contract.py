@@ -34,7 +34,7 @@ class ContractTest(unittest.TestCase):
         return status, json.loads(content)
 
     def test_routing_failures_use_the_generic_not_found(self) -> None:
-        for method, path in (("GET", "/api/unknown"), ("DELETE", "/api/inventories"), ("POST", self.items_path)):
+        for method, path in (("GET", "/api/unknown"), ("DELETE", "/api/inventories"), ("PUT", self.items_path)):
             with self.subTest(method=method, path=path):
                 status, _, body = request(self.app, method, path, headers=WRITE_HEADERS)
                 self.assertEqual((status, json.loads(body)), (404, {"detail": "Not Found"}))

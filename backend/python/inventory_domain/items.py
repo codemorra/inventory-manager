@@ -1,22 +1,19 @@
-"""Row reads and atomic table saves.
+"""Row reads, single-row writes and atomic table saves."""
 
-The table save covers the qualified field types text, number, select,
-attachment and automatic IDs; drafts touching other field types are rejected
-as a whole while their saved values remain readable.
-"""
-
-import sys
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field as Constraint, StrictInt, ValidationError, model_validator
 
-from .errors import DomainError
+from .cells import CellInput, invalid_value, validate_values
+from .errors import DomainError, Issue
 from .identity import new_id, timestamp
 from .inventories import require_inventory
 from .json_values import MAX_SAFE_INTEGER
 from .ports import Transaction
 from .records import Field, Item
-from .validation import pydantic_issues
+from .validation import (
+    Issues, Location, array_value, integer_value, member, object_value, pydantic_issues, string_value,
+)
 
 
 Revision = Annotated[StrictInt, Constraint(ge=1, le=MAX_SAFE_INTEGER)]
@@ -89,11 +86,6 @@ def parse_batch(body: object) -> Batch:
         raise pydantic_issues(error) from error
 
 
-def invalid_value(message: str = "Inventory item values are invalid.") -> DomainError:
-    """Build the stable error for an invalid edit or file claim."""
-    return DomainError("invalid_inventory_item_value", message)
-
-
 def row_conflict() -> DomainError:
     """Build the stable stale-row error used by the table editor."""
     return DomainError("inventory_item_conflict", "The inventory item has changed. Reload it before saving.")
@@ -105,47 +97,111 @@ def list_items(tx: Transaction, inventory_id: str) -> list[Item]:
     return tx.items.list(inventory_id)
 
 
-def validate_cells(cells: list[Cell], definitions: dict[str, Field]) -> None:
-    """Check the qualified field types and enforce full replacement semantics."""
-    submitted = {cell.field_id: cell.value for cell in cells}
-    if len(cells) != len(submitted) or not submitted.keys() <= definitions.keys():
-        raise invalid_value()
-    for field in definitions.values():
-        value = submitted.get(field.id)
-        if field.field_type == "id":
-            continue
-        if field.field_type not in {"text", "number", "select", "attachment"}:
-            raise invalid_value("This field type is outside the Local qualification.")
-        if field.is_required and (
-            value is None or value == [] or (isinstance(value, str) and not value.strip())
-        ):
-            raise invalid_value()
-    for field_id, value in submitted.items():
-        field = definitions[field_id]
-        match field.field_type:
-            case "text":
-                valid = isinstance(value, str) and len(value) <= (field.max_length or 255)
-            case "number":
-                valid = type(value) in (int, float) and abs(value) <= sys.float_info.max
-            case "select":
-                valid = isinstance(value, str) and any(value == option.id for option in field.options)
-            case "attachment":
-                valid = (
-                    isinstance(value, list) and bool(value)
-                    and all(isinstance(file_id, str) and file_id for file_id in value)
-                    and len(set(value)) == len(value)
-                )
-            case _:
-                valid = False
-        if not valid:
-            raise invalid_value()
+def _cell(value: object, location: Location) -> CellInput:
+    """Validate one ``{"field_id", "value"}`` entry; unknown members are ignored."""
+    data = object_value(value, location)
+    issues = Issues()
+    field_id = issues.check(lambda: member(data, "field_id", string_value, location))
+    if "value" not in data:
+        issues.items.append(Issue((*location, "value"), "value_error", "Field value is required."))
+    issues.raise_any(CellInput(field_id, data.get("value")))
+    return CellInput(field_id, data["value"])
+
+
+def _cells(data: dict, issues: Issues) -> list[CellInput] | None:
+    return issues.check(lambda: member(
+        data, "values", lambda value, at: array_value(value, _cell, at, maximum=MAX_SAFE_INTEGER), default=[]
+    ))
+
+
+def parse_item_create(body: object) -> list[CellInput]:
+    """Validate the values of a new row like ``itemInputSchema``.
+
+    Raises:
+        InputError: Invalid members, reported together.
+    """
+    data = object_value(body)
+    issues = Issues()
+    cells = _cells(data, issues)
+    issues.raise_any()
+    return cells
+
+
+class ItemUpdate(TypedDict):
+    values: list[CellInput]
+    expected_revision: int
+
+
+def parse_item_update(body: object) -> ItemUpdate:
+    """Validate a complete row replacement with the revision it was based on.
+
+    The revision must be a JSON integer; strings and booleans are not coerced.
+
+    Raises:
+        InputError: Invalid members, reported together.
+    """
+    data = object_value(body)
+    issues = Issues()
+    values = {
+        "values": _cells(data, issues),
+        "expected_revision": issues.check(lambda: member(
+            data, "expected_revision",
+            lambda value, at: integer_value(value, 1, MAX_SAFE_INTEGER, at, coerce=False),
+        )),
+    }
+    issues.raise_any()
+    return values
+
+
+def read_item(tx: Transaction, inventory_id: str, item_id: str) -> Item:
+    """Return an active row of an active inventory.
+
+    Raises:
+        DomainError: ``inventory_not_found`` or ``inventory_item_not_found``.
+    """
+    require_inventory(tx, inventory_id)
+    item = tx.items.get(inventory_id, item_id)
+    if item is None:
+        raise DomainError("inventory_item_not_found", "Inventory item not found.")
+    return item
+
+
+def create_item(tx: Transaction, inventory_id: str, cells: list[CellInput]) -> Item:
+    """Insert a row before the first active row, with its values, files and automatic IDs.
+
+    Raises:
+        DomainError: Missing inventory, invalid values or files, or exhausted IDs.
+    """
+    require_inventory(tx, inventory_id)
+    fields = tx.fields.list(inventory_id)
+    definitions = {field.id: field for field in fields}
+    item_id, stamp = new_id(), timestamp()
+    tx.items.create(inventory_id, item_id, stamp, first=True)
+    replace_cells(tx, inventory_id, item_id, cells, definitions)
+    automatic = [field for field in fields if field.field_type == "id"]
+    allocate_ids(tx, item_id, automatic, {field.id: field.last_assigned_id for field in automatic}, stamp)
+    return tx.items.get(inventory_id, item_id)
+
+
+def update_item(tx: Transaction, inventory_id: str, item_id: str, data: ItemUpdate) -> Item:
+    """Replace a row's editable values if its revision still matches; automatic IDs are kept.
+
+    Raises:
+        DomainError: Missing inventory or row, a stale revision
+            (``inventory_item_conflict``) or invalid values or files.
+    """
+    read_item(tx, inventory_id, item_id)
+    claim_revision(tx, inventory_id, item_id, data["expected_revision"])
+    definitions = {field.id: field for field in tx.fields.list(inventory_id)}
+    replace_cells(tx, inventory_id, item_id, data["values"], definitions)
+    return tx.items.get(inventory_id, item_id)
 
 
 def replace_cells(
-    tx: Transaction, inventory_id: str, item_id: str, cells: list[Cell], definitions: dict[str, Field]
+    tx: Transaction, inventory_id: str, item_id: str, cells: list[CellInput], definitions: dict[str, Field]
 ) -> None:
-    """Claim files and replace editable values; automatic IDs are kept."""
-    validate_cells(cells, definitions)
+    """Validate, claim files and replace editable values; automatic IDs are kept."""
+    validate_values(cells, definitions.values())
     stamp = timestamp()
     retained = set()
     for cell in cells:
@@ -235,7 +291,7 @@ def save_table(tx: Transaction, inventory_id: str, batch: Batch) -> list[Item]:
             if edit.item_id not in current:
                 raise DomainError("inventory_item_not_found", "Inventory item not found.")
             claim_revision(tx, inventory_id, edit.item_id, edit.expected_revision)
-            replace_cells(tx, inventory_id, edit.item_id, edit.values, definitions)
+            replace_cells(tx, inventory_id, edit.item_id, _inputs(edit.values), definitions)
         except DomainError as error:
             error.item_id = edit.item_id
             raise
@@ -247,7 +303,7 @@ def save_table(tx: Transaction, inventory_id: str, batch: Batch) -> list[Item]:
     for row in batch.new_items or []:
         item_id, stamp = new_id(), timestamp()
         tx.items.create(inventory_id, item_id, stamp)
-        replace_cells(tx, inventory_id, item_id, row.values, definitions)
+        replace_cells(tx, inventory_id, item_id, _inputs(row.values), definitions)
         allocate_ids(tx, item_id, automatic, high_water, stamp)
         created.append(item_id)
 
@@ -267,7 +323,11 @@ def save_table(tx: Transaction, inventory_id: str, batch: Batch) -> list[Item]:
     return [tx.items.get(inventory_id, item_id) for item_id in saved + created]
 
 
+def _inputs(cells: list[Cell]) -> list[CellInput]:
+    return [CellInput(cell.field_id, cell.value) for cell in cells]
+
+
 def claim_revision(tx: Transaction, inventory_id: str, item_id: str, expected: int) -> None:
     """Advance a matching row revision while respecting the JavaScript integer bound."""
-    if not tx.items.advance_revision(inventory_id, item_id, expected, MAX_SAFE_INTEGER):
+    if not tx.items.advance_revision(inventory_id, item_id, expected, MAX_SAFE_INTEGER, timestamp()):
         raise row_conflict()
