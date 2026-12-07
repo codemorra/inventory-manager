@@ -1,10 +1,15 @@
-"""Inventory, group and field reads."""
+"""Inventory metadata routes and the editor's configuration read."""
 
-from inventory_domain.inventories import list_fields, require_inventory
+from fastapi import Request
 
-from ..contract import ApiRouter
+from inventory_domain.inventories import (
+    create_inventory, parse_inventory_create, parse_inventory_update, require_inventory, update_inventory,
+)
+
+from ..contract import ApiRouter, read_json
 from ..sqlite import SqliteStore
-from .responses import field_response, group_response, inventory_response
+from .transactions import in_transaction
+from .responses import field_response, inventory_response
 
 
 def inventory_routes(store: SqliteStore) -> ApiRouter:
@@ -15,15 +20,22 @@ def inventory_routes(store: SqliteStore) -> ApiRouter:
         with store.transaction() as tx:
             return [inventory_response(inventory) for inventory in tx.inventories.list()]
 
+    @router.post("/inventories", status_code=201)
+    async def create(request: Request) -> dict:
+        data = parse_inventory_create(await read_json(request))
+        return await in_transaction(store, lambda tx: inventory_response(create_inventory(tx, data)))
+
     @router.get("/inventories/{inventory_id}")
     def get_inventory(inventory_id: str) -> dict:
         with store.transaction() as tx:
             return inventory_response(require_inventory(tx, inventory_id))
 
-    @router.get("/inventories/{inventory_id}/fields")
-    def read_fields(inventory_id: str) -> list[dict]:
-        with store.transaction() as tx:
-            return [field_response(field) for field in list_fields(tx, inventory_id)]
+    @router.patch("/inventories/{inventory_id}")
+    async def update(inventory_id: str, request: Request) -> dict:
+        data = parse_inventory_update(await read_json(request))
+        return await in_transaction(
+            store, lambda tx: inventory_response(update_inventory(tx, inventory_id, data))
+        )
 
     @router.get("/inventories/{inventory_id}/configuration")
     def configuration(inventory_id: str) -> dict:
@@ -33,10 +45,5 @@ def inventory_routes(store: SqliteStore) -> ApiRouter:
                 "inventory": inventory_response(inventory),
                 "fields": [field_response(field) for field in tx.fields.list(inventory_id)],
             }
-
-    @router.get("/inventory-groups")
-    def list_groups() -> list[dict]:
-        with store.transaction() as tx:
-            return [group_response(group) for group in tx.groups.list()]
 
     return router

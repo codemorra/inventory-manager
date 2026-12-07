@@ -5,6 +5,8 @@ from pathlib import Path
 from ..contract import ApiRouter
 from ..sqlite import SqliteStore
 from .attachments import attachment_routes
+from .fields import field_routes
+from .groups import group_routes
 from .inventories import inventory_routes
 from .items import item_routes
 from .preferences import preference_routes
@@ -13,7 +15,9 @@ from .preferences import preference_routes
 def local_routes(root: Path, store: SqliteStore) -> ApiRouter:
     """Mount the ported API under ``/api``."""
     router = ApiRouter(prefix="/api")
+    router.include_router(group_routes(store))
     router.include_router(inventory_routes(store))
+    router.include_router(field_routes(store))
     router.include_router(item_routes(store))
     router.include_router(attachment_routes(root / "data" / "attachments", store))
     router.include_router(preference_routes(root, store))

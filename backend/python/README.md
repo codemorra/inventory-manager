@@ -43,6 +43,14 @@ lists. Name comparisons fold case with CPython's Unicode 16.0 database; letters
 added in later Unicode versions can compare differently from the TypeScript
 backend.
 
+## Ported configuration API
+
+Groups (list, create, rename, delete), inventories (list, create, read, update),
+fields (list, create, read, update) and field options (list, create, rename)
+match the TypeScript contracts. Until the automatic ID backfill is ported, adding
+an ID field to an inventory that already has rows fails with
+`invalid_inventory_field_configuration`.
+
 ## Qualified table save
 
 The existing frontend services qualify a single table save with text, number,
