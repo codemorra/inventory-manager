@@ -103,17 +103,21 @@ class ConfigurationTest(unittest.TestCase):
         status, result = self.call("POST", fields, {"name": "a", "options": [{"name": ""}, 5]})
         self.assertEqual([issue["loc"] for issue in result["detail"]], [["body", "options", 0, "name"], ["body", "options", 1]])
 
-    def test_id_fields_wait_for_the_backfill_and_failed_creations_roll_back(self) -> None:
+    def test_id_fields_number_existing_rows_and_failed_creations_roll_back(self) -> None:
         inventory = self.ok("POST", "/inventories", {"name": "Shelf"}, 201)
-        label = self.ok("POST", f"/inventories/{inventory['id']}/fields", {"name": "Label"}, 201)
-        self.ok("PATCH", f"/inventories/{inventory['id']}/items", {
-            "expected_configuration_revision": 2, "items": [],
-            "new_items": [{"values": [{"field_id": label["id"], "value": "A"}]}],
-        })
+        items = f"/inventories/{inventory['id']}/items"
+        first = self.ok("POST", items, {}, 201)
+        second = self.ok("POST", items, {}, 201)
+        number = self.ok("POST", f"/inventories/{inventory['id']}/fields", {"name": "No.", "field_type": "id"}, 201)
+        rows = {row["id"]: row for row in self.ok("GET", items)}
+        # Rows are numbered by creation time, then ID, and their open snapshots become stale.
+        created = sorted((first, second), key=lambda row: (row["created_at"], row["id"]))
         self.assertEqual(
-            self.code("POST", f"/inventories/{inventory['id']}/fields", {"name": "No.", "field_type": "id"}),
-            (422, "invalid_inventory_field_configuration"),
+            [(rows[row["id"]]["values"][0]["value"], rows[row["id"]]["revision"]) for row in created],
+            [(1, 2), (2, 2)],
         )
+        third = self.ok("POST", items, {}, 201)
+        self.assertEqual(third["values"], [{**third["values"][0], "field_id": number["id"], "value": 3}])
 
         store = SqliteStore(self.database)
         data = parse_field_create({"name": "State", "field_type": "select", "options": [{"name": "A"}]})

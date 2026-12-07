@@ -1,5 +1,6 @@
 """HTTP entry point and loopback request checks for the Local profile."""
 
+import re
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from secrets import compare_digest
@@ -12,6 +13,8 @@ from fastapi.staticfiles import StaticFiles
 from .contract import ApiResponse, error_response, install_error_handlers
 from .routes import local_routes
 from .sqlite import SqliteStore
+
+VIEW_PATHS = re.compile(r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences)(?:/|\Z)", re.I)
 
 
 def create_app(
@@ -67,6 +70,10 @@ def create_app(
                 )
         response = await call_next(request)
         response.headers["X-Inventory-Generation"] = generation
+        if VIEW_PATHS.match(request.scope["path"]) and not getattr(request.state, "body_rejected", False):
+            # Express sets this before routing, so every API response on these paths
+            # carries it, except body parser failures that occur earlier.
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     @app.get("/api/health")

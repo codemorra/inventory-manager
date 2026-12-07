@@ -139,21 +139,17 @@ def require_field(tx: Transaction, inventory_id: str, field_id: str) -> Field:
 def create_field(tx: Transaction, inventory_id: str, data: FieldCreate) -> Field:
     """Append a field after the last active position, with its initial options.
 
+    New ID fields number the existing rows in creation order and advance
+    their revisions.
+
     Raises:
-        DomainError: Missing inventory, exhausted positions, or an ID field for an
-            inventory with rows (automatic ID backfill is not ported yet).
+        DomainError: Missing inventory or exhausted positions.
     """
     require_inventory(tx, inventory_id)
     position = tx.fields.next_position(inventory_id)
     if position > MAX_SAFE_INTEGER:
         raise DomainError(
             "invalid_inventory_field_configuration", "The inventory field order has no remaining positions."
-        )
-    if data["field_type"] == "id" and tx.items.revisions(inventory_id):
-        # Temporary limit of the Python port until automatic ID backfill is ported.
-        raise DomainError(
-            "invalid_inventory_field_configuration",
-            "Adding an ID field to an inventory with rows is not available in this backend yet.",
         )
     stamp = timestamp()
     field = Field(
@@ -165,7 +161,19 @@ def create_field(tx: Transaction, inventory_id: str, data: FieldCreate) -> Field
     tx.fields.create(field)
     for index, option in enumerate(data["options"]):
         tx.options.create(Option(new_id(), field.id, option["name"], index, stamp, stamp))
+    if field.field_type == "id":
+        _backfill_ids(tx, inventory_id, field.id)
     return tx.fields.get(inventory_id, field.id)
+
+
+def _backfill_ids(tx: Transaction, inventory_id: str, field_id: str) -> None:
+    """Number existing rows 1, 2, … by creation time and invalidate their open snapshots."""
+    stamp = timestamp()
+    item_ids = tx.items.ids_by_creation(inventory_id)
+    for number, item_id in enumerate(item_ids, start=1):
+        tx.items.add_value(item_id, field_id, number, stamp)
+    tx.fields.set_last_assigned_id(field_id, len(item_ids), stamp)
+    tx.items.advance_all_revisions(inventory_id, stamp)
 
 
 def update_field(tx: Transaction, inventory_id: str, field_id: str, data: FieldUpdate) -> Field:
