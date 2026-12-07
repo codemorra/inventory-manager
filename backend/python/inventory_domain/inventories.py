@@ -7,7 +7,7 @@ from .groups import require_group
 from .identity import new_id, timestamp
 from .ports import Transaction
 from .records import Field, Inventory
-from .validation import UNDEFINED, Issues, member, name_value, object_value, string_value
+from .validation import UNDEFINED, Issues, Location, member, name_value, object_value, string_value
 
 
 class InventoryCreate(TypedDict):
@@ -31,6 +31,18 @@ def _present(values: dict) -> dict:
     return {key: value for key, value in values.items() if value is not UNDEFINED}
 
 
+def inventory_create_members(data: dict, issues: Issues) -> InventoryCreate:
+    """Parse the members of a new inventory, collecting their issues.
+
+    Template instantiation extends these members with its own.
+    """
+    return _present({
+        "name": issues.check(lambda: member(data, "name", name_value)),
+        "description": issues.check(lambda: member(data, "description", string_value, nullable=True, default=None)),
+        "group_id": issues.check(lambda: member(data, "group_id", _group_id, nullable=True, optional=True)),
+    })
+
+
 def parse_inventory_create(body: object) -> InventoryCreate:
     """Validate a new inventory; ``description`` defaults to ``null``.
 
@@ -39,29 +51,36 @@ def parse_inventory_create(body: object) -> InventoryCreate:
     """
     data = object_value(body)
     issues = Issues()
-    values = {
-        "name": issues.check(lambda: member(data, "name", name_value)),
-        "description": issues.check(lambda: member(data, "description", string_value, nullable=True, default=None)),
-        "group_id": issues.check(lambda: member(data, "group_id", _group_id, nullable=True, optional=True)),
-    }
-    issues.raise_any()
-    return _present(values)
+    values = inventory_create_members(data, issues)
+    issues.raise_any(values)
+    return values
 
 
-def parse_inventory_update(body: object) -> InventoryUpdate:
+def parse_inventory_update(body: object, location: Location = (), *, editor: bool = False) -> InventoryUpdate:
     """Validate a partial inventory update; a ``null`` name means unchanged.
+
+    Args:
+        editor: Validate the configuration editor's metadata, which rejects
+            unknown members including ``group_id``.
 
     Raises:
         InputError: Invalid members, reported together.
     """
-    data = object_value(body)
+    data = object_value(body, location)
     issues = Issues()
     values = {
-        "name": issues.check(lambda: member(data, "name", name_value, nullable=True, optional=True)),
-        "description": issues.check(lambda: member(data, "description", string_value, nullable=True, optional=True)),
-        "group_id": issues.check(lambda: member(data, "group_id", _group_id, nullable=True, optional=True)),
+        "name": issues.check(lambda: member(data, "name", name_value, location, nullable=True, optional=True)),
+        "description": issues.check(
+            lambda: member(data, "description", string_value, location, nullable=True, optional=True)
+        ),
     }
-    issues.raise_any()
+    if editor:
+        issues.reject_unknown(data, values, location)
+    else:
+        values["group_id"] = issues.check(
+            lambda: member(data, "group_id", _group_id, location, nullable=True, optional=True)
+        )
+    issues.raise_any(_present(values))
     return _present(values)
 
 

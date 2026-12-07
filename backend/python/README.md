@@ -46,10 +46,16 @@ backend.
 ## Ported configuration API
 
 Groups (list, create, rename, delete), inventories (list, create, read, update),
-fields (list, create, read, update) and field options (list, create, rename)
-match the TypeScript contracts. Until the automatic ID backfill is ported, adding
-an ID field to an inventory that already has rows fails with
-`invalid_inventory_field_configuration`.
+fields (list, create, read, update), field options (list, create, rename), the
+configuration editor (read, atomic save with revision check) and inventory
+templates (list, create, read, update, delete, create an inventory) match the
+TypeScript contracts. Two limits remain until the corresponding logic is ported:
+
+- Adding an ID field, through the field route or the configuration editor, to an
+  inventory that already has rows fails with `invalid_inventory_field_configuration`
+  (automatic ID backfill).
+- Deleting fields or options in the configuration editor fails with the same code
+  and leaves the configuration unchanged (deletion cascade).
 
 ## Qualified table save
 
