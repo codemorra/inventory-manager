@@ -104,3 +104,13 @@ def rename_option(tx: Transaction, inventory_id: str, field_id: str, option_id: 
     if name is None or name == option.name:
         return option
     return tx.options.rename(field_id, option_id, name, timestamp())
+
+
+def delete_option(tx: Transaction, inventory_id: str, field_id: str, option_id: str) -> None:
+    """Delete an option; cells that selected it keep the stored reference.
+
+    Raises:
+        DomainError: Missing field or option, or a field without options.
+    """
+    require_option(tx, inventory_id, field_id, option_id)
+    tx.options.tombstone(field_id, option_id, timestamp())

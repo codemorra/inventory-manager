@@ -903,6 +903,8 @@ test.skipIf(!python)(
         ["PATCH", items, '"text"'],
         ["PATCH", items, "NaN"],
         ["PATCH", items, " ".repeat(1024 * 1024 + 1)],
+        ["DELETE", `/api/inventories/${unknown}`, "{"],
+        ["DELETE", `/api/inventories/${unknown}`],
       ];
       const [tsResults, pyResults] = await Promise.all(
         origins.map((origin) =>
@@ -1657,8 +1659,107 @@ async function viewScenario(call: Call) {
   });
 }
 
+/** Exercise deletions of rows, options, fields and inventories with their cascades. */
+async function deletionScenario(call: Call) {
+  const inventory = await call("POST", "/inventories", { name: "Deletions" });
+  const base = `/inventories/${inventory.id}`;
+  const items = `${base}/items`;
+  const name = await call("POST", `${base}/fields`, { name: "Name" });
+  const state = (await call("POST", `${base}/fields`, {
+    name: "State",
+    field_type: "select",
+    options: [{ name: "New" }, { name: "Used" }],
+  })) as unknown as { id: string; options: { id: string }[] };
+  const size = await call("POST", `${base}/fields`, {
+    name: "Size",
+    field_type: "number",
+  });
+  await call("POST", `${base}/fields`, { name: "No.", field_type: "id" });
+  const [used, unused] = state.options.map((option) => option.id);
+  const rows = [];
+  for (const [label, choice] of [
+    ["A", used],
+    ["B", unused],
+    ["C", undefined],
+  ])
+    rows.push(
+      await call("POST", items, {
+        values: [
+          { field_id: name.id, value: label },
+          ...(choice ? [{ field_id: state.id, value: choice }] : []),
+          { field_id: size.id, value: 1 },
+        ],
+      }),
+    );
+  const [first, second, third] = rows as { id: string }[];
+  const row = `${items}/${first!.id}`;
+  for (const body of [
+    undefined,
+    {},
+    { expected_revision: "1" },
+    { expected_revision: 0, extra: true },
+    { expected_revision: 2 },
+  ])
+    await call("DELETE", row, body);
+  await call("DELETE", `${items}/unknown`, { expected_revision: 1 });
+  await call("DELETE", row, { expected_revision: 1 });
+  await call("DELETE", row, { expected_revision: 2 });
+  const options = `${base}/fields/${state.id}/options`;
+  await call("DELETE", `${options}/${used}`);
+  await call("DELETE", `${options}/${used}`);
+  await call("DELETE", `${base}/fields/${name.id}/options/${used}`);
+  await call("GET", options);
+  await call("GET", `${items}/${second!.id}`);
+  await call("DELETE", `${base}/fields/${size.id}`);
+  await call("DELETE", `${base}/fields/${size.id}`);
+  await call("DELETE", `${base}/fields/unknown`);
+  await call("GET", items);
+  await call("PATCH", `${items}/${third!.id}`, {
+    expected_revision: 1,
+    values: [{ field_id: name.id, value: "stale" }],
+  });
+  const configuration = (await call(
+    "GET",
+    `${base}/configuration`,
+  )) as unknown as {
+    inventory: { configuration_revision: number };
+  };
+  const revision = configuration.inventory.configuration_revision;
+  await call("PATCH", `${base}/configuration`, {
+    expected_revision: revision,
+    fields: [
+      { action: "delete", field_id: name.id },
+      { action: "update", field_id: "unknown", data: {} },
+    ],
+  });
+  await call("PATCH", `${base}/configuration`, {
+    expected_revision: revision,
+    fields: [{ action: "delete", field_id: name.id }],
+    options: [{ action: "delete", field_id: state.id, option_id: unused }],
+  });
+  await call("GET", items);
+  await call("PUT", `${base}/view-preferences`, {
+    expected_revision: 0,
+    preferences: {
+      version: 1,
+      sort: null,
+      hiddenFieldIds: [],
+      wrapText: false,
+      attachmentPreviews: false,
+      columnWidths: {},
+    },
+  });
+  await call("DELETE", base);
+  await call("DELETE", base);
+  await call("GET", base);
+  await call("GET", items);
+  await call("GET", `${base}/view-preferences`);
+  await call("GET", "/inventory-view-preferences");
+  await call("GET", "/inventories");
+}
+
 test.skipIf(!python)(
-  "configuration, editor, template, item, table and view writes match TypeScript",
+  "configuration, editor, template, item, table, view and deletion writes match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
     const children: ChildProcess[] = [];
@@ -1678,6 +1779,7 @@ test.skipIf(!python)(
         itemScenario,
         tableScenario,
         viewScenario,
+        deletionScenario,
       ]) {
         await scenario(ts.call);
         await scenario(py.call);

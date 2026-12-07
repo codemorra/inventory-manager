@@ -45,17 +45,21 @@ backend.
 
 ## Ported configuration API
 
-Groups (list, create, rename, delete), inventories (list, create, read, update),
-fields (list, create, read, update), field options (list, create, rename), the
-configuration editor (read, atomic save with revision check) and inventory
-templates (list, create, read, update, delete, create an inventory) match the
-TypeScript contracts. Until the deletion cascade is ported, deleting fields or
-options in the configuration editor fails with
-`invalid_inventory_field_configuration` and leaves the configuration unchanged.
+Groups (list, create, rename, delete), inventories, fields and field options
+(list, create, read, update, delete), the configuration editor (read, atomic
+save with revision check) and inventory templates (list, create, read, update,
+delete, create an inventory) match the TypeScript contracts.
+
+Deletions keep tombstones as the TypeScript backend does: names, cell values
+and file metadata are cleared and the records stay as deleted. Deleting a field
+clears its cells, options and files and advances the revision of affected rows;
+deleting an inventory also removes its saved view and clears content of fields
+and rows deleted earlier. Cells keep references to deleted options. Stored
+originals of deleted files stay on disk; this backend does not remove them yet.
 
 ## Rows and cell values
 
-Rows can be listed, created, read and replaced (with the expected row
+Rows can be listed, created, read, replaced and deleted (with the expected row
 revision), and the table editor saves changed, new and reordered rows in one
 transaction. Values of all 13 field types follow the TypeScript rules; stored
 values stay readable and unchanged until a client replaces them. A new ID field

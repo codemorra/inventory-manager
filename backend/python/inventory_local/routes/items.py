@@ -1,9 +1,10 @@
 """Row reads, single-row writes and table saves."""
 
-from fastapi import Request
+from fastapi import Request, Response
 
 from inventory_domain.items import (
-    create_item, list_items, parse_batch, parse_item_create, parse_item_update, read_item, save_table, update_item,
+    create_item, delete_item, list_items, parse_batch, parse_item_create, parse_item_revision, parse_item_update,
+    read_item, save_table, update_item,
 )
 
 from ..contract import ApiRouter, read_json
@@ -34,6 +35,12 @@ def item_routes(store: SqliteStore) -> ApiRouter:
     async def update(inventory_id: str, item_id: str, request: Request) -> dict:
         data = parse_item_update(await read_json(request))
         return await in_transaction(store, lambda tx: item_response(update_item(tx, inventory_id, item_id, data)))
+
+    @router.delete("/inventories/{inventory_id}/items/{item_id}", status_code=204)
+    async def remove(inventory_id: str, item_id: str, request: Request) -> Response:
+        revision = parse_item_revision(await read_json(request))
+        await in_transaction(store, lambda tx: delete_item(tx, inventory_id, item_id, revision))
+        return Response(status_code=204)
 
     @router.patch("/inventories/{inventory_id}/items")
     async def save_items(inventory_id: str, request: Request) -> list[dict]:

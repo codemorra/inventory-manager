@@ -49,3 +49,17 @@ class SqliteOptions:
             (name, updated_at, option_id, field_id),
         )
         return self.get(field_id, option_id)
+
+    def tombstone(self, field_id: str, option_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_field_options SET name = '', deleted_at = ?, updated_at = ?
+            WHERE id = ? AND field_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, option_id, field_id),
+        )
+
+    def tombstone_for_field(self, field_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_field_options SET name = '', deleted_at = ?, updated_at = ?
+            WHERE field_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, field_id),
+        )

@@ -6,14 +6,13 @@ Ported from ``inventories/editor-validation.ts`` and ``editor-service.ts``.
 from typing import Literal, NotRequired, TypedDict
 
 from .errors import DomainError, InputError, Issue
-from .fields import (
-    FieldCreate, FieldUpdate, create_field, parse_field_create, parse_field_update, require_field, update_field,
-)
+from .deletion import delete_field
+from .fields import FieldCreate, FieldUpdate, create_field, parse_field_create, parse_field_update, update_field
 from .identity import timestamp
 from .inventories import InventoryUpdate, parse_inventory_update, require_inventory, update_inventory
 from .json_values import MAX_SAFE_INTEGER
 from .options import (
-    OptionInput, OptionUpdate, create_option, parse_option, parse_option_update, rename_option, require_option,
+    OptionInput, OptionUpdate, create_option, delete_option, parse_option, parse_option_update, rename_option,
 )
 from .ports import Transaction
 from .records import Field, Inventory
@@ -184,14 +183,6 @@ def _ambiguities(draft: dict) -> list[Issue]:
     return issues
 
 
-def _deletion_pending() -> DomainError:
-    # Temporary limit of the Python port until the deletion cascade is ported.
-    return DomainError(
-        "invalid_inventory_field_configuration",
-        "Deleting fields or options in the configuration editor is not available in this backend yet.",
-    )
-
-
 def save_draft(tx: Transaction, inventory_id: str, draft: Draft) -> tuple[Inventory, list[Field]]:
     """Apply a configuration draft in one transaction after claiming its revision.
 
@@ -223,16 +214,14 @@ def save_draft(tx: Transaction, inventory_id: str, draft: Draft) -> tuple[Invent
         elif change["action"] == "update":
             update_field(tx, inventory_id, change["field_id"], change["data"])
         else:
-            require_field(tx, inventory_id, change["field_id"])
-            raise _deletion_pending()
+            delete_field(tx, inventory_id, change["field_id"])
     for change in draft["options"]:
         if change["action"] == "create":
             create_option(tx, inventory_id, change["field_id"], change["data"])
         elif change["action"] == "update":
             rename_option(tx, inventory_id, change["field_id"], change["option_id"], change["data"])
         else:
-            require_option(tx, inventory_id, change["field_id"], change["option_id"])
-            raise _deletion_pending()
+            delete_option(tx, inventory_id, change["field_id"], change["option_id"])
     if "field_order" in draft:
         _reorder(tx, inventory_id, draft["field_order"], created)
     return require_inventory(tx, inventory_id), tx.fields.list(inventory_id)

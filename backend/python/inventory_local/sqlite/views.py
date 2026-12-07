@@ -35,3 +35,6 @@ class SqliteViews:
             "UPDATE inventory_views SET revision = ?, preferences = ? WHERE inventory_id = ?",
             (revision, json_values.dumps(preferences), inventory_id),
         )
+
+    def delete(self, inventory_id: str) -> None:
+        self.db.exec_driver_sql("DELETE FROM inventory_views WHERE inventory_id = ?", (inventory_id,))

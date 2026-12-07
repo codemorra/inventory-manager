@@ -70,3 +70,22 @@ class SqliteFields:
             "UPDATE inventory_fields SET last_assigned_id = ?, updated_at = COALESCE(?, updated_at) WHERE id = ?",
             (number, updated_at, field_id),
         )
+
+    def all_ids(self, inventory_id: str) -> list[str]:
+        return list(self.db.exec_driver_sql(
+            "SELECT id FROM inventory_fields WHERE inventory_id = ?", (inventory_id,)
+        ).scalars())
+
+    def tombstone(self, inventory_id: str, field_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_fields SET name = '', deleted_at = ?, updated_at = ?
+            WHERE id = ? AND inventory_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, field_id, inventory_id),
+        )
+
+    def tombstone_all(self, inventory_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_fields SET name = '', deleted_at = ?, updated_at = ?
+            WHERE inventory_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, inventory_id),
+        )

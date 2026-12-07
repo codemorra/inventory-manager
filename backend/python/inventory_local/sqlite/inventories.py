@@ -52,3 +52,10 @@ class SqliteInventories:
             WHERE id = ? AND deleted_at IS NULL AND configuration_revision = ? AND configuration_revision < ?""",
             (updated_at, inventory_id, expected, limit),
         ).rowcount == 1
+
+    def tombstone(self, inventory_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventories SET name = '', description = NULL, group_id = NULL,
+            deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, inventory_id),
+        )
