@@ -10,6 +10,7 @@ from asgi import WRITE_HEADERS, local_app, request
 from inventory_domain.cells import CellInput, validate_values
 from inventory_domain.errors import DomainError
 from inventory_domain.records import Field, Option
+from inventory_domain.urls import is_web_address
 from inventory_local.database import connect
 
 OPTIONS = (Option("o1", "f", "A", 0, "t", "t"), Option("o2", "f", "B", 1, "t", "t"))
@@ -68,6 +69,16 @@ class CellRulesTest(unittest.TestCase):
                 with self.subTest(field_type=field_type, value=value), self.assertRaises(DomainError):
                     definition = field(field_type, max_length=3 if field_type == "text" else None)
                     validate_values([CellInput("f", value)], [definition])
+
+    def test_right_to_left_hosts_follow_the_bidi_rule(self) -> None:
+        # Node builds disagree here, so the TypeScript comparison omits these hosts (RFC 5893).
+        for host in ("אב.ג", "مثال.إختبار", "a.א", "א1.ב"):
+            with self.subTest(host=host):
+                self.assertTrue(is_web_address(f"http://{host}/"))
+        # Labels of a right-to-left domain must not start with a digit or mix directions.
+        for host in ("1א.ב", "א.2", "ـ．۱", "²．־", "۱Ⅳ.א", "אa", "a־"):
+            with self.subTest(host=host):
+                self.assertFalse(is_web_address(f"http://{host}/"))
 
     def test_required_values_must_not_be_blank_except_automatic_ids(self) -> None:
         for value in (None, " 　﻿", []):
