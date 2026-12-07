@@ -57,13 +57,18 @@ TypeScript contracts. Two limits remain until the corresponding logic is ported:
 - Deleting fields or options in the configuration editor fails with the same code
   and leaves the configuration unchanged (deletion cascade).
 
-## Qualified table save
+## Rows and cell values
 
-The existing frontend services qualify a single table save with text, number,
-select, attachment and automatic ID fields. One transaction covers row
-replacements, file claims, number allocation and manual order. Other saved
-field types can be read. The qualification backend rejects edits to inventories
-with field types outside this set.
+Rows can be listed, created, read and replaced (with the expected row
+revision), and the table editor saves changed, new and reordered rows in one
+transaction. Values of all 13 field types follow the TypeScript rules; stored
+values stay readable and unchanged until a client replaces them.
+
+URL values are checked like `new URL()` in Node.js. ASCII hosts match exactly.
+For non-ASCII hosts the standard library lacks the UTS #46 mapping table, so
+mapping, validity and joiner rules are approximated from CPython's Unicode 16.0
+database; rare internationalized hosts can be judged differently from the
+TypeScript backend.
 
 The v1 exchange checks operate with the application stopped. Use a fresh
 destination root for restore and a new filename for export. The commands

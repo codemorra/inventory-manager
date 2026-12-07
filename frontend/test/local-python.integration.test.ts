@@ -508,6 +508,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { caseFold } from "./src/validation/case-folding.ts";
 import { integerSchema, nameSchema } from "./src/validation/common.ts";
+import { validateTemporalValue } from "./src/items/temporal.ts";
+import { urlValueSchema } from "./src/items/url.ts";
 const input = JSON.parse(readFileSync(process.env.RULE_INPUT, "utf8"));
 const fold = createHash("sha256");
 for (const [start, end] of input.assigned) {
@@ -534,6 +536,17 @@ console.log(JSON.stringify({
   parsed: input.literals.map((text) => JSON.stringify(JSON.parse(text))),
   names: input.names.map((value) => check(nameSchema, value)),
   integers: input.integers.map((value) => check(integerSchema(0, 1000), value)),
+  temporal: input.temporal.map((value) =>
+    ["date", "time", "datetime"].map((type) => {
+      try {
+        validateTemporalValue(type, value);
+        return true;
+      } catch {
+        return false;
+      }
+    }),
+  ),
+  urls: input.urls.map((url) => urlValueSchema.safeParse({ url }).success),
 }));
 `;
 
@@ -542,6 +555,8 @@ import hashlib, struct, sys, unicodedata
 from pathlib import Path
 from inventory_domain import json_values
 from inventory_domain.errors import InputError
+from inventory_domain.temporal import valid_temporal
+from inventory_domain.urls import is_web_address
 from inventory_domain.validation import case_fold, integer_value, name_value
 data = json_values.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 # Compare the code points assigned in CPython's Unicode database (see case_fold).
@@ -570,6 +585,8 @@ print(json_values.dumps({
     "parsed": [json_values.dumps(json_values.loads(text)) for text in data["literals"]],
     "names": [check(name_value, value) for value in data["names"]],
     "integers": [check(lambda value: integer_value(value, 0, 1000), value) for value in data["integers"]],
+    "temporal": [[valid_temporal(kind, value) for kind in ("date", "time", "datetime")] for value in data["temporal"]],
+    "urls": [is_web_address(url) for url in data["urls"]],
 }))
 `;
 
@@ -608,6 +625,152 @@ function doubleBits() {
   }
   return bits;
 }
+
+/** Concatenate fixed-seed random fragments into strings of one to `parts` pieces. */
+function corpus(pool: string[], count: number, parts: number, seed: bigint) {
+  let state = seed;
+  const next = (limit: number) => {
+    state =
+      (state * 6364136223846793005n + 1442695040888963407n) & (2n ** 64n - 1n);
+    return Number((state >> 33n) % BigInt(limit));
+  };
+  return Array.from({ length: count }, () =>
+    Array.from({ length: next(parts) + 1 }, () => pool[next(pool.length)]).join(
+      "",
+    ),
+  );
+}
+
+const temporalPool = [
+  ..."0123456789-:.,+ZTWtx ",
+  "2024",
+  "0000",
+  "9999",
+  "2020",
+  "2021",
+  "01",
+  "12",
+  "13",
+  "29",
+  "31",
+  "53",
+  "24",
+  "59",
+  "60",
+  "2024-02-29",
+  "2023-02-29",
+  "20201231",
+  "2020-W53",
+  "2021-W53-1",
+  "2024W017",
+  "9999-12-31",
+  "12:30",
+  "1230",
+  "24:00",
+  "24:00:00.0000001",
+  "12:30:15.123456789",
+  "12:30:15,5",
+  "+05:30",
+  "-23:59:59.999999",
+  "+24:00",
+  "+00:90",
+  "Z",
+  "T",
+  "\n",
+  "٣",
+  "１",
+];
+const urlPool = [
+  "http",
+  "https",
+  "HTTP",
+  "Https",
+  "ftp",
+  ":",
+  "//",
+  "/",
+  "\\",
+  "@",
+  "u",
+  "p:w",
+  "[",
+  "]",
+  "::",
+  "::1",
+  "1:2:3:4:5:6:7:8",
+  "1.2.3.4",
+  "::ffff:1.2.3.4",
+  "1::1.2.3.04",
+  "1:2:3:4:5:6:7:1.2.3.4",
+  "12345::",
+  "example.com",
+  ":80",
+  ":65535",
+  ":65536",
+  ":08",
+  "?",
+  "#",
+  "%",
+  "%41",
+  "%2f",
+  "%C3%A4",
+  "ä",
+  "💩",
+  " ",
+  "\t",
+  "\u0000",
+  "0x7f.1",
+  "0.0.0.256",
+  "4294967295",
+  "4294967296",
+  "..",
+  "xn--a",
+  "ſ",
+];
+const hostPool = [
+  ..."abcXY019.-",
+  "%41",
+  "%2e",
+  "%C3%A4",
+  "%zz",
+  "xn--",
+  "0x",
+  ":",
+  "@",
+  "256",
+  "08",
+  ..."äßςİⅣ½０Ａ。⁄־אا١۱💩〇ǅﬁﷺ㈱ΣÅǈİıΣ．｡․ﬁⒶ①²₂ʰᴬㅤᅟ",
+  "\u0300",
+  "\u094d",
+  "\u0915",
+  "\u200d",
+  "\u200c",
+  "\u00ad",
+  "\u200b",
+  "\u2060",
+  "\ufe0f",
+  "\ufeff",
+  "\u0378",
+  "\u2028",
+  "\u00a0",
+  "\u3000",
+  "\u0080",
+  "\ue000",
+  "\ufffd",
+  "\ud800",
+  "\u1e9e",
+  "\u0640",
+  "\u0644\u0627",
+  "\u0661",
+  "\u06f1",
+  "\u05be",
+  "\u05d0",
+  "\u200f",
+  "\u0f73",
+  "\u0340",
+  "\uff0f",
+  "\u2100",
+];
 
 test.skipIf(!python)(
   "shared value rules match TypeScript",
@@ -668,12 +831,26 @@ test.skipIf(!python)(
             "_1",
             [],
           ],
+          temporal: corpus(temporalPool, 80_000, 6, 5n),
+          urls: [
+            ...corpus(urlPool, 30_000, 8, 11n),
+            ...["http://", "https://", "HTTP://", "http:", "http:\\"].flatMap(
+              (prefix, index) =>
+                corpus(urlPool, 4_000, 6, BigInt(20 + index)).map(
+                  (rest) => prefix + rest,
+                ),
+            ),
+            ...corpus(hostPool, 30_000, 6, 13n).map(
+              (host) => `http://${host}/`,
+            ),
+          ],
         }),
       );
       const py = JSON.parse(
         (
           await run(python!, ["-c", pythonRules, input], {
             cwd: pythonDirectory,
+            maxBuffer: 64 * 1024 * 1024,
           })
         ).stdout,
       ) as { assigned: unknown };
@@ -686,7 +863,11 @@ test.skipIf(!python)(
       const ts = await run(
         process.execPath,
         ["--import", "tsx", "--input-type=module", "-e", tsRules],
-        { cwd: backend, env: { ...process.env, RULE_INPUT: input } },
+        {
+          cwd: backend,
+          env: { ...process.env, RULE_INPUT: input },
+          maxBuffer: 64 * 1024 * 1024,
+        },
       );
       expect(py).toEqual(JSON.parse(ts.stdout));
     } finally {
@@ -1136,6 +1317,121 @@ async function templateScenario(call: Call) {
   await call("GET", "/inventories");
 }
 
+/** Exercise single-row writes and the value rules of every field type. */
+async function itemScenario(call: Call) {
+  const inventory = await call("POST", "/inventories", { name: "Types" });
+  const base = `/inventories/${inventory.id}`;
+  const fields: Record<string, { id: string; options: { id: string }[] }> = {};
+  for (const type of [
+    "id",
+    "text",
+    "number",
+    "boolean",
+    "checkbox",
+    "date",
+    "time",
+    "datetime",
+    "duration",
+    "select",
+    "multiselect",
+    "url",
+    "attachment",
+  ])
+    fields[type] = (await call("POST", `${base}/fields`, {
+      name: type,
+      field_type: type,
+      ...(type === "text" ? { max_length: 3 } : {}),
+      ...(type.endsWith("select")
+        ? { options: [{ name: "A" }, { name: "B" }] }
+        : {}),
+    })) as unknown as { id: string; options: { id: string }[] };
+  const [a, b] = fields.select!.options.map((option) => option.id);
+  const [ma, mb] = fields.multiselect!.options.map((option) => option.id);
+  const candidates: Record<string, unknown[]> = {
+    id: [1],
+    text: ["", "abc", "😀😀😀", "abcd", 5, null],
+    number: [0, -1.5, 1e308, true, "1", null],
+    boolean: [true, false, 0, "true"],
+    checkbox: [false, 1],
+    date: ["2024-02-29", "2023-02-29", "2020-W53-7", "2021-W53", 20240101],
+    time: ["24:00", "T12:30+05:30", "24:01", "12:00Z+", "1:00"],
+    datetime: ["2024-01-01", "2024-01-01T24:00Z", "9999-12-31T24:00", ""],
+    duration: [0, 2 ** 53 - 1, -1, 1.5, 2 ** 53],
+    select: [a, [a], "unknown", null],
+    multiselect: [[ma, mb], [mb, mb], [], ["unknown"], ma],
+    url: [
+      { url: "https://example.com/a?b#c", label: "Example" },
+      { url: "HTTP://[::1]:80" },
+      { url: "http://müller.de" },
+      "https://example.com",
+      { url: "ftp://example.com" },
+      { url: "https://example.com", label: null },
+      { url: "https://example.com", extra: 1 },
+      { url: "http://256.0.0.1" },
+    ],
+    attachment: [["unknown"], [], ["a", "a"], [""]],
+  };
+  for (const [type, values] of Object.entries(candidates))
+    for (const value of values)
+      await call("POST", `${base}/items`, {
+        values: [{ field_id: fields[type]!.id, value }],
+      });
+  for (const body of [
+    [],
+    { values: 5 },
+    { values: [{ field_id: 5 }, 3] },
+    { values: [{ field_id: "unknown", value: 1 }] },
+    {
+      values: [
+        { field_id: fields.text!.id, value: "a" },
+        { field_id: fields.text!.id, value: "b" },
+      ],
+    },
+  ])
+    await call("POST", `${base}/items`, body);
+  const item = await call("POST", `${base}/items`, {
+    values: [
+      { field_id: fields.text!.id, value: "abc" },
+      { field_id: fields.select!.id, value: b },
+    ],
+    extra: true,
+  });
+  const path = `${base}/items/${item.id}`;
+  await call("GET", path);
+  await call("GET", `${base}/items/unknown`);
+  await call("GET", `/inventories/unknown/items/${item.id}`);
+  const replacement = {
+    expected_revision: 1,
+    values: [{ field_id: fields.date!.id, value: "2024-W01" }],
+  };
+  await call("PATCH", path, { ...replacement, expected_revision: "1" });
+  await call("PATCH", path, { values: [{ field_id: 5 }] });
+  await call("PATCH", path, {
+    ...replacement,
+    values: [{ field_id: fields.id!.id, value: 9 }],
+  });
+  await call("PATCH", `${base}/items/unknown`, replacement);
+  await call("PATCH", path, replacement);
+  await call("PATCH", path, replacement);
+  await call("GET", `${base}/items`);
+
+  const strict = await call("POST", "/inventories", { name: "Required" });
+  const required = `/inventories/${strict.id}`;
+  const title = await call("POST", `${required}/fields`, {
+    name: "Title",
+    is_required: true,
+  });
+  await call("POST", `${required}/fields`, {
+    name: "No.",
+    field_type: "id",
+    is_required: true,
+  });
+  for (const value of [undefined, " \u3000\ufeff", "\u0085", "x"])
+    await call("POST", `${required}/items`, {
+      values: value === undefined ? [] : [{ field_id: title.id, value: value }],
+    });
+}
+
 test.skipIf(!python)(
   "group, inventory, field, option, editor and template writes match TypeScript",
   async () => {
@@ -1154,6 +1450,7 @@ test.skipIf(!python)(
         configurationScenario,
         editorScenario,
         templateScenario,
+        itemScenario,
       ]) {
         await scenario(ts.call);
         await scenario(py.call);

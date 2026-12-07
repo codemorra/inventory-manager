@@ -56,17 +56,18 @@ class SqliteItems:
             (inventory_id,),
         ).all())
 
-    def advance_revision(self, inventory_id: str, item_id: str, expected: int, limit: int) -> bool:
+    def advance_revision(self, inventory_id: str, item_id: str, expected: int, limit: int, updated_at: str) -> bool:
         return self.db.exec_driver_sql(
-            """UPDATE inventory_items SET revision = revision + 1 WHERE inventory_id = ? AND id = ?
+            """UPDATE inventory_items SET revision = revision + 1, updated_at = ? WHERE inventory_id = ? AND id = ?
             AND revision = ? AND revision < ? AND deleted_at IS NULL""",
-            (inventory_id, item_id, expected, limit),
+            (updated_at, inventory_id, item_id, expected, limit),
         ).rowcount == 1
 
-    def create(self, inventory_id: str, item_id: str, created_at: str) -> None:
+    def create(self, inventory_id: str, item_id: str, created_at: str, *, first: bool = False) -> None:
+        position = "COALESCE(MIN(position), 1) - 1" if first else "COALESCE(MAX(position), -1) + 1"
         self.db.exec_driver_sql(
-            """INSERT INTO inventory_items (id, inventory_id, created_at, updated_at, position)
-            VALUES (?, ?, ?, ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM inventory_items
+            f"""INSERT INTO inventory_items (id, inventory_id, created_at, updated_at, position)
+            VALUES (?, ?, ?, ?, (SELECT {position} FROM inventory_items
             WHERE inventory_id = ? AND deleted_at IS NULL))""",
             (item_id, inventory_id, created_at, created_at, inventory_id),
         )

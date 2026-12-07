@@ -148,16 +148,16 @@ class ItemRepository(Protocol):
         """Return the current revision of every row in the inventory."""
         ...
 
-    def advance_revision(self, inventory_id: str, item_id: str, expected: int, limit: int) -> bool:
-        """Increment the revision if it equals ``expected`` and stays below ``limit``.
+    def advance_revision(self, inventory_id: str, item_id: str, expected: int, limit: int, updated_at: str) -> bool:
+        """Increment the revision and set ``updated_at`` if it equals ``expected`` and stays below ``limit``.
 
         Returns:
             Whether the row matched and was advanced.
         """
         ...
 
-    def create(self, inventory_id: str, item_id: str, created_at: str) -> None:
-        """Insert an empty row with revision 1 after the last active row."""
+    def create(self, inventory_id: str, item_id: str, created_at: str, *, first: bool = False) -> None:
+        """Insert an empty row with revision 1 after the last active row, or before the first."""
         ...
 
     def reorder(self, item_ids: list[str]) -> None:
