@@ -6,7 +6,7 @@ of a data root with the default layout (`data/inventory.db` and
 TypeScript backend. The regular application entry points continue to use
 TypeScript.
 
-From `backend/python` with uv 0.11.18 or later:
+From `backend/python` with uv 0.13.10 or later:
 
 ```sh
 uv run --locked --extra local python -m inventory_local --data-root /path/to/data-copy
