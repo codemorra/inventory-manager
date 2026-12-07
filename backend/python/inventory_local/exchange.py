@@ -11,9 +11,12 @@ from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .attachments import MEDIA_TYPE, UUID, open_blob, valid_filename
+from inventory_domain.attachments import MEDIA_TYPE, valid_filename
+from inventory_domain.inventories import require_inventory
+
+from .attachments import UUID, open_blob
 from .database import Migration, connect, validate_schema
-from .persistence import InventoryStore, fields, inventory, item_response, item_rows
+from .sqlite import SqliteStore
 
 
 MANIFEST_LIMIT = 64 * 1024 * 1024
@@ -242,22 +245,23 @@ def inspect_archive(path: Path) -> InventoryManifest:
         return manifest
 
 
-def export_snapshot(store: InventoryStore, inventory_id: str) -> tuple[InventoryManifest, list[str]]:
+def export_snapshot(store: SqliteStore, inventory_id: str) -> tuple[InventoryManifest, list[str]]:
     """Project a consistent SQLite inventory into the v1 manifest and private file IDs."""
-    with store.transaction() as db:
-        source = inventory(db, inventory_id)
-        field_rows = fields(db, inventory_id)
-        field_keys = {field["id"]: f"f{index}" for index, field in enumerate(field_rows, 1)}
+    with store.transaction() as tx:
+        db = tx.connection
+        source = require_inventory(tx, inventory_id)
+        field_rows = tx.fields.list(inventory_id)
+        field_keys = {field.id: f"f{index}" for index, field in enumerate(field_rows, 1)}
         known_options = {}
         option_keys = {}
         for field in field_rows:
             choices = db.exec_driver_sql(
                 """SELECT id, name, deleted_at FROM inventory_field_options
-                WHERE field_id = ? ORDER BY position, id""", (field["id"],),
+                WHERE field_id = ? ORDER BY position, id""", (field.id,),
             ).mappings().all()
             for choice in choices:
                 option_keys[choice["id"]] = f"o{len(option_keys) + 1}"
-            known_options[field["id"]] = choices
+            known_options[field.id] = choices
         metadata = {
             row["id"]: row for row in db.exec_driver_sql(
                 """SELECT id, field_id, item_id, filename, media_type, byte_size, sha256
@@ -266,13 +270,13 @@ def export_snapshot(store: InventoryStore, inventory_id: str) -> tuple[Inventory
             ).mappings()
         }
         rows, attachments, sources, selected = [], [], [], set()
-        definitions = {field["id"]: field for field in field_rows}
-        for index, row in enumerate(item_rows(db, inventory_id), 1):
+        definitions = {field.id: field for field in field_rows}
+        for index, row in enumerate(tx.items.list(inventory_id), 1):
             item_key, values = f"i{index}", []
-            for cell in item_response(db, row)["values"]:
-                field_id, value = cell["field_id"], cell["value"]
+            for cell in row.values:
+                field_id, value = cell.field_id, cell.value
                 field_key = field_keys[field_id]
-                field_type = definitions[field_id]["field_type"]
+                field_type = definitions[field_id].field_type
                 if field_type == "select":
                     selected.add(value)
                     value = option_keys[value]
@@ -283,7 +287,7 @@ def export_snapshot(store: InventoryStore, inventory_id: str) -> tuple[Inventory
                     keys = []
                     for file_id in value:
                         file = metadata[file_id]
-                        if file["item_id"] != row["id"] or file["field_id"] != field_id or file_id in sources:
+                        if file["item_id"] != row.id or file["field_id"] != field_id or file_id in sources:
                             raise ValueError("Database attachment ownership is inconsistent.")
                         key = f"a{len(attachments) + 1}"
                         keys.append(key)
@@ -296,24 +300,21 @@ def export_snapshot(store: InventoryStore, inventory_id: str) -> tuple[Inventory
                 values.append(ArchiveCell(field=field_key, value=value))
             rows.append(ArchiveRow(key=item_key, values=values))
         markers = ("name", "field_type", "max_length", "is_required", "is_sortable", "reuse_deleted_ids")
-        counters = dict(db.exec_driver_sql(
-            "SELECT id, last_assigned_id FROM inventory_fields WHERE inventory_id = ?", (inventory_id,)
-        ).all())
         manifest = InventoryManifest(
             format="inventory-manager", version=1,
-            inventory=ArchiveInventory(name=source["name"], description=source["description"]),
+            inventory=ArchiveInventory(name=source.name, description=source.description),
             fields=[
                 ArchiveField(
-                    key=field_keys[field["id"]], last_assigned_id=counters[field["id"]],
+                    key=field_keys[field.id], last_assigned_id=field.last_assigned_id,
                     options=[
                         ArchiveOption(
                             key=option_keys[choice["id"]], available=choice["deleted_at"] is None,
                             name=choice["name"] if choice["deleted_at"] is None else None,
                         )
-                        for choice in known_options[field["id"]]
+                        for choice in known_options[field.id]
                         if choice["deleted_at"] is None or choice["id"] in selected
                     ],
-                    **{name: field[name] for name in markers},
+                    **{name: getattr(field, name) for name in markers},
                 )
                 for field in field_rows
             ], items=rows, attachments=attachments,
@@ -324,7 +325,7 @@ def export_snapshot(store: InventoryStore, inventory_id: str) -> tuple[Inventory
 
 def export_archive(root: Path, inventory_id: str, output: Path) -> InventoryManifest:
     """Create a v1 ZIP with the qualified inventory and hash-checked originals."""
-    manifest, sources = export_snapshot(InventoryStore(root / "data" / "inventory.db"), inventory_id)
+    manifest, sources = export_snapshot(SqliteStore(root / "data" / "inventory.db"), inventory_id)
     originals = root / "data" / "attachments"
     with output.open("xb") as target:
         try:

@@ -26,6 +26,25 @@ Same-origin browser writes require the exact loopback origin and the
 `--api-token-file` pointing to a private file containing a random URL-safe
 token (at least 32 characters) and send it as a bearer token without an Origin.
 
+## Code layout
+
+| Package                                              | Responsibility                                                                                                                      |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state. |
+| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                |
+| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                    |
+| `inventory_local` (other modules)                    | Root lock, migrations, managed originals, v1 exchange and process control.                                                          |
+
+The API follows the TypeScript backend: JSON written like `JSON.stringify`
+(for example `1.0` becomes `1`), `express.json` body rules with a 1 MiB limit,
+`HEAD` on every `GET` route, one ignored trailing slash, `{"detail": "Not Found"}`
+for unknown routes and methods, and Zod-compatible `loc`/`type`/`msg` validation
+lists. Name comparisons fold case with CPython's Unicode 16.0 database; letters
+added in later Unicode versions can compare differently from the TypeScript
+backend.
+
+## Qualified table save
+
 The existing frontend services qualify a single table save with text, number,
 select, attachment and automatic ID fields. One transaction covers row
 replacements, file claims, number allocation and manual order. Other saved

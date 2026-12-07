@@ -13,11 +13,12 @@ from zipfile import BadZipFile
 
 import uvicorn
 
+from inventory_domain.errors import DomainError
+
 from .database import hold_storage_lock, load_migrations, prepare_database
 from .example import prepare_example
 from .exchange import export_archive, inspect_archive, restore_backup
 from .http import create_app
-from .persistence import LocalError
 
 
 class LocalServer(uvicorn.Server):
@@ -129,7 +130,7 @@ def main() -> int:
                 return 0
             state = prepare_database(database, migrations)
             serve(root, args.port, state, token, frontend, parent_closed)
-    except (OSError, sqlite3.Error, ValueError, BadZipFile, LocalError, KeyError) as error:
+    except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError) as error:
         print(f"Local backend startup failed: {error}", file=sys.stderr)
         if args.desktop_control:
             try:
