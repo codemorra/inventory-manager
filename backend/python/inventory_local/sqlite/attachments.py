@@ -9,6 +9,10 @@ from inventory_domain.records import Attachment
 
 COLUMNS = """id, inventory_id, field_id, item_id, filename, media_type, byte_size, sha256,
 created_at, updated_at"""
+# Clearing the metadata keeps tombstones free of user content; the purge flag
+# stays unset so storage cleanup can still find and remove the original.
+REMOVE = """UPDATE inventory_attachments SET filename = '', media_type = '', byte_size = 0,
+sha256 = NULL, updated_at = ?, deleted_at = ?"""
 
 
 class SqliteAttachments:
@@ -45,12 +49,14 @@ class SqliteAttachments:
         ).mappings().one()
         return Attachment(**row)
 
-    def claim(self, inventory_id: str, field_id: str, item_id: str, attachment_id: str) -> bool:
+    def claim(self, inventory_id: str, field_id: str, item_id: str, attachment_id: str, updated_at: str) -> bool:
+        # Only a newly bound file is written in the reference, which touches its timestamp.
         return self.db.exec_driver_sql(
-            """UPDATE inventory_attachments SET item_id = ?
+            """UPDATE inventory_attachments
+            SET updated_at = CASE WHEN item_id IS NULL THEN ? ELSE updated_at END, item_id = ?
             WHERE id = ? AND inventory_id = ? AND field_id = ?
             AND deleted_at IS NULL AND storage_purged = 0 AND (item_id IS NULL OR item_id = ?)""",
-            (item_id, attachment_id, inventory_id, field_id, item_id),
+            (updated_at, item_id, attachment_id, inventory_id, field_id, item_id),
         ).rowcount == 1
 
     def claimed_by(self, item_id: str) -> list[str]:
@@ -59,12 +65,16 @@ class SqliteAttachments:
         ).scalars())
 
     def remove(self, attachment_ids: Iterable[str], deleted_at: str) -> None:
-        # Clearing the metadata keeps tombstones free of user content; the purge flag
-        # stays unset so storage cleanup can still find and remove the original.
         parameters = [(deleted_at, deleted_at, attachment_id) for attachment_id in attachment_ids]
         if parameters:
-            self.db.exec_driver_sql(
-                """UPDATE inventory_attachments SET filename = '', media_type = '', byte_size = 0,
-                sha256 = NULL, updated_at = ?, deleted_at = ? WHERE id = ?""",
-                parameters,
-            )
+            self.db.exec_driver_sql(f"{REMOVE} WHERE id = ?", parameters)
+
+    def remove_for_item(self, item_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            f"{REMOVE} WHERE item_id = ? AND deleted_at IS NULL", (deleted_at, deleted_at, item_id)
+        )
+
+    def remove_for_field(self, field_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            f"{REMOVE} WHERE field_id = ? AND deleted_at IS NULL", (deleted_at, deleted_at, field_id)
+        )

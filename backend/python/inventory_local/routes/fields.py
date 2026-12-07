@@ -1,10 +1,13 @@
 """Field and option routes."""
 
-from fastapi import Request
+from fastapi import Request, Response
 
+from inventory_domain.deletion import delete_field
 from inventory_domain.fields import create_field, parse_field_create, parse_field_update, require_field, update_field
 from inventory_domain.inventories import list_fields
-from inventory_domain.options import create_option, list_options, parse_option, parse_option_update, rename_option
+from inventory_domain.options import (
+    create_option, delete_option, list_options, parse_option, parse_option_update, rename_option,
+)
 
 from ..contract import ApiRouter, read_json
 from ..sqlite import SqliteStore
@@ -41,6 +44,13 @@ def field_routes(store: SqliteStore) -> ApiRouter:
             store, lambda tx: field_response(update_field(tx, inventory_id, field_id, data))
         )
 
+    @router.delete(FIELDS + "/{field_id}", status_code=204)
+    async def remove(inventory_id: str, field_id: str, request: Request) -> Response:
+        # The body is unused, but malformed JSON is rejected as by ``express.json``.
+        await read_json(request)
+        await in_transaction(store, lambda tx: delete_field(tx, inventory_id, field_id))
+        return Response(status_code=204)
+
     @router.get(OPTIONS)
     def read_options(inventory_id: str, field_id: str) -> list[dict]:
         with store.transaction() as tx:
@@ -59,5 +69,11 @@ def field_routes(store: SqliteStore) -> ApiRouter:
         return await in_transaction(
             store, lambda tx: option_response(rename_option(tx, inventory_id, field_id, option_id, data))
         )
+
+    @router.delete(OPTIONS + "/{option_id}", status_code=204)
+    async def remove_option(inventory_id: str, field_id: str, option_id: str, request: Request) -> Response:
+        await read_json(request)
+        await in_transaction(store, lambda tx: delete_option(tx, inventory_id, field_id, option_id))
+        return Response(status_code=204)
 
     return router

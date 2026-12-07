@@ -61,6 +61,10 @@ class InventoryRepository(Protocol):
         """
         ...
 
+    def tombstone(self, inventory_id: str, deleted_at: str) -> None:
+        """Delete the inventory, clearing its name, description and group."""
+        ...
+
 
 class TemplateRepository(Protocol):
     def list(self) -> list[Template]:
@@ -121,6 +125,18 @@ class FieldRepository(Protocol):
         """
         ...
 
+    def all_ids(self, inventory_id: str) -> list[str]:
+        """Return the IDs of all fields of the inventory, including deleted ones."""
+        ...
+
+    def tombstone(self, inventory_id: str, field_id: str, deleted_at: str) -> None:
+        """Delete an active field, clearing its name, and advance the configuration revision."""
+        ...
+
+    def tombstone_all(self, inventory_id: str, deleted_at: str) -> None:
+        """Delete every active field of the inventory, clearing their names."""
+        ...
+
 
 class OptionRepository(Protocol):
     def get(self, field_id: str, option_id: str) -> Option | None:
@@ -136,6 +152,17 @@ class OptionRepository(Protocol):
 
     def rename(self, field_id: str, option_id: str, name: str, updated_at: str) -> Option:
         """Rename an option and advance the inventory's configuration revision."""
+        ...
+
+    def tombstone(self, field_id: str, option_id: str, deleted_at: str) -> None:
+        """Delete an option, clearing its name, and advance the configuration revision.
+
+        Stored cell values keep referring to it.
+        """
+        ...
+
+    def tombstone_for_field(self, field_id: str, deleted_at: str) -> None:
+        """Delete every active option of the field, clearing their names."""
         ...
 
 
@@ -186,6 +213,25 @@ class ItemRepository(Protocol):
         """Return the numeric cell values of active rows for the field in ascending order."""
         ...
 
+    def tombstone(self, inventory_id: str, item_id: str, deleted_at: str) -> None:
+        """Delete an active row without changing its revision."""
+        ...
+
+    def clear_field(self, field_id: str, deleted_at: str, *, advance_revisions: bool) -> None:
+        """Delete the field's active cells in all rows.
+
+        With ``advance_revisions``, active rows that lose a cell advance their
+        revision first, invalidating open row snapshots.
+        """
+        ...
+
+    def tombstone_all(self, inventory_id: str, deleted_at: str) -> None:
+        """Delete the cells of all rows, including deleted ones, then every active row.
+
+        Deleted rows advance their revision.
+        """
+        ...
+
 
 class AttachmentRepository(Protocol):
     def get(self, inventory_id: str, field_id: str, attachment_id: str) -> Attachment | None:
@@ -196,8 +242,8 @@ class AttachmentRepository(Protocol):
         """Publish metadata for an already durable original."""
         ...
 
-    def claim(self, inventory_id: str, field_id: str, item_id: str, attachment_id: str) -> bool:
-        """Bind a staged file, or keep a file already bound to the same row.
+    def claim(self, inventory_id: str, field_id: str, item_id: str, attachment_id: str, updated_at: str) -> bool:
+        """Bind a staged file, touching its timestamp, or keep a file already bound to the same row.
 
         Returns:
             Whether the file exists in the field, is unpurged and was free or owned by the row.
@@ -210,6 +256,14 @@ class AttachmentRepository(Protocol):
 
     def remove(self, attachment_ids: Iterable[str], deleted_at: str) -> None:
         """Delete metadata; the original stays until storage cleanup purges it."""
+        ...
+
+    def remove_for_item(self, item_id: str, deleted_at: str) -> None:
+        """Delete the metadata of every file bound to the row."""
+        ...
+
+    def remove_for_field(self, field_id: str, deleted_at: str) -> None:
+        """Delete the metadata of every staged or bound file of the field."""
         ...
 
 
@@ -231,6 +285,10 @@ class ViewRepository(Protocol):
         ...
 
     def replace(self, inventory_id: str, revision: int, preferences: JSONValue) -> None:
+        ...
+
+    def delete(self, inventory_id: str) -> None:
+        """Remove the saved view physically; views keep no deletion history."""
         ...
 
 

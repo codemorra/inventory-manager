@@ -77,9 +77,9 @@ class EditorAndTemplateTest(unittest.TestCase):
             ({"fields": [create, {"action": "update", "field_id": "missing", "data": {}}]},
              (404, "inventory_field_not_found")),
             ({"fields": [create], "field_order": [{"client_id": "new"}]}, (422, None)),
-            # Deletions wait for the ported cascade (K3c).
-            ({"inventory": {"name": "Gone"}, "fields": [{"action": "delete", "field_id": label["id"]}]},
-             (422, "invalid_inventory_field_configuration")),
+            # A later failure also restores a deleted field.
+            ({"inventory": {"name": "Gone"}, "fields": [{"action": "delete", "field_id": label["id"]}],
+              "field_order": [{"field_id": label["id"]}]}, (422, None)),
         ]
         for changes, expected in failures:
             status, result = self.call("PATCH", self.configuration, {"expected_revision": 2, **changes})

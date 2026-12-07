@@ -92,6 +92,40 @@ class SqliteItems:
             (updated_at, inventory_id),
         )
 
+    def tombstone(self, inventory_id: str, item_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_items SET deleted_at = ?, updated_at = ?
+            WHERE id = ? AND inventory_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, item_id, inventory_id),
+        )
+
+    def clear_field(self, field_id: str, deleted_at: str, *, advance_revisions: bool) -> None:
+        if advance_revisions:
+            self.db.exec_driver_sql(
+                """UPDATE inventory_items SET revision = revision + 1, updated_at = ?
+                WHERE deleted_at IS NULL AND id IN (
+                    SELECT item_id FROM inventory_item_values WHERE field_id = ? AND deleted_at IS NULL
+                )""",
+                (deleted_at, field_id),
+            )
+        self.db.exec_driver_sql(
+            """UPDATE inventory_item_values SET value = NULL, updated_at = ?, deleted_at = ?
+            WHERE field_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, field_id),
+        )
+
+    def tombstone_all(self, inventory_id: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_item_values SET value = NULL, updated_at = ?, deleted_at = ?
+            WHERE deleted_at IS NULL AND item_id IN (SELECT id FROM inventory_items WHERE inventory_id = ?)""",
+            (deleted_at, deleted_at, inventory_id),
+        )
+        self.db.exec_driver_sql(
+            """UPDATE inventory_items SET revision = revision + 1, updated_at = ?, deleted_at = ?
+            WHERE inventory_id = ? AND deleted_at IS NULL""",
+            (deleted_at, deleted_at, inventory_id),
+        )
+
     def clear_values(self, item_id: str, deleted_at: str, keep_field_ids: Iterable[str]) -> None:
         keep = list(keep_field_ids)
         placeholders = ", ".join("?" * len(keep))

@@ -1,7 +1,8 @@
 """Inventory metadata routes and the configuration editor."""
 
-from fastapi import Request
+from fastapi import Request, Response
 
+from inventory_domain.deletion import delete_inventory
 from inventory_domain.editor import parse_draft, save_draft
 from inventory_domain.inventories import (
     create_inventory, parse_inventory_create, parse_inventory_update, require_inventory, update_inventory,
@@ -37,6 +38,13 @@ def inventory_routes(store: SqliteStore) -> ApiRouter:
         return await in_transaction(
             store, lambda tx: inventory_response(update_inventory(tx, inventory_id, data))
         )
+
+    @router.delete("/inventories/{inventory_id}", status_code=204)
+    async def remove(inventory_id: str, request: Request) -> Response:
+        # The body is unused, but malformed JSON is rejected as by ``express.json``.
+        await read_json(request)
+        await in_transaction(store, lambda tx: delete_inventory(tx, inventory_id))
+        return Response(status_code=204)
 
     @router.get("/inventories/{inventory_id}/configuration")
     def configuration(inventory_id: str) -> dict:

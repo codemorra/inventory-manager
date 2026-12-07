@@ -178,6 +178,15 @@ def parse_item_update(body: object) -> ItemUpdate:
     return values
 
 
+def parse_item_revision(body: object) -> int:
+    """Validate the ``expected_revision`` of a row deletion like ``itemRevisionSchema``.
+
+    Raises:
+        InputError: A missing body or an invalid revision.
+    """
+    return member(object_value(body), "expected_revision", _revision)
+
+
 def read_item(tx: Transaction, inventory_id: str, item_id: str) -> Item:
     """Return an active row of an active inventory.
 
@@ -222,6 +231,23 @@ def update_item(tx: Transaction, inventory_id: str, item_id: str, data: ItemUpda
     return tx.items.get(inventory_id, item_id)
 
 
+def delete_item(tx: Transaction, inventory_id: str, item_id: str, expected_revision: int) -> None:
+    """Delete a row with its cells and files unless it changed since it was read.
+
+    Raises:
+        DomainError: Missing inventory or row, or a stale or exhausted revision
+            (``inventory_item_conflict``).
+    """
+    read_item(tx, inventory_id, item_id)
+    claim_revision(
+        tx, inventory_id, item_id, expected_revision, "The inventory item has changed. Reload it before deleting."
+    )
+    deleted_at = timestamp()
+    tx.items.tombstone(inventory_id, item_id, deleted_at)
+    tx.items.clear_values(item_id, deleted_at, ())
+    tx.attachments.remove_for_item(item_id, deleted_at)
+
+
 def replace_cells(
     tx: Transaction, inventory_id: str, item_id: str, cells: list[CellInput], definitions: dict[str, Field]
 ) -> None:
@@ -233,7 +259,7 @@ def replace_cells(
         if definitions[cell.field_id].field_type != "attachment":
             continue
         for file_id in cell.value:
-            if not tx.attachments.claim(inventory_id, cell.field_id, item_id, file_id):
+            if not tx.attachments.claim(inventory_id, cell.field_id, item_id, file_id, stamp):
                 raise invalid_value("Attachment is unavailable or does not belong to this cell.")
             retained.add(file_id)
     tx.attachments.remove(
