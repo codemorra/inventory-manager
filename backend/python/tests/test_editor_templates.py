@@ -90,15 +90,19 @@ class EditorAndTemplateTest(unittest.TestCase):
             self.code("PATCH", self.configuration, {"expected_revision": 1}), (409, "inventory_configuration_conflict")
         )
 
-    def test_new_id_fields_wait_for_the_backfill_when_rows_exist(self) -> None:
-        label = self.ok("POST", f"/inventories/{self.inventory['id']}/fields", {"name": "Label"}, 201)
-        self.ok("PATCH", f"/inventories/{self.inventory['id']}/items", {
-            "expected_configuration_revision": 2, "items": [],
-            "new_items": [{"values": [{"field_id": label["id"], "value": "A"}]}],
-        })
-        draft = {"expected_revision": 2, "fields": [{"action": "create", "data": {"name": "No.", "field_type": "id"}}]}
-        self.assertEqual(self.code("PATCH", self.configuration, draft), (422, "invalid_inventory_field_configuration"))
-        self.assertEqual(len(self.snapshot()["fields"]), 1)
+    def test_new_id_fields_in_a_failed_draft_leave_rows_unnumbered(self) -> None:
+        item = self.ok("POST", f"/inventories/{self.inventory['id']}/items", {}, 201)
+        draft = {"expected_revision": 1, "fields": [
+            {"action": "create", "data": {"name": "No.", "field_type": "id"}},
+            {"action": "update", "field_id": "missing", "data": {}},
+        ]}
+        self.assertEqual(self.code("PATCH", self.configuration, draft), (404, "inventory_field_not_found"))
+        self.assertEqual(self.ok("GET", f"/inventories/{self.inventory['id']}/items/{item['id']}"), item)
+        del draft["fields"][1]
+        fields = self.ok("PATCH", self.configuration, draft)["fields"]
+        row = self.ok("GET", f"/inventories/{self.inventory['id']}/items/{item['id']}")
+        self.assertEqual((row["revision"], row["values"][0]["field_id"], row["values"][0]["value"]),
+                         (2, fields[0]["id"], 1))
 
     def test_templates_claim_revisions_and_deletion_clears_the_content(self) -> None:
         template = self.ok("POST", "/inventory-templates", {

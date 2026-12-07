@@ -11,7 +11,7 @@ configuration revision inside the same transaction; the Local SQLite schema
 does this with triggers, other adapters must do it explicitly.
 """
 
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
@@ -114,8 +114,11 @@ class FieldRepository(Protocol):
         """
         ...
 
-    def set_last_assigned_id(self, field_id: str, number: int) -> None:
-        """Store the automatic ID high-water mark without a configuration change."""
+    def set_last_assigned_id(self, field_id: str, number: int, updated_at: str | None = None) -> None:
+        """Store the automatic ID high-water mark without a configuration change.
+
+        ``updated_at`` also touches the field's timestamp, as the initial backfill does.
+        """
         ...
 
 
@@ -160,8 +163,16 @@ class ItemRepository(Protocol):
         """Insert an empty row with revision 1 after the last active row, or before the first."""
         ...
 
-    def reorder(self, item_ids: list[str]) -> None:
-        """Assign positions 0, 1, … in the given order."""
+    def reorder(self, item_ids: list[str], updated_at: str) -> None:
+        """Assign positions 0, 1, … in the given order and touch the rows' timestamps."""
+        ...
+
+    def ids_by_creation(self, inventory_id: str) -> list[str]:
+        """Return active row IDs ordered by creation time, then ID."""
+        ...
+
+    def advance_all_revisions(self, inventory_id: str, updated_at: str) -> None:
+        """Increment the revision of every active row, invalidating open row snapshots."""
         ...
 
     def clear_values(self, item_id: str, deleted_at: str, keep_field_ids: Iterable[str]) -> None:
@@ -171,8 +182,8 @@ class ItemRepository(Protocol):
     def add_value(self, item_id: str, field_id: str, value: JSONValue, created_at: str) -> None:
         ...
 
-    def assigned_numbers(self, field_id: str) -> Iterator[int]:
-        """Yield integer cell values of active rows for the field in ascending order."""
+    def assigned_numbers(self, field_id: str) -> list[int | float]:
+        """Return the numeric cell values of active rows for the field in ascending order."""
         ...
 
 
@@ -203,8 +214,23 @@ class AttachmentRepository(Protocol):
 
 
 class ViewRepository(Protocol):
-    def list(self) -> list[ViewPreference]:
-        """Return the saved view of every active inventory."""
+    def saved_inventory_ids(self) -> list[str]:
+        """Return the active inventories that have a saved view."""
+        ...
+
+    def get(self, inventory_id: str) -> ViewPreference | None:
+        """Return the stored view as saved, without normalization."""
+        ...
+
+    def create(self, inventory_id: str, preferences: JSONValue) -> bool:
+        """Insert the first view with revision 1.
+
+        Returns:
+            ``False`` if a view already exists.
+        """
+        ...
+
+    def replace(self, inventory_id: str, revision: int, preferences: JSONValue) -> None:
         ...
 
 

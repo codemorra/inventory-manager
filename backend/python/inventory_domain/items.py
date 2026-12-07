@@ -1,8 +1,6 @@
 """Row reads, single-row writes and atomic table saves."""
 
-from typing import Annotated, Any, TypedDict
-
-from pydantic import BaseModel, ConfigDict, Field as Constraint, StrictInt, ValidationError, model_validator
+from typing import NotRequired, TypedDict
 
 from .cells import CellInput, invalid_value, validate_values
 from .errors import DomainError, Issue
@@ -12,83 +10,9 @@ from .json_values import MAX_SAFE_INTEGER
 from .ports import Transaction
 from .records import Field, Item
 from .validation import (
-    Issues, Location, array_value, integer_value, member, object_value, pydantic_issues, string_value,
+    UNDEFINED, Issues, Location, array_value, integer_value, member, object_value, strict_object, string_value,
+    union_value,
 )
-
-
-Revision = Annotated[StrictInt, Constraint(ge=1, le=MAX_SAFE_INTEGER)]
-RowId = Annotated[str, Constraint(min_length=1)]
-
-
-class BatchInput(BaseModel):
-    """Use strict request objects for complete replacements and reorder references."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class Cell(BatchInput):
-    field_id: str
-    value: Any
-
-
-class NewRow(BatchInput):
-    values: list[Cell]
-
-
-class ExistingRef(BatchInput):
-    item_id: RowId
-    expected_revision: Revision
-
-
-class Edit(ExistingRef, NewRow):
-    pass
-
-
-class NewRef(BatchInput):
-    new_item_index: Annotated[StrictInt, Constraint(ge=0, le=MAX_SAFE_INTEGER)]
-
-
-class Batch(BatchInput):
-    """Match the table draft contract shared with the existing frontend service."""
-
-    expected_configuration_revision: Revision
-    items: list[Edit]
-    new_items: Annotated[list[NewRow], Constraint(min_length=1)] | None = None
-    order: Annotated[list[ExistingRef | NewRef], Constraint(min_length=1)] | None = None
-
-    @model_validator(mode="after")
-    def validate_references(self) -> "Batch":
-        if any(name in self.model_fields_set and getattr(self, name) is None for name in ("order", "new_items")):
-            raise ValueError("Optional row collections must be omitted or nonempty.")
-        if not (self.items or self.new_items or self.order):
-            raise ValueError("Provide changed items, new rows, or a complete row order.")
-        if len({item.item_id for item in self.items}) != len(self.items):
-            raise ValueError("An item can only be replaced once per save.")
-        order = self.order or []
-        keys = [row.item_id if isinstance(row, ExistingRef) else row.new_item_index for row in order]
-        if len(set(keys)) != len(keys):
-            raise ValueError("Row order must contain unique item IDs.")
-        new_rows = {row.new_item_index for row in order if isinstance(row, NewRef)}
-        if new_rows and new_rows != set(range(len(self.new_items or []))):
-            raise ValueError("Include every new row exactly once using its new_items index.")
-        return self
-
-
-def parse_batch(body: object) -> Batch:
-    """Validate a parsed request body as a table draft.
-
-    Raises:
-        InputError: The body does not match the draft contract.
-    """
-    try:
-        return Batch.model_validate(body)
-    except ValidationError as error:
-        raise pydantic_issues(error) from error
-
-
-def row_conflict() -> DomainError:
-    """Build the stable stale-row error used by the table editor."""
-    return DomainError("inventory_item_conflict", "The inventory item has changed. Reload it before saving.")
 
 
 def list_items(tx: Transaction, inventory_id: str) -> list[Item]:
@@ -97,15 +21,116 @@ def list_items(tx: Transaction, inventory_id: str) -> list[Item]:
     return tx.items.list(inventory_id)
 
 
-def _cell(value: object, location: Location) -> CellInput:
-    """Validate one ``{"field_id", "value"}`` entry; unknown members are ignored."""
+def _cell(value: object, location: Location, *, strict: bool = False) -> CellInput:
+    """Validate one ``{"field_id", "value"}`` entry; unknown members are ignored unless ``strict``."""
     data = object_value(value, location)
     issues = Issues()
     field_id = issues.check(lambda: member(data, "field_id", string_value, location))
     if "value" not in data:
         issues.items.append(Issue((*location, "value"), "value_error", "Field value is required."))
+    if strict:
+        issues.reject_unknown(data, ("field_id", "value"), location)
     issues.raise_any(CellInput(field_id, data.get("value")))
     return CellInput(field_id, data["value"])
+
+
+def _strict_cells(value: object, location: Location) -> list[CellInput]:
+    return array_value(value, lambda entry, at: _cell(entry, at, strict=True), location)
+
+
+def _revision(value: object, location: Location) -> int:
+    return integer_value(value, 1, MAX_SAFE_INTEGER, location, coerce=False)
+
+
+def _row_id(value: object, location: Location) -> str:
+    return string_value(value, location, min_length=1)
+
+
+class RowEdit(TypedDict):
+    item_id: str
+    expected_revision: int
+    values: list[CellInput]
+
+
+class NewRow(TypedDict):
+    values: list[CellInput]
+
+
+class Batch(TypedDict):
+    """A table draft; ``order`` entries hold ``item_id`` and ``expected_revision`` or ``new_item_index``."""
+
+    expected_configuration_revision: int
+    items: list[RowEdit]
+    new_items: NotRequired[list[NewRow]]
+    order: NotRequired[list[dict[str, str | int]]]
+
+
+def _order_entry(value: object, location: Location) -> dict[str, str | int]:
+    return union_value(value, (
+        lambda entry, at: strict_object(entry, {"item_id": _row_id, "expected_revision": _revision}, at),
+        lambda entry, at: strict_object(entry, {
+            "new_item_index": lambda index, place: integer_value(index, 0, MAX_SAFE_INTEGER, place, coerce=False),
+        }, at),
+    ), location)
+
+
+def parse_batch(body: object) -> Batch:
+    """Validate a table draft like ``itemBatchUpdateSchema``.
+
+    Besides the members, a draft must change, add or reorder rows, replace
+    each row at most once, list each row once in ``order`` and reference
+    every new row there if it references any.
+
+    Raises:
+        InputError: Invalid members or an inconsistent draft.
+    """
+    data = object_value(body)
+    issues = Issues()
+    batch = {
+        "expected_configuration_revision": issues.check(
+            lambda: member(data, "expected_configuration_revision", _revision)
+        ),
+        "items": issues.check(lambda: member(data, "items", lambda value, at: array_value(
+            value, lambda entry, place: strict_object(
+                entry, {"item_id": _row_id, "expected_revision": _revision, "values": _strict_cells}, place
+            ), at,
+        ))),
+        "new_items": issues.check(lambda: member(data, "new_items", lambda value, at: array_value(
+            value, lambda entry, place: strict_object(entry, {"values": _strict_cells}, place), at, minimum=1,
+        ), optional=True)),
+        "order": issues.check(lambda: member(
+            data, "order", lambda value, at: array_value(value, _order_entry, at, minimum=1), optional=True
+        )),
+    }
+    issues.reject_unknown(data, batch)
+    if not issues.aborted:
+        issues.items.extend(_batch_rules(batch))
+    issues.raise_any()
+    return {key: value for key, value in batch.items() if value is not UNDEFINED}
+
+
+def _batch_rules(batch: dict) -> list[Issue]:
+    """Report the draft rules that the TypeScript schema checks in ``superRefine``."""
+    issues = []
+    order = batch["order"]
+    new_count = 0 if batch["new_items"] is UNDEFINED else len(batch["new_items"])
+    if not batch["items"] and order is UNDEFINED and not new_count:
+        issues.append(Issue(("items",), "value_error", "Provide changed items, new rows, or a complete row order."))
+    if order is not UNDEFINED:
+        keys = {f"item:{row['item_id']}" if "item_id" in row else f"new:{row['new_item_index']}" for row in order}
+        if len(keys) != len(order):
+            issues.append(Issue(("order",), "value_error", "Row order must contain unique item IDs."))
+        new_rows = [row["new_item_index"] for row in order if "new_item_index" in row]
+        if new_rows and (len(new_rows) != new_count or any(index >= new_count for index in new_rows)):
+            issues.append(Issue(
+                ("order",), "value_error", "Include every new row exactly once using its new_items index."
+            ))
+    seen: set[str] = set()
+    for index, item in enumerate(batch["items"]):
+        if item["item_id"] in seen:
+            issues.append(Issue(("items", index, "item_id"), "value_error", "An item can only be replaced once per save."))
+        seen.add(item["item_id"])
+    return issues
 
 
 def _cells(data: dict, issues: Issues) -> list[CellInput] | None:
@@ -264,7 +289,8 @@ def save_table(tx: Transaction, inventory_id: str, batch: Batch) -> list[Item]:
     """Save replacements, creations and manual order against one original snapshot.
 
     Requires a write transaction. Any error discards the complete draft,
-    including claims, automatic numbers and revisions.
+    including claims, automatic numbers and revisions. Errors of replaced rows
+    carry the row's ID.
 
     Returns:
         The changed or moved rows followed by the created rows.
@@ -272,62 +298,67 @@ def save_table(tx: Transaction, inventory_id: str, batch: Batch) -> list[Item]:
     Raises:
         DomainError: Missing inventory or row, stale revisions, or invalid values.
     """
-    if require_inventory(tx, inventory_id).configuration_revision != batch.expected_configuration_revision:
+    if require_inventory(tx, inventory_id).configuration_revision != batch["expected_configuration_revision"]:
         raise DomainError(
             "inventory_configuration_conflict",
             "The inventory configuration has changed. Reload it before saving.",
         )
+    order = batch.get("order")
     current = tx.items.revisions(inventory_id)
-    if batch.order and current != {
-        row.item_id: row.expected_revision for row in batch.order if isinstance(row, ExistingRef)
-    }:
+    if order and current != {row["item_id"]: row["expected_revision"] for row in order if "item_id" in row}:
         raise DomainError(
             "inventory_item_conflict", "The inventory rows have changed. Reload before saving their order."
         )
     definitions = {field.id: field for field in tx.fields.list(inventory_id)}
     saved = []
-    for edit in batch.items:
+    for edit in batch["items"]:
         try:
-            if edit.item_id not in current:
+            if edit["item_id"] not in current:
                 raise DomainError("inventory_item_not_found", "Inventory item not found.")
-            claim_revision(tx, inventory_id, edit.item_id, edit.expected_revision)
-            replace_cells(tx, inventory_id, edit.item_id, _inputs(edit.values), definitions)
+            claim_revision(tx, inventory_id, edit["item_id"], edit["expected_revision"])
+            replace_cells(tx, inventory_id, edit["item_id"], edit["values"], definitions)
         except DomainError as error:
-            error.item_id = edit.item_id
+            error.item_id = edit["item_id"]
             raise
-        saved.append(edit.item_id)
+        saved.append(edit["item_id"])
 
     automatic = [field for field in definitions.values() if field.field_type == "id"]
     high_water = {field.id: field.last_assigned_id for field in automatic}
     created = []
-    for row in batch.new_items or []:
+    for row in batch.get("new_items", []):
         item_id, stamp = new_id(), timestamp()
         tx.items.create(inventory_id, item_id, stamp)
-        replace_cells(tx, inventory_id, item_id, _inputs(row.values), definitions)
+        replace_cells(tx, inventory_id, item_id, row["values"], definitions)
         allocate_ids(tx, item_id, automatic, high_water, stamp)
         created.append(item_id)
 
-    if batch.order:
+    if order:
         ordered_ids = []
-        for entry in batch.order:
-            if isinstance(entry, NewRef):
-                ordered_ids.append(created[entry.new_item_index])
+        for entry in order:
+            if "new_item_index" in entry:
+                ordered_ids.append(created[entry["new_item_index"]])
                 continue
-            if entry.item_id not in saved:
-                claim_revision(tx, inventory_id, entry.item_id, entry.expected_revision)
-                saved.append(entry.item_id)
-            ordered_ids.append(entry.item_id)
-        if not any(isinstance(entry, NewRef) for entry in batch.order):
+            if entry["item_id"] not in saved:
+                claim_revision(
+                    tx, inventory_id, entry["item_id"], entry["expected_revision"],
+                    "The inventory item has changed. Reload before saving.",
+                )
+                saved.append(entry["item_id"])
+            ordered_ids.append(entry["item_id"])
+        if not any("new_item_index" in entry for entry in order):
             ordered_ids.extend(created)
-        tx.items.reorder(ordered_ids)
+        tx.items.reorder(ordered_ids, timestamp())
     return [tx.items.get(inventory_id, item_id) for item_id in saved + created]
 
 
-def _inputs(cells: list[Cell]) -> list[CellInput]:
-    return [CellInput(cell.field_id, cell.value) for cell in cells]
+def claim_revision(
+    tx: Transaction, inventory_id: str, item_id: str, expected: int,
+    message: str = "The inventory item has changed. Reload it before saving.",
+) -> None:
+    """Advance a matching row revision while respecting the JavaScript integer bound.
 
-
-def claim_revision(tx: Transaction, inventory_id: str, item_id: str, expected: int) -> None:
-    """Advance a matching row revision while respecting the JavaScript integer bound."""
+    Raises:
+        DomainError: ``inventory_item_conflict`` with ``message``.
+    """
     if not tx.items.advance_revision(inventory_id, item_id, expected, MAX_SAFE_INTEGER, timestamp()):
-        raise row_conflict()
+        raise DomainError("inventory_item_conflict", message)

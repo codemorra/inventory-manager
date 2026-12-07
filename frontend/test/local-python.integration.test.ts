@@ -968,6 +968,7 @@ function recorder(origin: string, token: string) {
     log.push({
       request: `${method} ${normalize(path)}`,
       status: response.status,
+      cache: response.headers.get("cache-control"),
       body: normalize(text),
     });
     return (text ? JSON.parse(text) : {}) as { id: string };
@@ -1432,8 +1433,232 @@ async function itemScenario(call: Call) {
     });
 }
 
+/** Read the current configuration revision of an inventory. */
+async function configurationRevision(call: Call, base: string) {
+  const configuration = (await call(
+    "GET",
+    `${base}/configuration`,
+  )) as unknown as {
+    inventory: { configuration_revision: number };
+  };
+  return configuration.inventory.configuration_revision;
+}
+
+/** Exercise atomic table saves with new rows, ordering, conflicts and rollbacks. */
+async function tableScenario(call: Call) {
+  const inventory = await call("POST", "/inventories", { name: "Table" });
+  const base = `/inventories/${inventory.id}`;
+  const items = `${base}/items`;
+  const title = await call("POST", `${base}/fields`, {
+    name: "Title",
+    is_required: true,
+  });
+  await call("POST", `${base}/fields`, { name: "No.", field_type: "id" });
+  const [first, second] = [
+    await call("POST", items, { values: [{ field_id: title.id, value: "A" }] }),
+    await call("POST", items, { values: [{ field_id: title.id, value: "B" }] }),
+  ];
+  const revision = await configurationRevision(call, base);
+  const cells = (value: unknown) => [{ field_id: title.id, value }];
+  const edit = (id: string, value: unknown, expected = 1) => ({
+    item_id: id,
+    expected_revision: expected,
+    values: cells(value),
+  });
+  for (const body of [
+    {},
+    [],
+    { expected_configuration_revision: "1", items: 5, extra: true },
+    { expected_configuration_revision: revision, items: [] },
+    { expected_configuration_revision: revision, items: [], order: [] },
+    { expected_configuration_revision: revision, items: [], new_items: [] },
+    {
+      expected_configuration_revision: revision,
+      items: [edit(first.id, "x"), edit(first.id, "y")],
+      new_items: [{ values: [] }],
+      order: [
+        { item_id: first.id, expected_revision: 1 },
+        { item_id: first.id, expected_revision: 1 },
+        { new_item_index: 3 },
+      ],
+    },
+    {
+      expected_configuration_revision: revision,
+      items: [{ ...edit(first.id, "x"), extra: 1 }],
+      order: [
+        { item_id: first.id, expected_revision: 1, extra: 1 },
+        { new_item_index: -1 },
+        { item_id: "", expected_revision: 0 },
+      ],
+    },
+    {
+      expected_configuration_revision: revision + 5,
+      items: [edit(first.id, "x")],
+    },
+    {
+      expected_configuration_revision: revision,
+      items: [edit(first.id, "x"), edit(second.id, "y", 7)],
+    },
+    {
+      expected_configuration_revision: revision,
+      items: [edit(first.id, "x"), edit("unknown", "y")],
+    },
+    {
+      expected_configuration_revision: revision,
+      items: [edit(first.id, "x"), edit(second.id, " ")],
+    },
+    {
+      expected_configuration_revision: revision,
+      items: [],
+      order: [{ item_id: first.id, expected_revision: 1 }],
+    },
+    {
+      expected_configuration_revision: revision,
+      items: [edit(first.id, "x")],
+      new_items: [{ values: [] }],
+      order: [
+        { new_item_index: 0 },
+        { item_id: second.id, expected_revision: 9 },
+        { item_id: first.id, expected_revision: 1 },
+      ],
+    },
+  ])
+    await call("PATCH", items, body);
+  await call("GET", items);
+  await call("PATCH", items, {
+    expected_configuration_revision: revision,
+    items: [edit(first.id, "Changed")],
+    new_items: [{ values: cells("New 1") }, { values: cells("New 2") }],
+    order: [
+      { new_item_index: 1 },
+      { item_id: second.id, expected_revision: 1 },
+      { new_item_index: 0 },
+      { item_id: first.id, expected_revision: 1 },
+    ],
+  });
+  await call("PATCH", items, {
+    expected_configuration_revision: revision,
+    items: [],
+    new_items: [{ values: cells("Appended") }],
+  });
+  const rows = (await call("GET", items)) as unknown as {
+    id: string;
+    revision: number;
+  }[];
+  const order = rows.map((row) => ({
+    item_id: row.id,
+    expected_revision: row.revision,
+  }));
+  await call("PATCH", items, {
+    expected_configuration_revision: revision,
+    items: [],
+    order: [...order].reverse(),
+  });
+  // The order-only save advanced every revision, so the old order is stale.
+  await call("PATCH", items, {
+    expected_configuration_revision: revision,
+    items: [],
+    order,
+  });
+  await call("PATCH", `/inventories/unknown/items`, {
+    expected_configuration_revision: 1,
+    items: [edit(first.id, "x")],
+  });
+  await call("GET", items);
+
+  const numbered = await call("POST", "/inventories", { name: "Backfill" });
+  const target = `/inventories/${numbered.id}`;
+  for (let index = 0; index < 3; index += 1)
+    await call("POST", `${target}/items`, {});
+  await call("POST", `${target}/fields`, { name: "No.", field_type: "id" });
+  await call("PATCH", `${target}/configuration`, {
+    expected_revision: await configurationRevision(call, target),
+    fields: [
+      {
+        action: "create",
+        data: { name: "Ref", field_type: "id", reuse_deleted_ids: true },
+      },
+    ],
+  });
+  await call("GET", `${target}/items`);
+}
+
+/** Exercise saved views, their normalization, conflicts and strict validation. */
+async function viewScenario(call: Call) {
+  const inventory = await call("POST", "/inventories", { name: "Views" });
+  const base = `/inventories/${inventory.id}`;
+  const path = `${base}/view-preferences`;
+  const name = await call("POST", `${base}/fields`, { name: "Name" });
+  const size = await call("POST", `${base}/fields`, {
+    name: "Size",
+    field_type: "number",
+  });
+  const defaults = {
+    version: 1,
+    sort: null,
+    hiddenFieldIds: [],
+    wrapText: true,
+    attachmentPreviews: false,
+    columnWidths: {},
+  };
+  await call("GET", path);
+  await call("GET", "/inventory-view-preferences");
+  for (const body of [
+    {},
+    { expected_revision: 0, preferences: { version: 1 } },
+    { expected_revision: -1, preferences: { ...defaults, version: 2 } },
+    { expected_revision: "0", preferences: defaults, extra: true },
+    {
+      expected_revision: 0,
+      preferences: {
+        ...defaults,
+        sort: { fieldId: "", direction: "up", extra: 1 },
+        hiddenFieldIds: [""],
+        wrapText: "yes",
+        columnWidths: { [name.id]: 47, [size.id]: 48.5, "": 50, x: 40000 },
+        extra: 1,
+      },
+    },
+  ])
+    await call("PUT", path, body);
+  await call("PUT", path, {
+    expected_revision: 0,
+    preferences: {
+      ...defaults,
+      sort: { fieldId: size.id, direction: "descending" },
+      hiddenFieldIds: [name.id, "missing", name.id],
+      attachmentPreviews: true,
+      columnWidths: { [size.id]: 48, missing: 100, [name.id]: 32768 },
+    },
+  });
+  await call("PUT", path, { expected_revision: 0, preferences: defaults });
+  await call("PUT", path, {
+    expected_revision: 1,
+    preferences: {
+      ...defaults,
+      hiddenFieldIds: [name.id, size.id],
+      sort: { fieldId: size.id, direction: "ascending" },
+    },
+  });
+  await call("PUT", path, {
+    expected_revision: 2,
+    preferences: {
+      ...defaults,
+      sort: { fieldId: size.id, direction: "ascending" },
+    },
+  });
+  await call("PATCH", `${base}/fields/${size.id}`, { is_sortable: false });
+  await call("GET", "/inventory-view-preferences");
+  await call("GET", path);
+  await call("GET", "/inventories/unknown/view-preferences");
+  await call("PUT", "/inventories/unknown/view-preferences", {
+    expected_revision: 0,
+    preferences: defaults,
+  });
+}
+
 test.skipIf(!python)(
-  "group, inventory, field, option, editor and template writes match TypeScript",
+  "configuration, editor, template, item, table and view writes match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
     const children: ChildProcess[] = [];
@@ -1451,6 +1676,8 @@ test.skipIf(!python)(
         editorScenario,
         templateScenario,
         itemScenario,
+        tableScenario,
+        viewScenario,
       ]) {
         await scenario(ts.call);
         await scenario(py.call);

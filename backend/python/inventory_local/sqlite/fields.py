@@ -65,5 +65,8 @@ class SqliteFields:
         )
         return self.get(inventory_id, field_id)
 
-    def set_last_assigned_id(self, field_id: str, number: int) -> None:
-        self.db.exec_driver_sql("UPDATE inventory_fields SET last_assigned_id = ? WHERE id = ?", (number, field_id))
+    def set_last_assigned_id(self, field_id: str, number: int, updated_at: str | None = None) -> None:
+        self.db.exec_driver_sql(
+            "UPDATE inventory_fields SET last_assigned_id = ?, updated_at = COALESCE(?, updated_at) WHERE id = ?",
+            (number, updated_at, field_id),
+        )

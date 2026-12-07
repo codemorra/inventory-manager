@@ -1,6 +1,6 @@
 """Rows and cell values."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Mapping
 
 from sqlalchemy.engine import Connection
 
@@ -72,9 +72,24 @@ class SqliteItems:
             (item_id, inventory_id, created_at, created_at, inventory_id),
         )
 
-    def reorder(self, item_ids: list[str]) -> None:
+    def reorder(self, item_ids: list[str], updated_at: str) -> None:
         self.db.exec_driver_sql(
-            "UPDATE inventory_items SET position = ? WHERE id = ?", list(enumerate(item_ids))
+            "UPDATE inventory_items SET position = ?, updated_at = ? WHERE id = ?",
+            [(position, updated_at, item_id) for position, item_id in enumerate(item_ids)],
+        )
+
+    def ids_by_creation(self, inventory_id: str) -> list[str]:
+        return list(self.db.exec_driver_sql(
+            """SELECT id FROM inventory_items WHERE inventory_id = ? AND deleted_at IS NULL
+            ORDER BY created_at, id""",
+            (inventory_id,),
+        ).scalars())
+
+    def advance_all_revisions(self, inventory_id: str, updated_at: str) -> None:
+        self.db.exec_driver_sql(
+            """UPDATE inventory_items SET revision = revision + 1, updated_at = ?
+            WHERE inventory_id = ? AND deleted_at IS NULL""",
+            (updated_at, inventory_id),
         )
 
     def clear_values(self, item_id: str, deleted_at: str, keep_field_ids: Iterable[str]) -> None:
@@ -93,11 +108,13 @@ class SqliteItems:
             (new_id(), item_id, field_id, json_values.dumps(value), created_at, created_at),
         )
 
-    def assigned_numbers(self, field_id: str) -> Iterator[int]:
-        return iter(self.db.exec_driver_sql(
-            """SELECT CAST(v.value AS INTEGER) FROM inventory_item_values v
+    def assigned_numbers(self, field_id: str) -> list[int | float]:
+        # Like the reference, every numeric value reserves its number, not only integers.
+        values = self.db.exec_driver_sql(
+            """SELECT v.value FROM inventory_item_values v
             JOIN inventory_items i ON i.id = v.item_id WHERE v.field_id = ?
             AND v.deleted_at IS NULL AND i.deleted_at IS NULL
-            AND json_type(v.value) = 'integer' ORDER BY CAST(v.value AS INTEGER)""",
+            AND json_type(v.value) IN ('integer', 'real')""",
             (field_id,),
-        ).scalars().all())
+        ).scalars()
+        return sorted(json_values.loads(value) for value in values)

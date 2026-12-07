@@ -130,6 +130,8 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(BodyError)
     async def body_error(request: Request, error: BodyError) -> ApiResponse:
+        # Express rejects bodies before any router middleware runs.
+        request.state.body_rejected = True
         return error.response
 
     @app.exception_handler(HTTPException)

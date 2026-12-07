@@ -9,8 +9,6 @@ import re
 from collections.abc import Callable, Iterable
 from typing import Final
 
-from pydantic import ValidationError
-
 from .errors import InputError, Issue
 from .json_values import MAX_SAFE_INTEGER
 
@@ -145,21 +143,6 @@ def integer_value(
     return int(value)
 
 
-def pydantic_issues(error: ValidationError) -> InputError:
-    """Convert Pydantic model errors to the legacy issue list.
-
-    Used for request models whose exact Zod messages are not yet reproduced;
-    the location and the common ``invalid_type`` code are preserved.
-    """
-    issues = []
-    for issue in error.errors(include_url=False, include_context=False, include_input=False):
-        kind = issue["type"]
-        if kind in {"missing", "int_type", "string_type", "list_type", "model_type"}:
-            kind = "invalid_type"
-        issues.append(Issue(tuple(issue["loc"]), kind, issue["msg"]))
-    return InputError(issues)
-
-
 class Issues:
     """Collect issues across the members of one object like a Zod object schema."""
 
@@ -232,15 +215,69 @@ def enum_value[T: str](value: object, choices: tuple[T, ...], location: Location
 
 
 def array_value[T](
-    value: object, parse: Callable[[object, Location], T], location: Location = (), *, maximum: int
+    value: object, parse: Callable[[object, Location], T], location: Location = (),
+    *, maximum: int = MAX_SAFE_INTEGER, minimum: int = 0,
 ) -> list[T]:
-    """Require an array of at most ``maximum`` elements, then parse each element."""
+    """Require an array of ``minimum`` to ``maximum`` elements and parse each element.
+
+    As in Zod, an oversized array is reported alone and aborts enclosing
+    refinements, while a too short array does not.
+    """
     if not isinstance(value, list):
         raise InputError([type_issue(location, "array", value)])
     if len(value) > maximum:
         raise InputError([Issue(location, "too_big", f"Too big: expected array to have <={maximum} items", aborts=True)])
     issues = Issues()
     parsed = [issues.check(lambda: parse(entry, (*location, index))) for index, entry in enumerate(value)]
+    if len(value) < minimum:
+        issues.items.append(Issue(location, "too_small", f"Too small: expected array to have >={minimum} items"))
+    issues.raise_any(parsed)
+    return parsed
+
+
+def strict_object(
+    value: object, members: dict[str, Callable[[object, Location], object]], location: Location = (),
+    *, optional: tuple[str, ...] = (),
+) -> dict:
+    """Parse a Zod ``strictObject`` whose members are required unless listed in ``optional``.
+
+    Absent optional members are omitted from the result.
+    """
+    data = object_value(value, location)
+    issues = Issues()
+    parsed = {
+        key: issues.check(lambda: member(data, key, parse, location, optional=key in optional))
+        for key, parse in members.items()
+    }
+    issues.reject_unknown(data, members, location)
+    parsed = {key: entry for key, entry in parsed.items() if entry is not UNDEFINED}
+    issues.raise_any(parsed)
+    return parsed
+
+
+def _array_index(key: str) -> bool:
+    """Tell whether JavaScript orders the property key as an array index."""
+    return key.isascii() and key.isdigit() and (key == "0" or key[0] != "0") and int(key) < 2**32 - 1
+
+
+def record_value[T](
+    value: object, parse_key: Callable[[str, Location], str], parse: Callable[[object, Location], T],
+    location: Location = (),
+) -> dict[str, T]:
+    """Parse a Zod ``record``; entries are visited in JavaScript property order."""
+    if not isinstance(value, dict):
+        raise InputError([type_issue(location, "record", value)])
+    keys = sorted((key for key in value if _array_index(key)), key=int)
+    keys += [key for key in value if not _array_index(key)]
+    issues = Issues()
+    parsed = {}
+    for key in keys:
+        try:
+            parse_key(key, (*location, key))
+        except InputError:
+            issues.items.append(Issue((*location, key), "invalid_key", "Invalid key in record"))
+            continue
+        parsed[key] = issues.check(lambda: parse(value[key], (*location, key)))
     issues.raise_any(parsed)
     return parsed
 

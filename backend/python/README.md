@@ -49,20 +49,22 @@ Groups (list, create, rename, delete), inventories (list, create, read, update),
 fields (list, create, read, update), field options (list, create, rename), the
 configuration editor (read, atomic save with revision check) and inventory
 templates (list, create, read, update, delete, create an inventory) match the
-TypeScript contracts. Two limits remain until the corresponding logic is ported:
-
-- Adding an ID field, through the field route or the configuration editor, to an
-  inventory that already has rows fails with `invalid_inventory_field_configuration`
-  (automatic ID backfill).
-- Deleting fields or options in the configuration editor fails with the same code
-  and leaves the configuration unchanged (deletion cascade).
+TypeScript contracts. Until the deletion cascade is ported, deleting fields or
+options in the configuration editor fails with
+`invalid_inventory_field_configuration` and leaves the configuration unchanged.
 
 ## Rows and cell values
 
 Rows can be listed, created, read and replaced (with the expected row
 revision), and the table editor saves changed, new and reordered rows in one
 transaction. Values of all 13 field types follow the TypeScript rules; stored
-values stay readable and unchanged until a client replaces them.
+values stay readable and unchanged until a client replaces them. A new ID field
+numbers existing rows by creation time.
+
+Saved table views (sort, hidden columns, wrapping, column widths) have their own
+revision, starting at 0, and are normalized against the active fields on every
+read and write. View responses, including errors, are sent with
+`Cache-Control: no-store`.
 
 URL values are checked like `new URL()` in Node.js. ASCII hosts match exactly.
 For non-ASCII hosts the standard library lacks the UTS #46 mapping table, so
