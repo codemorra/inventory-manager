@@ -98,7 +98,9 @@ URL values are checked like `new URL()` in Node.js. ASCII hosts match exactly.
 For non-ASCII hosts the standard library lacks the UTS #46 mapping table, so
 mapping, validity and joiner rules are approximated from CPython's Unicode 16.0
 database; rare internationalized hosts can be judged differently from the
-TypeScript backend.
+TypeScript backend. Hosts with right-to-left labels follow the Bidi rule of the
+URL standard (RFC 5893). Node.js builds differ there, so the TypeScript
+comparison leaves these hosts out and the Python tests check them instead.
 
 The v1 exchange checks operate with the application stopped. Use a fresh
 destination root for restore and a new filename for export. The commands
