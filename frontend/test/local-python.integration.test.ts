@@ -11,6 +11,8 @@ import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { expect, test, vi } from "vitest";
+import { compareCompatibility } from "../../backend/test/fixtures/compatibility-1.1.0/compare";
+import type { ApiError } from "../src/services/api";
 import type {
   InventoryItem,
   UpdateInventoryItemsInput,
@@ -114,17 +116,18 @@ function normalized(items: InventoryItem[]) {
 }
 
 /** Set explicit HTTP transport headers that fetch derives from the request URL. */
-async function patchWithForeignHost(
+async function sendWithForeignHost(
+  method: string,
   url: string,
   origin: string,
-  draft: UpdateInventoryItemsInput,
+  value: unknown,
 ) {
-  const body = JSON.stringify(draft);
+  const body = JSON.stringify(value);
   return new Promise<number | undefined>((resolve, reject) => {
     const request = httpRequest(
       url,
       {
-        method: "PATCH",
+        method,
         headers: {
           Host: "example.test",
           Origin: origin,
@@ -180,6 +183,30 @@ function startPythonBackend(
   return endpoint(child);
 }
 
+/**
+ * Load fresh frontend services bound to one backend, sending the browser Origin
+ * the Python Local protection expects for same-origin writes.
+ */
+async function clients(origin: string, usePython: boolean) {
+  vi.stubEnv("VITE_API_BASE_URL", `${origin}/api`);
+  vi.stubEnv("VITE_PYTHON_LOCAL_QUALIFICATION", String(usePython));
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    const headers = new Headers(init?.headers);
+    if (headers.has("X-Inventory-Local")) headers.set("Origin", origin);
+    return networkFetch(input, { ...init, headers });
+  });
+  vi.resetModules();
+  return Promise.all([
+    import("../src/services/inventories"),
+    import("../src/services/inventoryFields"),
+    import("../src/services/inventoryItems"),
+    import("../src/services/attachments"),
+    import("../src/services/inventoryEditor"),
+    import("../src/services/inventoryTemplates"),
+    import("../src/services/preferences"),
+  ]);
+}
+
 /** Wait for the process to release its copied data root. */
 async function stopChild(child: ChildProcess) {
   if (child.exitCode !== null || child.signalCode !== null) return;
@@ -203,23 +230,6 @@ test.skipIf(!python)(
     const startTs = (root: string) => startTsBackend(root, children);
     const startPython = (root: string) =>
       startPythonBackend(root, tokenFile, children);
-
-    async function clients(origin: string, usePython: boolean) {
-      vi.stubEnv("VITE_API_BASE_URL", `${origin}/api`);
-      vi.stubEnv("VITE_PYTHON_LOCAL_QUALIFICATION", String(usePython));
-      vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-        const headers = new Headers(init?.headers);
-        if (headers.has("X-Inventory-Local")) headers.set("Origin", origin);
-        return networkFetch(input, { ...init, headers });
-      });
-      vi.resetModules();
-      return Promise.all([
-        import("../src/services/inventories"),
-        import("../src/services/inventoryFields"),
-        import("../src/services/inventoryItems"),
-        import("../src/services/attachments"),
-      ]);
-    }
 
     try {
       await run(
@@ -343,7 +353,9 @@ test.skipIf(!python)(
             expect(denied.status).toBe(403);
             await denied.arrayBuffer();
           }
-          expect(await patchWithForeignHost(path, origin, draft)).toBe(400);
+          expect(await sendWithForeignHost("PATCH", path, origin, draft)).toBe(
+            400,
+          );
           expect(await rows.getInventoryItems(inventory.id)).toEqual(initial);
         }
         await expect(
@@ -1790,6 +1802,345 @@ test.skipIf(!python)(
       ).toEqual(new Set([200, 201, 204, 404, 409, 422]));
       expect(py.log).toEqual(ts.log);
     } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!python)(
+  "the published 1.1.0 contracts hold on a restored Python copy",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-compat-"));
+    const children: ChildProcess[] = [];
+    try {
+      const root = join(work, "python");
+      // HTTP restore, CORS and the archive routes follow in 04; prepare the corpus by CLI.
+      await run(
+        python!,
+        [
+          "-m",
+          "inventory_local",
+          "--data-root",
+          root,
+          "--restore-backup",
+          join(fixture, "backup.zip"),
+        ],
+        { cwd: pythonDirectory },
+      );
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const origin = await startPythonBackend(root, tokenFile, children);
+      await compareCompatibility(`${origin}/api`, "current", {
+        headers: { Authorization: `Bearer ${apiToken}` },
+        restored: true,
+        exchange: false,
+      });
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+const pixel = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+/** Read every domain table to prove that rejected requests change nothing. */
+function databaseState(root: string) {
+  const database = new DatabaseSync(join(root, "data", "inventory.db"), {
+    readOnly: true,
+  });
+  try {
+    return [
+      "inventories",
+      "inventory_fields",
+      "inventory_field_options",
+      "inventory_items",
+      "inventory_item_values",
+      "inventory_attachments",
+      "inventory_templates",
+      "inventory_views",
+    ].map((table) =>
+      database.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+    );
+  } finally {
+    database.close();
+  }
+}
+
+/**
+ * Walk one editing session through the unchanged frontend services: template,
+ * selection, image, automatic IDs, two open drafts and stale row revisions.
+ * @returns The observed results with generated IDs and times replaced in order.
+ */
+async function regression(origin: string, usePython: boolean) {
+  const [inventories, , rows, attachments, editor, templates, views] =
+    await clients(origin, usePython);
+  const log: unknown[] = [];
+  const failures: string[] = [];
+  const failure = async (label: string, operation: Promise<unknown>) => {
+    try {
+      await operation;
+      failures.push(`${label}: success`);
+    } catch (error) {
+      const { status, code, message, itemId } = error as ApiError;
+      failures.push(`${label}: ${status} ${code}`);
+      log.push({ label, status, code, message, itemId });
+    }
+  };
+
+  const source = await inventories.createInventory({ name: "Workshop" });
+  const empty = await editor.getInventoryConfiguration(source.id);
+  const configured = await editor.saveInventoryConfiguration(source.id, {
+    expected_revision: empty.inventory.configuration_revision,
+    inventory: { name: "Workshop", description: "Tools" },
+    fields: [
+      { action: "create", data: { name: "Name", is_required: true } },
+      {
+        action: "create",
+        data: {
+          name: "Condition",
+          field_type: "select",
+          options: [{ name: "New" }, { name: "Used" }],
+        },
+      },
+      { action: "create", data: { name: "Photo", field_type: "attachment" } },
+      { action: "create", data: { name: "No.", field_type: "id" } },
+    ],
+    options: [],
+  });
+  const template = await templates.saveInventoryTemplate({
+    name: "Workshop kit",
+    description: null,
+    source_inventory_id: source.id,
+    expected_configuration_revision:
+      configured.inventory.configuration_revision,
+  });
+  const created = await templates.instantiateInventoryTemplate(template.id, {
+    name: "Workshop A",
+    expected_revision: template.revision,
+  });
+  log.push({ template, created });
+  const id = created.inventory.id;
+  const field = (name: string) =>
+    created.fields.find((entry) => entry.name === name)!;
+  const [fresh, used] = field("Condition").options;
+
+  const image = await attachments.uploadAttachment(
+    id,
+    field("Photo").id,
+    new File([new Uint8Array(pixel)], "photo.png", { type: "image/png" }),
+  );
+  const first = await rows.createInventoryItem(id, {
+    values: [
+      { field_id: field("Name").id, value: "Drill" },
+      { field_id: field("Condition").id, value: used!.id },
+      { field_id: field("Photo").id, value: [image.id] },
+    ],
+  });
+  const second = await rows.createInventoryItem(id, {
+    values: [{ field_id: field("Name").id, value: "Saw" }],
+  });
+  const download = await networkFetch(
+    attachments.attachmentDownloadUrl(first.attachments![0]!),
+  );
+  log.push({
+    first,
+    second,
+    status: download.status,
+    type: download.headers.get("content-type"),
+    identical: Buffer.from(await download.arrayBuffer()).equals(pixel),
+  });
+
+  // Two editors open the same configuration; the second save must not overwrite the first.
+  const snapshot = await editor.getInventoryConfiguration(id);
+  const metadata = {
+    name: snapshot.inventory.name,
+    description: snapshot.inventory.description,
+  };
+  const rename = {
+    expected_revision: snapshot.inventory.configuration_revision,
+    inventory: metadata,
+    fields: [
+      {
+        action: "update" as const,
+        field_id: field("Name").id,
+        data: { name: "Title" },
+      },
+    ],
+    options: [],
+  };
+  const removal = {
+    ...rename,
+    fields: [],
+    options: [
+      {
+        action: "delete" as const,
+        field_id: field("Condition").id,
+        option_id: fresh!.id,
+      },
+    ],
+  };
+  log.push(await editor.saveInventoryConfiguration(id, rename));
+  await failure("second draft", editor.saveInventoryConfiguration(id, removal));
+  const reloaded = await editor.getInventoryConfiguration(id);
+  log.push(
+    await editor.saveInventoryConfiguration(id, {
+      ...removal,
+      expected_revision: reloaded.inventory.configuration_revision,
+    }),
+  );
+
+  const edited = await rows.updateInventoryItem(id, first.id, {
+    expected_revision: first.revision,
+    values: [
+      { field_id: field("Name").id, value: "Drill 2" },
+      { field_id: field("Photo").id, value: [image.id] },
+    ],
+  });
+  await failure(
+    "stale row",
+    rows.updateInventoryItem(id, first.id, {
+      expected_revision: first.revision,
+      values: [{ field_id: field("Name").id, value: "Lost" }],
+    }),
+  );
+  await failure(
+    "stale deletion",
+    rows.deleteInventoryItem(id, second.id, second.revision + 1),
+  );
+  await rows.deleteInventoryItem(id, second.id, second.revision);
+  const third = await rows.createInventoryItem(id, {
+    values: [{ field_id: field("Name").id, value: "Plane" }],
+  });
+  const view = await views.updateInventoryView(id, 0, {
+    version: 1,
+    sort: { fieldId: field("No.").id, direction: "descending" },
+    hiddenFieldIds: [field("Photo").id],
+    wrapText: false,
+    attachmentPreviews: false,
+    columnWidths: { [field("Name").id]: 120 },
+  });
+  log.push({
+    edited,
+    third,
+    view,
+    rows: await rows.getInventoryItems(id),
+    views: await views.getInventoryViews(),
+  });
+  return { id, log, failures };
+}
+
+/** Replace generated IDs and times in order of appearance, as the HTTP recorder does. */
+function anonymized(value: unknown) {
+  const ids = new Map<string, string>();
+  return JSON.stringify(value)
+    .replace(
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g,
+      (id) => {
+        if (!ids.has(id)) ids.set(id, `id-${ids.size + 1}`);
+        return ids.get(id)!;
+      },
+    )
+    .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>");
+}
+
+test.skipIf(!python)(
+  "an editing session through the frontend services matches TypeScript and rejects foreign writes",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-session-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const pyRoot = join(work, "python");
+      const [ts, py] = await Promise.all([
+        startTsBackend(join(work, "ts"), children),
+        startPythonBackend(pyRoot, tokenFile, children),
+      ]);
+      const expected = await regression(ts, false);
+      const actual = await regression(py, true);
+      expect(expected.failures).toEqual([
+        "second draft: 409 inventory_configuration_conflict",
+        "stale row: 409 inventory_item_conflict",
+        "stale deletion: 409 inventory_item_conflict",
+      ]);
+      expect(actual.failures).toEqual(expected.failures);
+      expect(anonymized(actual.log)).toEqual(anonymized(expected.log));
+
+      // The routes ported in this branch reject foreign and originless writes without changes.
+      const configuration = (await (
+        await networkFetch(`${py}/api/inventories/${actual.id}/configuration`)
+      ).json()) as {
+        inventory: { configuration_revision: number };
+        fields: { id: string; options: { id: string }[] }[];
+      };
+      const base = `${py}/api/inventories/${actual.id}`;
+      const rows = (await (
+        await networkFetch(`${base}/items`)
+      ).json()) as InventoryItem[];
+      const select = configuration.fields.find(
+        (entry) => entry.options.length,
+      )!;
+      const writes: [string, string, unknown][] = [
+        ["POST", `${py}/api/inventories`, { name: "Intruder" }],
+        ["DELETE", base, undefined],
+        [
+          "PATCH",
+          `${base}/configuration`,
+          {
+            expected_revision: configuration.inventory.configuration_revision,
+            inventory: { name: "Intruder" },
+          },
+        ],
+        ["DELETE", `${base}/fields/${configuration.fields[0]!.id}`, undefined],
+        [
+          "DELETE",
+          `${base}/fields/${select.id}/options/${select.options[0]!.id}`,
+          undefined,
+        ],
+        [
+          "DELETE",
+          `${base}/items/${rows[0]!.id}`,
+          { expected_revision: rows[0]!.revision },
+        ],
+        [
+          "PUT",
+          `${base}/view-preferences`,
+          { expected_revision: 1, preferences: {} },
+        ],
+        ["POST", `${py}/api/inventory-templates`, { name: "Intruder" }],
+      ];
+      const before = databaseState(pyRoot);
+      for (const [method, url, body] of writes) {
+        for (const headers of [
+          { Origin: "http://example.test", "X-Inventory-Local": "1" },
+          { "X-Inventory-Local": "1" },
+          { Authorization: "Bearer unauthorized" },
+        ] as Record<string, string>[]) {
+          const denied = await networkFetch(url, {
+            method,
+            headers: { "Content-Type": "application/json", ...headers },
+            body: body === undefined ? undefined : JSON.stringify(body),
+          });
+          expect([method, url, denied.status]).toEqual([method, url, 403]);
+          await denied.arrayBuffer();
+        }
+        expect(await sendWithForeignHost(method, url, py, body ?? {})).toBe(
+          400,
+        );
+      }
+      expect(databaseState(pyRoot)).toEqual(before);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
       await Promise.all(children.map(stopChild));
       await rm(work, { recursive: true, force: true });
     }

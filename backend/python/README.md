@@ -43,6 +43,30 @@ lists. Name comparisons fold case with CPython's Unicode 16.0 database; letters
 added in later Unicode versions can compare differently from the TypeScript
 backend.
 
+## API coverage
+
+41 of the 71 operations in `backend/src/openapi.json` are served:
+
+| Area               | Operations                                                                                                                             |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
+| Health             | `GET /health`                                                                                                                          |
+| Groups             | `GET`, `POST /inventory-groups`; `PATCH`, `DELETE /inventory-groups/{group_id}`                                                        |
+| Inventories        | `GET`, `POST /inventories`; `GET`, `PATCH`, `DELETE /inventories/{inventory_id}`; `GET`, `PATCH …/configuration`                       |
+| Fields and options | `GET`, `POST …/fields`; `GET`, `PATCH`, `DELETE …/fields/{field_id}`; `GET`, `POST …/options`; `PATCH`, `DELETE …/options/{option_id}` |
+| Rows               | `GET`, `POST`, `PATCH …/items`; `GET`, `PATCH`, `DELETE …/items/{item_id}`                                                             |
+| Files              | `POST …/attachments`; `GET`, `DELETE …/attachments/{attachment_id}`; `GET …/download`                                                  |
+| Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                  |
+| Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                            |
+
+The remaining 30 operations follow with the storage and recovery port:
+attachment previews, inventory export and import, table imports, backups
+(including `HEAD` download, schedule and restore), storage locations,
+`PATCH /application-settings` and `GET /application-update`. Until then the
+backend answers them like unknown routes, and v1 restore and export are
+available only through the command line shown below. Cross-origin access
+(CORS), which the TypeScript backend grants to the development frontend, is
+intentionally not granted by the Local protection.
+
 ## Ported configuration API
 
 Groups (list, create, rename, delete), inventories, fields and field options
@@ -95,6 +119,32 @@ and `frontend`. From the repository root on Linux:
 INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
   npm --prefix frontend run test -- test/local-python.integration.test.ts
 ```
+
+The comparison also runs the published 1.1.0 contract checks
+(`backend/test/fixtures/compatibility-1.1.0/compare.ts`) against a copy
+restored through the command line, without the HTTP restore, CORS and archive
+parts.
+
+## Browser check
+
+To use the unchanged editor in a browser against this backend, build the
+qualification UI and serve it from the backend. From the repository root on
+Linux:
+
+```sh
+VITE_API_BASE_URL=/api VITE_PYTHON_LOCAL_QUALIFICATION=true \
+  npm --prefix frontend run build -- --outDir "$PWD/dist/python-ui" --emptyOutDir
+DATA_ROOT="$(mktemp -d)"
+cd backend/python
+uv run --locked --extra local python -m inventory_local --data-root "$DATA_ROOT" \
+  --port 47913 --frontend-dir "$PWD/../../dist/python-ui"
+```
+
+Open `http://127.0.0.1:47913/` in the browser. If startup reports `Address
+already in use`, choose another `--port`. Writes are accepted only from that
+exact origin, so use `127.0.0.1` rather than `localhost`. The data root stays
+in place after the backend stops; reuse it with the same `--data-root` to
+check persistence.
 
 ## Desktop test package
 
