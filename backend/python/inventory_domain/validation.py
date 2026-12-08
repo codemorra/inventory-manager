@@ -333,3 +333,27 @@ def member[T](
     if value is None and nullable:
         return None
     return parse(value, (*location, key))
+
+
+JS_NUMBER = re.compile(
+    r"[+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)|0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+"
+)
+
+
+def js_number(value: object) -> object:
+    """Convert like ``Number(value)`` for the strings and string arrays of a query.
+
+    Other values are returned unchanged for the following number checks.
+    """
+    if isinstance(value, list) and all(isinstance(entry, str) for entry in value):
+        value = ",".join(value)
+    if not isinstance(value, str):
+        return value
+    text = JS_TRIM_EDGES.sub("", value)
+    if not text:
+        return 0
+    if not JS_NUMBER.fullmatch(text):
+        return math.nan
+    if text[:2].lower() in {"0x", "0o", "0b"}:
+        return int(text[2:], {"x": 16, "o": 8, "b": 2}[text[1].lower()])
+    return float(text.replace("Infinity", "inf"))
