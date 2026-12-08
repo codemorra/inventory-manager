@@ -8,6 +8,7 @@ of ``backend/src/routes/error-handler.ts``: domain errors as
 
 import logging
 import re
+from urllib.parse import quote
 
 from collections.abc import Callable
 from typing import Any
@@ -44,6 +45,35 @@ STATUS = {
     ), 422),
 }
 logger = logging.getLogger(__name__)
+# Grammar of the ``content-disposition`` 2.0 package used by ``res.attachment``.
+TOKEN = re.compile(r"[!#$%&'*+.0-9A-Z^_`a-z|~-]+")
+TEXT = re.compile(r"[\x20-\x7e\x80-\xff]*")
+ASCII_TEXT = re.compile(r"[\x20-\x7e]*")
+PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}")
+
+
+def content_disposition(kind: str, filename: str) -> str:
+    """Format the header as Express does for ``res.attachment(filename)``.
+
+    Plain ASCII names are sent as ``filename``, quoted only if they are not a
+    token. Other names get an ASCII fallback, with ``?`` for every UTF-16 code
+    unit outside printable ASCII, and an RFC 8187 ``filename*``.
+    """
+    if ASCII_TEXT.fullmatch(filename) and not PERCENT_ESCAPE.search(filename):
+        parameters = {"filename": filename}
+    else:
+        fallback = "".join(char if " " <= char <= "~" else "?" * (2 if ord(char) > 0xFFFF else 1) for char in filename)
+        # ``encodeURIComponent`` plus percent-encoding of ``'()*``.
+        parameters = {"filename": fallback, "filename*": "UTF-8''" + quote(filename, safe="!")}
+    header = kind
+    for name, value in parameters.items():
+        if TOKEN.fullmatch(value):
+            header += f"; {name}={value}"
+        elif TEXT.fullmatch(value):
+            header += f'; {name}="' + re.sub(r'[\\"]', lambda match: "\\" + match[0], value) + '"'
+        else:
+            raise ValueError("Unsupported Content-Disposition value.")
+    return header
 
 
 class ApiResponse(JSONResponse):

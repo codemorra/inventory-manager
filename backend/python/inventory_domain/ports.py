@@ -266,6 +266,22 @@ class AttachmentRepository(Protocol):
         """Delete the metadata of every staged or bound file of the field."""
         ...
 
+    def expire_unclaimed(self, created_before: str, deleted_at: str) -> None:
+        """Delete the metadata of active staged files created before the cutoff."""
+        ...
+
+    def unpurged_deleted(self) -> list[str]:
+        """Return deleted files whose stored original has not been removed yet."""
+        ...
+
+    def mark_purged(self, attachment_id: str) -> None:
+        """Record that the original is gone, keeping the deletion timestamps."""
+        ...
+
+    def known(self, attachment_id: str) -> bool:
+        """Report whether any record, active or deleted, uses the identifier."""
+        ...
+
 
 class ViewRepository(Protocol):
     def saved_inventory_ids(self) -> list[str]:

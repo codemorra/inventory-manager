@@ -78,3 +78,24 @@ class SqliteAttachments:
         self.db.exec_driver_sql(
             f"{REMOVE} WHERE field_id = ? AND deleted_at IS NULL", (deleted_at, deleted_at, field_id)
         )
+
+    def expire_unclaimed(self, created_before: str, deleted_at: str) -> None:
+        self.db.exec_driver_sql(
+            f"{REMOVE} WHERE item_id IS NULL AND created_at < ? AND deleted_at IS NULL",
+            (deleted_at, deleted_at, created_before),
+        )
+
+    def unpurged_deleted(self) -> list[str]:
+        return list(self.db.exec_driver_sql(
+            "SELECT id FROM inventory_attachments WHERE storage_purged = 0 AND deleted_at IS NOT NULL"
+        ).scalars())
+
+    def mark_purged(self, attachment_id: str) -> None:
+        self.db.exec_driver_sql(
+            "UPDATE inventory_attachments SET storage_purged = 1 WHERE id = ?", (attachment_id,)
+        )
+
+    def known(self, attachment_id: str) -> bool:
+        return self.db.exec_driver_sql(
+            "SELECT 1 FROM inventory_attachments WHERE id = ?", (attachment_id,)
+        ).first() is not None

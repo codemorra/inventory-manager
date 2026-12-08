@@ -20,6 +20,15 @@ def local_app(root: Path):
     return create_app(PORT, "existing", None, root)
 
 
+def run_app(application, sent: list[dict]) -> None:
+    """Run the app; an error re-raised after the 500 response was sent is what the server logs."""
+    try:
+        asyncio.run(application)
+    except Exception:
+        if not any(message["type"] == "http.response.start" for message in sent):
+            raise
+
+
 def request(
     app, method: str, path: str, *, headers: dict[str, str] | None = None, body: bytes | None = None
 ) -> tuple[int, dict[str, str], bytes]:
@@ -39,17 +48,25 @@ def request(
     }
     messages = [{"type": "http.request", "body": body or b"", "more_body": False}]
     sent: list[dict] = []
+    finished = asyncio.Event()
 
     async def receive() -> dict:
-        return messages.pop(0) if messages else {"type": "http.disconnect"}
+        if messages:
+            return messages.pop(0)
+        # Like a real client, stay connected until the response is complete;
+        # Starlette cancels streamed bodies once it sees a disconnect.
+        await finished.wait()
+        return {"type": "http.disconnect"}
 
     async def send(message: dict) -> None:
         sent.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body", False):
+            finished.set()
 
     async def run() -> None:
         await app(scope, receive, send)
 
-    asyncio.run(run())
+    run_app(run(), sent)
     start = next(message for message in sent if message["type"] == "http.response.start")
     content = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
     response_headers = {name.decode(): value.decode() for name, value in start["headers"]}

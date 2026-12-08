@@ -45,7 +45,7 @@ backend.
 
 ## API coverage
 
-41 of the 71 operations in `backend/src/openapi.json` are served:
+42 of the 71 operations in `backend/src/openapi.json` are served:
 
 | Area               | Operations                                                                                                                             |
 | ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -54,12 +54,12 @@ backend.
 | Inventories        | `GET`, `POST /inventories`; `GET`, `PATCH`, `DELETE /inventories/{inventory_id}`; `GET`, `PATCH …/configuration`                       |
 | Fields and options | `GET`, `POST …/fields`; `GET`, `PATCH`, `DELETE …/fields/{field_id}`; `GET`, `POST …/options`; `PATCH`, `DELETE …/options/{option_id}` |
 | Rows               | `GET`, `POST`, `PATCH …/items`; `GET`, `PATCH`, `DELETE …/items/{item_id}`                                                             |
-| Files              | `POST …/attachments`; `GET`, `DELETE …/attachments/{attachment_id}`; `GET …/download`                                                  |
+| Files              | `POST …/attachments`; `GET`, `DELETE …/attachments/{attachment_id}`; `GET …/download`, `GET …/preview`                                 |
 | Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                  |
 | Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                            |
 
-The remaining 30 operations follow with the storage and recovery port:
-attachment previews, inventory export and import, table imports, backups
+The remaining 29 operations follow with the storage and recovery port:
+inventory export and import, table imports, backups
 (including `HEAD` download, schedule and restore), storage locations,
 `PATCH /application-settings` and `GET /application-update`. Until then the
 backend answers them like unknown routes, and v1 restore and export are
@@ -78,8 +78,21 @@ Deletions keep tombstones as the TypeScript backend does: names, cell values
 and file metadata are cleared and the records stay as deleted. Deleting a field
 clears its cells, options and files and advances the revision of affected rows;
 deleting an inventory also removes its saved view and clears content of fields
-and rows deleted earlier. Cells keep references to deleted options. Stored
-originals of deleted files stay on disk; this backend does not remove them yet.
+and rows deleted earlier. Cells keep references to deleted options.
+
+## Managed files
+
+Uploads stream into a private `<id>.upload` file, which becomes `<id>.blob`
+before its metadata is committed; an interrupted or failed upload leaves
+neither. Previews are served only for PNG, GIF, WebP and JPEG originals
+recognized by their signature (at most 25 MiB and 40 megapixels); other files
+answer `415 attachment_preview_unavailable` and remain downloadable.
+
+Originals of deleted files are removed after the deletion commits: after every
+API write, at startup and every minute. A removal that fails keeps the file
+marked for removal and is retried; uploads that were never saved expire after
+24 hours, and unreferenced generated files older than 24 hours are swept.
+Other files in the attachment directory are left alone.
 
 ## Rows and cell values
 
