@@ -1149,7 +1149,8 @@ type Raw = (
   path: string,
   headers: Record<string, string>,
   body?: Buffer,
-) => Promise<{ id: string }>;
+  archive?: boolean,
+) => Promise<{ id: string; bytes: Buffer }>;
 
 /** Record one backend's responses with generated IDs and times replaced in order of appearance. */
 function recorder(origin: string, token: string) {
@@ -1184,7 +1185,8 @@ function recorder(origin: string, token: string) {
     return (text ? JSON.parse(text) : {}) as { id: string };
   };
   // Binary requests and responses: JSON bodies are normalized, others hashed.
-  const raw: Raw = async (method, path, headers, body) => {
+  // ZIP encodings differ between the backends; their contents are compared by importing them.
+  const raw: Raw = async (method, path, headers, body, archive = false) => {
     const response = await networkFetch(`${origin}/api${path}`, {
       method,
       headers: { ...headers, Authorization: `Bearer ${token}` },
@@ -1199,7 +1201,7 @@ function recorder(origin: string, token: string) {
       headers: Object.fromEntries(
         [
           "content-type",
-          "content-length",
+          ...(archive ? [] : ["content-length"]),
           "content-disposition",
           "cache-control",
           "x-content-type-options",
@@ -1207,12 +1209,18 @@ function recorder(origin: string, token: string) {
         ].map((name) => [name, response.headers.get(name)]),
       ),
       body: json
-        ? normalize(bytes.toString("utf8"))
-        : createHash("sha256").update(bytes).digest("hex"),
+        ? normalize(bytes.toString("utf8")).replace(
+            /("filename":"[^"]*\.zip","byte_size":)\d+/,
+            "$1<zip size>",
+          )
+        : archive
+          ? "<archive>"
+          : createHash("sha256").update(bytes).digest("hex"),
     });
-    return (json && bytes.length ? JSON.parse(bytes.toString("utf8")) : {}) as {
-      id: string;
-    };
+    return {
+      ...(json && bytes.length ? JSON.parse(bytes.toString("utf8")) : {}),
+      bytes,
+    } as { id: string; bytes: Buffer };
   };
   return { call, raw, log };
 }
@@ -1991,6 +1999,178 @@ async function attachmentScenario(call: Call, raw: Raw) {
   await call("GET", `${base}/items/${row.id}`);
 }
 
+const exportedArchives: Buffer[] = [];
+
+/** Import an archive and confirm it, then read the published inventory back. */
+async function importArchive(
+  raw: Raw,
+  archive: Buffer,
+  overrides: Record<string, unknown>,
+) {
+  const preview = await raw(
+    "POST",
+    "/inventory-imports",
+    { "Content-Type": "application/zip" },
+    archive,
+  );
+  const json = { "Content-Type": "application/json" };
+  await raw("GET", `/inventory-imports/${preview.id}`, {});
+  const created = await raw(
+    "POST",
+    `/inventory-imports/${preview.id}/confirm`,
+    json,
+    Buffer.from(JSON.stringify(overrides)),
+  );
+  // An identical retry returns the receipt; differing metadata conflicts.
+  await raw(
+    "POST",
+    `/inventory-imports/${preview.id}/confirm`,
+    json,
+    Buffer.from(JSON.stringify(overrides)),
+  );
+  await raw(
+    "POST",
+    `/inventory-imports/${preview.id}/confirm`,
+    json,
+    Buffer.from(JSON.stringify({ name: "Different" })),
+  );
+  await raw("GET", `/inventory-imports/${preview.id}`, {});
+  await raw("DELETE", `/inventory-imports/${preview.id}`, {});
+  await raw("GET", `/inventories/${created.id}/fields`, {});
+  await raw("GET", `/inventories/${created.id}/items`, {});
+  return created;
+}
+
+/** Export archives and tables, then import archives, including invalid input. */
+async function exchangeScenario(call: Call, raw: Raw) {
+  const inventory = await call("POST", "/inventories", {
+    name: 'CON. "Lab" <ä>/1 ',
+    description: "Shared",
+  });
+  const base = `/inventories/${inventory.id}`;
+  const text = await call("POST", `${base}/fields`, { name: "Text" });
+  const number = await call("POST", `${base}/fields`, {
+    name: "Number",
+    field_type: "number",
+  });
+  const check = await call("POST", `${base}/fields`, {
+    name: "Done",
+    field_type: "boolean",
+  });
+  const link = await call("POST", `${base}/fields`, {
+    name: "Link",
+    field_type: "url",
+  });
+  const tags = (await call("POST", `${base}/fields`, {
+    name: "Tags",
+    field_type: "multiselect",
+    options: [{ name: "red|*" }, { name: "blue" }, { name: "gone" }],
+  })) as unknown as { id: string; options: { id: string }[] };
+  await call("POST", `${base}/fields`, { name: "No", field_type: "id" });
+  const files = await call("POST", `${base}/fields`, {
+    name: "Files",
+    field_type: "attachment",
+  });
+  const file = await raw(
+    "POST",
+    `${base}/fields/${files.id}/attachments`,
+    {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": encodeURIComponent("Prüfung.txt"),
+    },
+    Buffer.from("original"),
+  );
+  const [red, blue, gone] = tags.options.map((option) => option.id);
+  const rows: [unknown, unknown, unknown, unknown, unknown][] = [
+    [
+      'a "quoted", | cell\nline\r\n😀 \ud800',
+      0.1 + 0.2,
+      true,
+      { url: "https://example.com/a?b", label: "Ex [1]" },
+      [red, gone],
+    ],
+    [
+      "<b>&amp;</b> `x` _y_ #",
+      1e21,
+      false,
+      { url: "https://example.org" },
+      [blue],
+    ],
+    ["", -0, null, null, null],
+  ];
+  for (const [index, row] of rows.entries())
+    await call("POST", `${base}/items`, {
+      values: [
+        { field_id: text.id, value: row[0] },
+        { field_id: number.id, value: row[1] },
+        ...(row[2] === null ? [] : [{ field_id: check.id, value: row[2] }]),
+        ...(row[3] === null ? [] : [{ field_id: link.id, value: row[3] }]),
+        ...(row[4] === null ? [] : [{ field_id: tags.id, value: row[4] }]),
+        ...(index === 0 ? [{ field_id: files.id, value: [file.id] }] : []),
+      ],
+    });
+  await call("DELETE", `${base}/fields/${tags.id}/options/${gone}`);
+  const json = { "Content-Type": "application/json" };
+  const prepare = (body: unknown, path = `${base}/exports`) =>
+    raw("POST", path, json, Buffer.from(JSON.stringify(body)));
+  for (const body of [{ format: "csv" }, { format: "markdown" }]) {
+    const prepared = await prepare(body);
+    await raw("GET", `${base}/exports/${prepared.id}/download`, {});
+  }
+  for (const body of [{ format: "pdf" }, { other: 1 }, []]) await prepare(body);
+  await prepare({}, "/inventories/unknown/exports");
+  await raw("POST", `${base}/exports`, {});
+  const discarded = await prepare({ format: "zip" });
+  await raw("DELETE", `${base}/exports/${discarded.id}`, {});
+  await raw("GET", `${base}/exports/${discarded.id}/download`, {});
+  await raw("DELETE", `/inventories/unknown/exports/${discarded.id}`, {});
+  const prepared = await prepare({});
+  const download = `${base}/exports/${prepared.id}/download`;
+  await raw("HEAD", download, {});
+  await raw("GET", `/inventories/unknown/exports/${prepared.id}/download`, {});
+  const archive = (await raw("GET", download, {}, undefined, true)).bytes;
+  await raw("GET", download, {});
+  exportedArchives.push(archive);
+  await importArchive(raw, archive, { name: "Copy", description: null });
+
+  const onlyFiles = await call("POST", "/inventories", { name: "Only files" });
+  await call("POST", `/inventories/${onlyFiles.id}/fields`, {
+    name: "Files",
+    field_type: "attachment",
+  });
+  await prepare({ format: "csv" }, `/inventories/${onlyFiles.id}/exports`);
+
+  const fixtureArchive = await readFile(join(fixture, "inventory.zip"));
+  const flipped = (position: number) => {
+    const copy = Buffer.from(fixtureArchive);
+    copy[position]! ^= 0xff;
+    return copy;
+  };
+  for (const [headers, body] of [
+    [{ "Content-Type": "application/zip" }, Buffer.from("not a zip")],
+    [{ "Content-Type": "application/zip" }, Buffer.alloc(0)],
+    [{ "Content-Type": "application/zip" }, fixtureArchive.subarray(0, 600)],
+    [{ "Content-Type": "application/zip" }, flipped(100)],
+    [{ "Content-Type": "application/zip" }, flipped(593 + 30 + 14 + 10)],
+    [{ "Content-Type": "application/x-zip" }, fixtureArchive],
+    [{}, fixtureArchive],
+  ] as const)
+    await raw("POST", "/inventory-imports", headers, body);
+  const preview = await raw(
+    "POST",
+    "/inventory-imports",
+    { "Content-Type": "application/octet-stream; x=1" },
+    fixtureArchive,
+  );
+  const confirm = `/inventory-imports/${preview.id}/confirm`;
+  for (const body of [{ name: "" }, { extra: 1 }, { group_id: "missing" }])
+    await raw("POST", confirm, json, Buffer.from(JSON.stringify(body)));
+  await raw("POST", confirm, {});
+  await raw("DELETE", `/inventory-imports/${preview.id}`, {});
+  await raw("DELETE", `/inventory-imports/${preview.id}`, {});
+  await raw("GET", "/inventory-imports/unknown", {});
+}
+
 async function deletionScenario(call: Call) {
   const inventory = await call("POST", "/inventories", { name: "Deletions" });
   const base = `/inventories/${inventory.id}`;
@@ -2090,7 +2270,7 @@ async function deletionScenario(call: Call) {
 }
 
 test.skipIf(!python)(
-  "configuration, editor, template, item, table, view, attachment and deletion writes match TypeScript",
+  "configuration, editor, template, item, table, view, attachment, exchange and deletion writes match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
     const children: ChildProcess[] = [];
@@ -2111,15 +2291,20 @@ test.skipIf(!python)(
         tableScenario,
         viewScenario,
         attachmentScenario,
+        exchangeScenario,
         deletionScenario,
       ]) {
         await scenario(ts.call, ts.raw);
         await scenario(py.call, py.raw);
       }
+      // Each backend publishes the other's archive with the same result.
+      const [fromTs, fromPython] = exportedArchives;
+      await importArchive(ts.raw, fromPython!, { name: "Cross" });
+      await importArchive(py.raw, fromTs!, { name: "Cross" });
       // Guard against both backends failing the scenario in the same way.
       expect(
         new Set(ts.log.map((entry) => (entry as { status: number }).status)),
-      ).toEqual(new Set([200, 201, 204, 404, 409, 415, 422]));
+      ).toEqual(new Set([200, 201, 204, 404, 405, 409, 415, 422]));
       expect(py.log).toEqual(ts.log);
     } finally {
       await Promise.all(children.map(stopChild));
@@ -2136,7 +2321,7 @@ test.skipIf(!python)(
     const children: ChildProcess[] = [];
     try {
       const root = join(work, "python");
-      // HTTP restore, CORS and the archive routes follow in 04; prepare the corpus by CLI.
+      // HTTP restore and CORS follow in 04; prepare the corpus by CLI.
       await run(
         python!,
         [
@@ -2156,7 +2341,6 @@ test.skipIf(!python)(
       await compareCompatibility(`${origin}/api`, "current", {
         headers: { Authorization: `Bearer ${apiToken}` },
         restored: true,
-        exchange: false,
       });
     } finally {
       await Promise.all(children.map(stopChild));

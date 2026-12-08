@@ -142,3 +142,14 @@ def dumps(value: object) -> str:
 
     write(value)
     return "".join(parts)
+
+
+def dumps_indented(value: JSONValue, indent: str = "  ", depth: int = 0) -> str:
+    """Serialize like ``JSON.stringify(value, null, 2)``; empty containers stay on one line."""
+    inner, outer = indent * (depth + 1), indent * depth
+    if isinstance(value, dict) and value:
+        members = (f"{inner}{string_text(key)}: {dumps_indented(entry, indent, depth + 1)}" for key, entry in value.items())
+        return "{\n" + ",\n".join(members) + f"\n{outer}}}"
+    if isinstance(value, list) and value:
+        return "[\n" + ",\n".join(inner + dumps_indented(entry, indent, depth + 1) for entry in value) + f"\n{outer}]"
+    return dumps(value)

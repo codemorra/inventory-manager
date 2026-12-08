@@ -72,6 +72,12 @@ class SqliteItems:
             (item_id, inventory_id, created_at, created_at, inventory_id),
         )
 
+    def import_row(self, inventory_id: str, item_id: str, created_at: str, updated_at: str) -> None:
+        self.db.exec_driver_sql(
+            "INSERT INTO inventory_items (id, inventory_id, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (item_id, inventory_id, created_at, updated_at),
+        )
+
     def reorder(self, item_ids: list[str], updated_at: str) -> None:
         self.db.exec_driver_sql(
             "UPDATE inventory_items SET position = ?, updated_at = ? WHERE id = ?",
