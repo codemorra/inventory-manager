@@ -21,6 +21,20 @@ ErrorCode = Literal[
     "automatic_id_exhausted",
     "invalid_inventory_field_configuration",
     "invalid_inventory_item_value",
+    "invalid_inventory_archive",
+    "unsupported_inventory_archive_version",
+    "inventory_export_not_found",
+    "inventory_export_conflict",
+    "inventory_export_unavailable",
+    "inventory_import_not_found",
+    "inventory_import_conflict",
+    "invalid_inventory_table_values",
+    "table_too_large",
+    "invalid_table_encoding",
+    "empty_table",
+    "invalid_csv",
+    "invalid_markdown_table",
+    "inconsistent_table_columns",
 ]
 
 

@@ -41,7 +41,8 @@ STATUS = {
         "invalid_inventory_table_values", "unsupported_inventory_archive_version",
         "inventory_export_unavailable", "inventory_field_options_not_supported",
         "automatic_id_exhausted", "invalid_inventory_field_configuration",
-        "invalid_inventory_item_value",
+        "invalid_inventory_item_value", "table_too_large", "invalid_table_encoding", "empty_table",
+        "invalid_csv", "invalid_markdown_table", "inconsistent_table_columns",
     ), 422),
 }
 logger = logging.getLogger(__name__)

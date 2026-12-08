@@ -34,15 +34,16 @@ def request(
 ) -> tuple[int, dict[str, str], bytes]:
     """Send one request and return status, lowercase headers and the complete body.
 
-    A ``body``, even an empty one, is sent with its ``Content-Length``.
+    A ``body``, even an empty one, is sent with its ``Content-Length``; ``path`` may carry a query.
     """
+    path, _, query = path.partition("?")
     raw_headers = [(b"host", f"127.0.0.1:{PORT}".encode())]
     raw_headers += [(name.lower().encode(), value.encode()) for name, value in (headers or {}).items()]
     if body is not None:
         raw_headers.append((b"content-length", str(len(body)).encode()))
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
-        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": b"",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
         "root_path": "", "headers": raw_headers, "client": ("127.0.0.1", 50000),
         "server": ("127.0.0.1", PORT),
     }

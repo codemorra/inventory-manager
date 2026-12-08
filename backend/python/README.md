@@ -45,7 +45,7 @@ backend.
 
 ## API coverage
 
-49 of the 71 operations in `backend/src/openapi.json` are served:
+55 of the 71 operations in `backend/src/openapi.json` are served:
 
 | Area               | Operations                                                                                                                                                                          |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -56,11 +56,12 @@ backend.
 | Rows               | `GET`, `POST`, `PATCH …/items`; `GET`, `PATCH`, `DELETE …/items/{item_id}`                                                                                                          |
 | Files              | `POST …/attachments`; `GET`, `DELETE …/attachments/{attachment_id}`; `GET …/download`, `GET …/preview`                                                                              |
 | Exchange           | `POST …/exports`; `GET …/exports/{export_id}/download`; `DELETE …/exports/{export_id}`; `POST /inventory-imports`; `GET`, `DELETE /inventory-imports/{import_id}`; `POST …/confirm` |
+| Table imports      | `POST /inventory-table-imports`; `GET`, `DELETE …/{import_id}`; `GET …/rows`; `POST …/validate`; `POST …/confirm`                                                                   |
 | Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                                                               |
 | Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                                                                         |
 
-The remaining 22 operations follow with the storage and recovery port:
-table imports, backups (including `HEAD` download, schedule and restore),
+The remaining 16 operations follow with the storage and recovery port:
+backups (including `HEAD` download, schedule and restore),
 storage locations, `PATCH /application-settings` and
 `GET /application-update`. Until then the backend answers them like unknown
 routes, and backup restore is available only through the command line shown
@@ -110,6 +111,15 @@ copies the originals into managed storage and then publishes the inventory in
 one transaction; a repeated identical confirmation returns the same
 inventory. Previews and receipts expire after 30 minutes, and workspaces left
 by an interrupted process are removed after 24 hours.
+
+## Table imports
+
+CSV (comma, semicolon or tab) and Markdown pipe tables in UTF-8 are read into
+an in-memory preview of at most 64 MiB, 1,000 columns, 100,000 rows and
+1,000,000 cells, without assigning field types. A mapping names the columns to
+import, their new field types and, for multiple choice, a cell separator;
+validation reports every failing source cell, and confirmation publishes the
+inventory in one transaction. Previews and receipts expire after 30 minutes.
 
 ## Rows and cell values
 

@@ -19,12 +19,15 @@ from .exports import Exports
 from .imports import Imports
 from .routes import local_routes
 from .sqlite import SqliteStore
+from .table_imports import TableImports
 
 # Storage relocation coordinates its own cleanup.
 CLEANUP_EXEMPT = re.compile(r"/api/storage-locations(?:/|\Z)", re.I)
 MAINTENANCE_INTERVAL = 60
 logger = logging.getLogger(__name__)
-VIEW_PATHS = re.compile(r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences)(?:/|\Z)", re.I)
+NO_STORE_PATHS = re.compile(
+    r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences|inventory-table-imports)(?:/|\Z)", re.I
+)
 
 
 def create_app(
@@ -38,6 +41,7 @@ def create_app(
     originals = ManagedOriginals(root / "data" / "attachments", store)
     exports = Exports(store, originals, root / "temp")
     imports = Imports(store, originals, root / "temp")
+    tables = TableImports(store)
     cleanups: set[asyncio.Future] = set()
 
     def clean(sweep: bool) -> None:
@@ -53,7 +57,7 @@ def create_app(
         future.add_done_callback(cleanups.discard)
 
     def maintain_files() -> None:
-        for clean_files in (lambda: originals.cleanup(sweep=True), exports.cleanup, imports.cleanup):
+        for clean_files in (lambda: originals.cleanup(sweep=True), exports.cleanup, imports.cleanup, tables.cleanup):
             try:
                 clean_files()
             except Exception:
@@ -79,7 +83,7 @@ def create_app(
         docs_url=None, redoc_url=None, openapi_url=None,
         default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
-    app.include_router(local_routes(root, store, originals, exports, imports))
+    app.include_router(local_routes(root, store, originals, exports, imports, tables))
     install_error_handlers(app)
 
     @app.middleware("http")
@@ -128,7 +132,7 @@ def create_app(
             # Deletions, cascades and row saves may have released originals; the
             # pass also runs after failures, as Express does on every finished response.
             schedule_cleanup()
-        if VIEW_PATHS.match(request.scope["path"]) and not getattr(request.state, "body_rejected", False):
+        if NO_STORE_PATHS.match(request.scope["path"]) and not getattr(request.state, "body_rejected", False):
             # Express sets this before routing, so every API response on these paths
             # carries it, except body parser failures that occur earlier.
             response.headers["Cache-Control"] = "no-store"

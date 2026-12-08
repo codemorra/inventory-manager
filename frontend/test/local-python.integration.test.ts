@@ -2171,6 +2171,180 @@ async function exchangeScenario(call: Call, raw: Raw) {
   await raw("GET", "/inventory-imports/unknown", {});
 }
 
+/** Read, page, validate and publish foreign tables, including malformed files and mappings. */
+async function tableImportScenario(call: Call, raw: Raw) {
+  const json = { "Content-Type": "application/json" };
+  const upload = (query: string, body: string | Buffer, type = "text/csv") =>
+    raw(
+      "POST",
+      `/inventory-table-imports${query}`,
+      { "Content-Type": type },
+      Buffer.isBuffer(body) ? body : Buffer.from(body),
+    );
+  const post = (path: string, body: unknown) =>
+    raw("POST", path, json, Buffer.from(JSON.stringify(body)));
+  const many = Array.from({ length: 101 }, (_, index) => `n${index}`);
+  const csv = [
+    "﻿Text,Number,Flag,Date,Time,Moment,Span,Link,One,Many,Check",
+    ` keep ,1e999,true,2024-02-30,25:00,2024-01-01T10:00:00Z,1.5,[Doc](https://example.com/x),A,"a;b;;A",false`,
+    `"multi\nline",.5,TRUE,2024-02-29,23:59,2024-01-01T10:00,7,Label (http://e.org),a,c;C,maybe`,
+    `${"x".repeat(1001)},+1,false,,, ,  ,https://example.com,${"y".repeat(256)},${many.join(";")},true`,
+    `"",1,5,0,0,0,-1,not a link,B,d,`,
+  ].join("\r\n");
+  const prepared = await upload("?format=csv", csv);
+  const base = `/inventory-table-imports/${prepared.id}`;
+  await raw("GET", base, {});
+  for (const query of [
+    "",
+    "?offset=1&limit=2",
+    "?offset=&limit=%201%20",
+    "?offset=1e1",
+    "?limit=0x2",
+    "?limit=abc",
+    "?limit=1.5",
+    "?offset=-1",
+    "?limit=201",
+    "?limit=1&limit=2",
+    "?page=1",
+  ])
+    await raw("GET", `${base}/rows${query}`, {});
+  const types = [
+    "text",
+    "number",
+    "boolean",
+    "date",
+    "time",
+    "datetime",
+    "duration",
+    "url",
+    "select",
+    "multiselect",
+    "checkbox",
+  ];
+  const columns = types.map((field_type, column) => ({
+    column,
+    name: ` Column ${column} `,
+    field_type,
+  }));
+  for (const body of [
+    { columns },
+    { columns: [{ column: 0, name: "A", field_type: "text", separator: "|" }] },
+    {
+      columns: [
+        {
+          column: 9,
+          name: "M",
+          field_type: "multiselect",
+          separator: "x".repeat(17),
+        },
+      ],
+    },
+    {
+      columns: [
+        { column: 9, name: "M", field_type: "multiselect", separator: "" },
+      ],
+    },
+    {
+      columns: [
+        { column: 0, name: "A", field_type: "text" },
+        { column: 0, name: "", field_type: "id" },
+      ],
+    },
+    {
+      columns: [
+        { column: 11, name: "Gone", field_type: "text" },
+        { column: 999, name: "B", field_type: "text" },
+      ],
+    },
+    { columns: [{ column: 1000, name: "A", field_type: "text", extra: 1 }] },
+    { columns: [] },
+    { columns: "all" },
+    {},
+    [],
+  ])
+    await post(`${base}/validate`, body);
+  await raw("POST", `${base}/validate`, {});
+  await post(`${base}/confirm`, { name: "Table", columns });
+  await raw("DELETE", base, {});
+  const clean = await upload(
+    "?format=csv&delimiter=%3B",
+    "Name;Tags;Count\r\n Lamp ;red|Blue||red;2\r\nDesk;;-0\r\n;Blue; 1e3 \r\n",
+  );
+  const path = `/inventory-table-imports/${clean.id}`;
+  const valid = [
+    { column: 2, name: "Count", field_type: "number" },
+    { column: 1, name: "Tags", field_type: "multiselect", separator: "|" },
+    { column: 0, name: "Name", field_type: "text" },
+  ];
+  await post(`${path}/validate`, { columns: valid });
+  await post(`${path}/confirm`, {
+    name: "Table",
+    columns: valid,
+    group_id: "missing",
+  });
+  await post(`${path}/confirm`, { columns: valid, extra: true });
+  const created = await post(`${path}/confirm`, {
+    name: "Table",
+    columns: valid,
+  });
+  await post(`${path}/confirm`, {
+    name: "Table",
+    columns: [...valid].reverse(),
+    description: null,
+  });
+  await post(`${path}/confirm`, { name: "Other", columns: valid });
+  await raw("GET", `${path}/rows`, {});
+  await post(`${path}/validate`, { columns: valid });
+  await raw("GET", path, {});
+  await raw("DELETE", path, {});
+  await raw("GET", path, {});
+  await call("GET", `/inventories/${created.id}/fields`);
+  await call("GET", `/inventories/${created.id}/items`);
+
+  const markdown = [
+    "",
+    "| Name | Note | Link |",
+    "|:----|:---:|----:|",
+    "| a \\| b | x<BR />&AMP;lt; &#x1F600; &#0; &#xD800; &apoſ; \\*y\\* | [A](https://a.example) |",
+    "|  | &nbsp; | plain |",
+    "",
+  ].join("\n");
+  const table = await upload("?format=markdown", markdown, "text/markdown");
+  await raw("GET", `/inventory-table-imports/${table.id}/rows`, {});
+  await post(`/inventory-table-imports/${table.id}/validate`, {
+    columns: [
+      { column: 0, name: "Name", field_type: "select" },
+      { column: 2, name: "Link", field_type: "url" },
+    ],
+  });
+  for (const [query, body, type] of [
+    ["?format=csv&delimiter=%3B", "a;b\n1;2", "text/plain"],
+    [
+      "?format=csv&delimiter=%09",
+      "a\tb\n1\t2",
+      "application/octet-stream; x=1",
+    ],
+    ["?format=csv", "a", "text/html"],
+    ["?format=csv", "a", "application/json"],
+    ["", "a", "text/csv"],
+    ["?format=xml&delimiter=x&other=1", "a", "text/csv"],
+    ["?format=csv&format=csv", "a", "text/csv"],
+    ["?format=csv", Buffer.from([0xff]), "text/csv"],
+    ["?format=csv", "", "text/csv"],
+    ["?format=csv", " , \n1,2", "text/csv"],
+    ["?format=csv", 'a\n"open', "text/csv"],
+    ["?format=csv", 'a\nx"y', "text/csv"],
+    ["?format=csv", "a,b\n1", "text/csv"],
+    ["?format=csv", "x,".repeat(1000) + "x", "text/csv"],
+    ["?format=markdown", "| a |\n| -- |", "text/markdown"],
+    ["?format=markdown", "| a |\n|---|\n\n| b |", "text/markdown"],
+    ["?format=markdown", "text", "text/markdown"],
+  ] as const)
+    await upload(query, body, type);
+  await raw("GET", "/inventory-table-imports/unknown/rows", {});
+  await post("/inventory-table-imports/unknown/validate", { columns: [] });
+}
+
 async function deletionScenario(call: Call) {
   const inventory = await call("POST", "/inventories", { name: "Deletions" });
   const base = `/inventories/${inventory.id}`;
@@ -2270,7 +2444,7 @@ async function deletionScenario(call: Call) {
 }
 
 test.skipIf(!python)(
-  "configuration, editor, template, item, table, view, attachment, exchange and deletion writes match TypeScript",
+  "configuration, editor, template, item, table, view, attachment, exchange, table import and deletion writes match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
     const children: ChildProcess[] = [];
@@ -2292,6 +2466,7 @@ test.skipIf(!python)(
         viewScenario,
         attachmentScenario,
         exchangeScenario,
+        tableImportScenario,
         deletionScenario,
       ]) {
         await scenario(ts.call, ts.raw);
