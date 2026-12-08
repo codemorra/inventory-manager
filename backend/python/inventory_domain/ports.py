@@ -146,8 +146,16 @@ class OptionRepository(Protocol):
         """Return one past the largest active position, or 0."""
         ...
 
-    def create(self, option: Option) -> Option:
-        """Insert an option and advance the inventory's configuration revision."""
+    def create(self, option: Option, *, deleted_at: str | None = None) -> Option:
+        """Insert an option and advance the inventory's configuration revision.
+
+        An imported option that is no longer available is inserted already deleted.
+        """
+        ...
+
+    def history(self, inventory_id: str) -> list[tuple[Option, bool]]:
+        """Return the options of the inventory's active fields, deleted ones included,
+        ordered by position, then ID, each with its availability."""
         ...
 
     def rename(self, field_id: str, option_id: str, name: str, updated_at: str) -> Option:
@@ -188,6 +196,10 @@ class ItemRepository(Protocol):
 
     def create(self, inventory_id: str, item_id: str, created_at: str, *, first: bool = False) -> None:
         """Insert an empty row with revision 1 after the last active row, or before the first."""
+        ...
+
+    def import_row(self, inventory_id: str, item_id: str, created_at: str, updated_at: str) -> None:
+        """Insert an imported row at the default position 0 with revision 1."""
         ...
 
     def reorder(self, item_ids: list[str], updated_at: str) -> None:
@@ -240,6 +252,10 @@ class AttachmentRepository(Protocol):
 
     def add(self, attachment: Attachment) -> Attachment:
         """Publish metadata for an already durable original."""
+        ...
+
+    def for_inventory(self, inventory_id: str) -> list[Attachment]:
+        """Return the staged and claimed files of an inventory."""
         ...
 
     def claim(self, inventory_id: str, field_id: str, item_id: str, attachment_id: str, updated_at: str) -> bool:

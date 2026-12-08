@@ -35,13 +35,27 @@ class SqliteOptions:
             (field_id,),
         ).scalar_one()
 
-    def create(self, option: Option) -> Option:
+    def create(self, option: Option, *, deleted_at: str | None = None) -> Option:
         self.db.exec_driver_sql(
-            """INSERT INTO inventory_field_options (id, field_id, name, position, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)""",
-            (option.id, option.field_id, option.name, option.position, option.created_at, option.updated_at),
+            """INSERT INTO inventory_field_options
+            (id, field_id, name, position, created_at, updated_at, deleted_at) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                option.id, option.field_id, option.name, option.position, option.created_at,
+                option.updated_at, deleted_at,
+            ),
         )
         return option
+
+    def history(self, inventory_id: str) -> list[tuple[Option, bool]]:
+        return [
+            (Option(**{name: row[name] for name in Option.__slots__}), row["deleted_at"] is None)
+            for row in self.db.exec_driver_sql(
+                """SELECT o.id, o.field_id, o.name, o.position, o.created_at, o.updated_at, o.deleted_at
+                FROM inventory_field_options o JOIN inventory_fields f ON f.id = o.field_id
+                WHERE f.inventory_id = ? AND f.deleted_at IS NULL ORDER BY o.position, o.id""",
+                (inventory_id,),
+            ).mappings()
+        ]
 
     def rename(self, field_id: str, option_id: str, name: str, updated_at: str) -> Option:
         self.db.exec_driver_sql(

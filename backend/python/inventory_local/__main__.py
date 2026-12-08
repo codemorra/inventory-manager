@@ -13,12 +13,16 @@ from zipfile import BadZipFile
 
 import uvicorn
 
+from inventory_domain import json_values
 from inventory_domain.errors import DomainError
 
+from .attachments import ManagedOriginals
 from .database import hold_storage_lock, load_migrations, prepare_database
 from .example import prepare_example
-from .exchange import export_archive, inspect_archive, restore_backup
+from .exchange import inspect_archive, restore_backup
+from .exports import write_inventory_archive
 from .http import create_app
+from .sqlite import SqliteStore
 
 
 class LocalServer(uvicorn.Server):
@@ -89,7 +93,7 @@ def main() -> int:
 
     try:
         if args.inspect_archive is not None:
-            print(inspect_archive(args.inspect_archive).model_dump_json())
+            print(json_values.dumps(inspect_archive(args.inspect_archive)))
             return 0
         token = args.api_token_file.read_text(encoding="ascii").strip() if args.api_token_file else None
         if token is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{32,}", token):
@@ -126,7 +130,10 @@ def main() -> int:
                 if not database.is_file():
                     raise ValueError("The data root has no inventory database.")
                 inventory_id, output = args.export_archive
-                print(export_archive(root, inventory_id, Path(output)).model_dump_json())
+                store = SqliteStore(database)
+                originals = ManagedOriginals(root / "data" / "attachments", store)
+                snapshot = write_inventory_archive(store, originals, inventory_id, Path(output))
+                print(json_values.dumps(snapshot.manifest))
                 return 0
             state = prepare_database(database, migrations)
             serve(root, args.port, state, token, frontend, parent_closed)

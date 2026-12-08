@@ -49,6 +49,12 @@ class SqliteAttachments:
         ).mappings().one()
         return Attachment(**row)
 
+    def for_inventory(self, inventory_id: str) -> list[Attachment]:
+        return [Attachment(**row) for row in self.db.exec_driver_sql(
+            f"SELECT {COLUMNS} FROM inventory_attachments WHERE inventory_id = ? AND deleted_at IS NULL",
+            (inventory_id,),
+        ).mappings()]
+
     def claim(self, inventory_id: str, field_id: str, item_id: str, attachment_id: str, updated_at: str) -> bool:
         # Only a newly bound file is written in the reference, which touches its timestamp.
         return self.db.exec_driver_sql(

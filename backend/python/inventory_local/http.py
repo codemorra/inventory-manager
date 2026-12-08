@@ -15,6 +15,8 @@ from fastapi.staticfiles import StaticFiles
 
 from .attachments import ManagedOriginals
 from .contract import ApiResponse, error_response, install_error_handlers
+from .exports import Exports
+from .imports import Imports
 from .routes import local_routes
 from .sqlite import SqliteStore
 
@@ -34,6 +36,8 @@ def create_app(
     generation = str(uuid4())
     store = SqliteStore(root / "data" / "inventory.db")
     originals = ManagedOriginals(root / "data" / "attachments", store)
+    exports = Exports(store, originals, root / "temp")
+    imports = Imports(store, originals, root / "temp")
     cleanups: set[asyncio.Future] = set()
 
     def clean(sweep: bool) -> None:
@@ -48,15 +52,22 @@ def create_app(
         cleanups.add(future)
         future.add_done_callback(cleanups.discard)
 
+    def maintain_files() -> None:
+        for clean_files in (lambda: originals.cleanup(sweep=True), exports.cleanup, imports.cleanup):
+            try:
+                clean_files()
+            except Exception:
+                logger.exception("Managed file cleanup will be retried")
+
     async def maintain() -> None:
         while True:
             await asyncio.sleep(MAINTENANCE_INTERVAL)
-            await asyncio.to_thread(clean, True)
+            await asyncio.to_thread(maintain_files)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Retry removals left over from a previous run before serving requests.
-        await asyncio.to_thread(clean, True)
+        await asyncio.to_thread(maintain_files)
         maintenance = asyncio.create_task(maintain())
         try:
             yield
@@ -68,7 +79,7 @@ def create_app(
         docs_url=None, redoc_url=None, openapi_url=None,
         default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
-    app.include_router(local_routes(root, store, originals))
+    app.include_router(local_routes(root, store, originals, exports, imports))
     install_error_handlers(app)
 
     @app.middleware("http")

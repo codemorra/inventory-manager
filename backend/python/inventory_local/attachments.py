@@ -13,7 +13,8 @@ import re
 import stat
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -92,6 +93,18 @@ class ManagedOriginals:
         self._inflight_lock = threading.Lock()
         self._cleaning = threading.Lock()
 
+    @contextmanager
+    def retain(self, file_ids: Iterable[str]) -> Iterator[None]:
+        """Protect originals that are written before their metadata is committed from the sweep."""
+        file_ids = set(file_ids)
+        with self._inflight_lock:
+            self._inflight.update(file_ids)
+        try:
+            yield
+        finally:
+            with self._inflight_lock:
+                self._inflight.difference_update(file_ids)
+
     def _get(self, inventory_id: str, field_id: str, file_id: str) -> Attachment:
         with self.store.transaction() as tx:
             return get_attachment(tx, inventory_id, field_id, file_id)
@@ -122,40 +135,36 @@ class ManagedOriginals:
         file_id = new_id()
         destination = blob_path(self.directory, file_id)
         staging = blob_path(self.directory, file_id, "upload")
-        with self._inflight_lock:
-            self._inflight.add(file_id)
         digest, size = hashlib.sha256(), 0
-        try:
-            fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-            with os.fdopen(fd, "wb") as file:
-                async for chunk in chunks:
-                    # Keep disk writes off the event loop and outside any transaction.
-                    await asyncio.to_thread(file.write, chunk)
-                    size += len(chunk)
-                    digest.update(chunk)
-                await asyncio.to_thread(file.flush)
-                await asyncio.to_thread(os.fsync, file.fileno())
-            staging.rename(destination)
+        with self.retain([file_id]):
+            try:
+                fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
+                with os.fdopen(fd, "wb") as file:
+                    async for chunk in chunks:
+                        # Keep disk writes off the event loop and outside any transaction.
+                        await asyncio.to_thread(file.write, chunk)
+                        size += len(chunk)
+                        digest.update(chunk)
+                    await asyncio.to_thread(file.flush)
+                    await asyncio.to_thread(os.fsync, file.fileno())
+                staging.rename(destination)
 
-            def publish() -> Attachment:
-                # The field may have been deleted while the bytes were streaming.
-                with self.store.transaction(write=True) as tx:
-                    return stage_attachment(
-                        tx, inventory_id, field_id, file_id, filename, media_type, size, digest.hexdigest()
-                    )
+                def publish() -> Attachment:
+                    # The field may have been deleted while the bytes were streaming.
+                    with self.store.transaction(write=True) as tx:
+                        return stage_attachment(
+                            tx, inventory_id, field_id, file_id, filename, media_type, size, digest.hexdigest()
+                        )
 
-            return await asyncio.to_thread(publish)
-        except BaseException:
-            # If removal fails, the sweep retries the unreferenced file later.
-            for path in (staging, destination):
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-            raise
-        finally:
-            with self._inflight_lock:
-                self._inflight.discard(file_id)
+                return await asyncio.to_thread(publish)
+            except BaseException:
+                # If removal fails, the sweep retries the unreferenced file later.
+                for path in (staging, destination):
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
 
     def open(self, inventory_id: str, field_id: str, file_id: str, *, preview: bool = False) -> tuple[Attachment, BinaryIO]:
         """Open an active original without following links or trusting its path.

@@ -45,25 +45,26 @@ backend.
 
 ## API coverage
 
-42 of the 71 operations in `backend/src/openapi.json` are served:
+49 of the 71 operations in `backend/src/openapi.json` are served:
 
-| Area               | Operations                                                                                                                             |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
-| Health             | `GET /health`                                                                                                                          |
-| Groups             | `GET`, `POST /inventory-groups`; `PATCH`, `DELETE /inventory-groups/{group_id}`                                                        |
-| Inventories        | `GET`, `POST /inventories`; `GET`, `PATCH`, `DELETE /inventories/{inventory_id}`; `GET`, `PATCH …/configuration`                       |
-| Fields and options | `GET`, `POST …/fields`; `GET`, `PATCH`, `DELETE …/fields/{field_id}`; `GET`, `POST …/options`; `PATCH`, `DELETE …/options/{option_id}` |
-| Rows               | `GET`, `POST`, `PATCH …/items`; `GET`, `PATCH`, `DELETE …/items/{item_id}`                                                             |
-| Files              | `POST …/attachments`; `GET`, `DELETE …/attachments/{attachment_id}`; `GET …/download`, `GET …/preview`                                 |
-| Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                  |
-| Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                            |
+| Area               | Operations                                                                                                                                                                          |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Health             | `GET /health`                                                                                                                                                                       |
+| Groups             | `GET`, `POST /inventory-groups`; `PATCH`, `DELETE /inventory-groups/{group_id}`                                                                                                     |
+| Inventories        | `GET`, `POST /inventories`; `GET`, `PATCH`, `DELETE /inventories/{inventory_id}`; `GET`, `PATCH …/configuration`                                                                    |
+| Fields and options | `GET`, `POST …/fields`; `GET`, `PATCH`, `DELETE …/fields/{field_id}`; `GET`, `POST …/options`; `PATCH`, `DELETE …/options/{option_id}`                                              |
+| Rows               | `GET`, `POST`, `PATCH …/items`; `GET`, `PATCH`, `DELETE …/items/{item_id}`                                                                                                          |
+| Files              | `POST …/attachments`; `GET`, `DELETE …/attachments/{attachment_id}`; `GET …/download`, `GET …/preview`                                                                              |
+| Exchange           | `POST …/exports`; `GET …/exports/{export_id}/download`; `DELETE …/exports/{export_id}`; `POST /inventory-imports`; `GET`, `DELETE /inventory-imports/{import_id}`; `POST …/confirm` |
+| Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                                                               |
+| Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                                                                         |
 
-The remaining 29 operations follow with the storage and recovery port:
-inventory export and import, table imports, backups
-(including `HEAD` download, schedule and restore), storage locations,
-`PATCH /application-settings` and `GET /application-update`. Until then the
-backend answers them like unknown routes, and v1 restore and export are
-available only through the command line shown below. Cross-origin access
+The remaining 22 operations follow with the storage and recovery port:
+table imports, backups (including `HEAD` download, schedule and restore),
+storage locations, `PATCH /application-settings` and
+`GET /application-update`. Until then the backend answers them like unknown
+routes, and backup restore is available only through the command line shown
+below. Cross-origin access
 (CORS), which the TypeScript backend grants to the development frontend, is
 intentionally not granted by the Local protection.
 
@@ -94,6 +95,22 @@ marked for removal and is retried; uploads that were never saved expire after
 24 hours, and unreferenced generated files older than 24 hours are swept.
 Other files in the attachment directory are left alone.
 
+## Inventory exchange
+
+Inventories are exported as v1 archives (`inventory.json` and the originals)
+or as CSV and Markdown tables without attachment columns. An export is written
+completely to a private workspace under `temp` before its single-use download;
+it expires after 15 minutes and fails with `409` when the inventory changes
+meanwhile. ZIP entries are encoded differently from the TypeScript backend, so
+archive sizes differ; both backends read each other's archives.
+
+An uploaded archive is copied and fully verified (layout, manifest rules, CRC
+and SHA-256 of every original) before its preview is returned. Confirming it
+copies the originals into managed storage and then publishes the inventory in
+one transaction; a repeated identical confirmation returns the same
+inventory. Previews and receipts expire after 30 minutes, and workspaces left
+by an interrupted process are removed after 24 hours.
+
 ## Rows and cell values
 
 Rows can be listed, created, read, replaced and deleted (with the expected row
@@ -115,7 +132,7 @@ TypeScript backend. Hosts with right-to-left labels follow the Bidi rule of the
 URL standard (RFC 5893). Node.js builds differ there, so the TypeScript
 comparison leaves these hosts out and the Python tests check them instead.
 
-The v1 exchange checks operate with the application stopped. Use a fresh
+The command-line exchange checks operate with the application stopped. Use a fresh
 destination root for restore and a new filename for export. The commands
 report the verified manifest as JSON.
 
@@ -137,8 +154,7 @@ INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
 
 The comparison also runs the published 1.1.0 contract checks
 (`backend/test/fixtures/compatibility-1.1.0/compare.ts`) against a copy
-restored through the command line, without the HTTP restore, CORS and archive
-parts.
+restored through the command line, without the HTTP restore and CORS parts.
 
 ## Browser check
 

@@ -1,29 +1,43 @@
-"""Verify and write the v1 ZIP formats on isolated Local qualification copies."""
+"""Read and write the v1 ZIP formats: inventory archives and full backups.
 
+The inventory archive part ports ``exchange/archive-reader.ts`` and the ZIP
+writing of ``export-service.ts``; the backup restore serves the qualification
+command line.
+"""
+
+import errno
 import hashlib
+import os
 import re
+import secrets
 import stat
+import string
+import struct
+import time
+import zlib
+from collections.abc import Callable, Iterable
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Any, BinaryIO, Literal
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+from typing import Annotated, BinaryIO, Literal
+from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from inventory_domain.attachments import MEDIA_TYPE, valid_filename
-from inventory_domain.inventories import require_inventory
+from inventory_domain import json_values
+from inventory_domain.errors import DomainError
+from inventory_domain.exchange import Manifest, invalid_archive, parse_manifest
 
-from .attachments import UUID, open_blob
+from .attachments import UUID
 from .database import Migration, connect, validate_schema
-from .sqlite import SqliteStore
 
 
+# Metadata processing bounds; attachment bodies and the ZIP itself are not limited.
 MANIFEST_LIMIT = 64 * 1024 * 1024
 ENTRY_LIMIT = 524_290
-Size = Annotated[int, Field(ge=0, le=2**53 - 1)]
+MAX_SAFE_INTEGER = 2**53 - 1
+Size = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
 Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
 
 
 class ArchiveRecord(BaseModel):
@@ -48,102 +62,6 @@ class BackupManifest(ArchiveRecord):
     created_at: str
     kind: Literal["manual", "automatic", "pre-restore"]
     files: list[BackupContent]
-
-
-class ArchiveInventory(ArchiveRecord):
-    name: str
-    description: str | None
-
-
-class ArchiveOption(ArchiveRecord):
-    key: Key
-    available: bool
-    name: str | None
-
-
-class ArchiveField(ArchiveRecord):
-    key: Key
-    name: str
-    field_type: str
-    max_length: int | None
-    is_required: bool
-    is_sortable: bool
-    reuse_deleted_ids: bool
-    last_assigned_id: Size
-    options: list[ArchiveOption]
-
-
-class ArchiveCell(ArchiveRecord):
-    field: Key
-    value: Any
-
-
-class ArchiveRow(ArchiveRecord):
-    key: Key
-    values: list[ArchiveCell]
-
-
-class ArchiveFile(Content):
-    key: Key
-    field: Key
-    item: Key
-    filename: str
-    media_type: str
-
-
-class InventoryManifest(ArchiveRecord):
-    format: Literal["inventory-manager"]
-    version: Literal[1]
-    inventory: ArchiveInventory
-    fields: list[ArchiveField]
-    items: list[ArchiveRow]
-    attachments: list[ArchiveFile]
-
-    def validate_references(self) -> None:
-        """Check field, option and file ownership without revalidating historical user input."""
-        definitions = {field.key: field for field in self.fields}
-        files = {file.key: file for file in self.attachments}
-        if (
-            len(definitions) != len(self.fields) or len(files) != len(self.attachments)
-            or len({row.key for row in self.items}) != len(self.items)
-        ):
-            raise ValueError("Archive identities must be unique.")
-        option_keys = set()
-        for field in self.fields:
-            for option in field.options:
-                if option.key in option_keys or option.available != (option.name is not None):
-                    raise ValueError("Invalid archive option.")
-                option_keys.add(option.key)
-        retained = set()
-        for row in self.items:
-            if len({cell.field for cell in row.values}) != len(row.values):
-                raise ValueError("Archive row contains duplicate cells.")
-            for cell in row.values:
-                field = definitions.get(cell.field)
-                if field is None:
-                    raise ValueError("Archive cell refers to an unknown field.")
-                if field.field_type in {"select", "multiselect"}:
-                    choices = {option.key for option in field.options}
-                    values = cell.value if field.field_type == "multiselect" else [cell.value]
-                    if not isinstance(values, list) or not all(
-                        isinstance(value, str) and value in choices for value in values
-                    ):
-                        raise ValueError("Archive selection refers to an unknown option.")
-                if field.field_type == "attachment":
-                    if not isinstance(cell.value, list):
-                        raise ValueError("Archive file references must be a list.")
-                    for key in cell.value:
-                        if not isinstance(key, str) or key in retained or key not in files:
-                            raise ValueError("Archive file reference is missing or repeated.")
-                        file = files[key]
-                        if file.item != row.key or file.field != field.key:
-                            raise ValueError("Archive attachment owners do not match its cell.")
-                        retained.add(key)
-        if retained != files.keys() or any(
-            not valid_filename(file.filename) or not re.fullmatch(MEDIA_TYPE, file.media_type)
-            for file in self.attachments
-        ):
-            raise ValueError("Archive contains unreferenced files or invalid file metadata.")
 
 
 def zip_entries(archive: ZipFile) -> dict[str, ZipInfo]:
@@ -231,114 +149,232 @@ def restore_backup(path: Path, root: Path, migrations: tuple[Migration, ...]) ->
         return manifest
 
 
-def inspect_archive(path: Path) -> InventoryManifest:
-    """Validate a v1 inventory archive, including each managed original."""
-    with ZipFile(path) as archive:
-        entries = zip_entries(archive)
-        manifest = InventoryManifest.model_validate_json(read_manifest(archive, entries, "inventory.json"))
-        manifest.validate_references()
-        originals = {f"attachments/{file.key}": file for file in manifest.attachments}
-        require_entries(entries, "inventory.json", originals)
-        for name, file in originals.items():
-            with archive.open(entries[name]) as source:
-                verify_content(source, file)
-        return manifest
+# Inventory archives.
+MANIFEST_NAME = "inventory.json"
+ENTRY_NAME = re.compile(r"attachments/[a-zA-Z0-9_-]{1,128}")
+DAMAGED = "The ZIP archive is damaged or uses an unsupported layout or compression method."
+VERIFICATION_FAILED = "An archive entry failed its size, CRC or SHA-256 verification."
+# Storage failures stay distinguishable from invalid archive input.
+STORAGE_ERRORS = {errno.EACCES, errno.EPERM, errno.ENOSPC, errno.EIO, errno.EMFILE, errno.ENFILE, errno.EROFS}
+WORKSPACE_LETTERS = string.ascii_letters + string.digits
+BLOCK = 64 * 1024
+ZIP_FILE_MODE = (stat.S_IFREG | 0o600) << 16
 
 
-def export_snapshot(store: SqliteStore, inventory_id: str) -> tuple[InventoryManifest, list[str]]:
-    """Project a consistent SQLite inventory into the v1 manifest and private file IDs."""
-    with store.transaction() as tx:
-        db = tx.connection
-        source = require_inventory(tx, inventory_id)
-        field_rows = tx.fields.list(inventory_id)
-        field_keys = {field.id: f"f{index}" for index, field in enumerate(field_rows, 1)}
-        known_options = {}
-        option_keys = {}
-        for field in field_rows:
-            choices = db.exec_driver_sql(
-                """SELECT id, name, deleted_at FROM inventory_field_options
-                WHERE field_id = ? ORDER BY position, id""", (field.id,),
-            ).mappings().all()
-            for choice in choices:
-                option_keys[choice["id"]] = f"o{len(option_keys) + 1}"
-            known_options[field.id] = choices
-        metadata = {
-            row["id"]: row for row in db.exec_driver_sql(
-                """SELECT id, field_id, item_id, filename, media_type, byte_size, sha256
-                FROM inventory_attachments WHERE inventory_id = ? AND deleted_at IS NULL
-                AND storage_purged = 0""", (inventory_id,),
-            ).mappings()
-        }
-        rows, attachments, sources, selected = [], [], [], set()
-        definitions = {field.id: field for field in field_rows}
-        for index, row in enumerate(tx.items.list(inventory_id), 1):
-            item_key, values = f"i{index}", []
-            for cell in row.values:
-                field_id, value = cell.field_id, cell.value
-                field_key = field_keys[field_id]
-                field_type = definitions[field_id].field_type
-                if field_type == "select":
-                    selected.add(value)
-                    value = option_keys[value]
-                elif field_type == "multiselect":
-                    selected.update(value)
-                    value = [option_keys[choice] for choice in value]
-                elif field_type == "attachment":
-                    keys = []
-                    for file_id in value:
-                        file = metadata[file_id]
-                        if file["item_id"] != row.id or file["field_id"] != field_id or file_id in sources:
-                            raise ValueError("Database attachment ownership is inconsistent.")
-                        key = f"a{len(attachments) + 1}"
-                        keys.append(key)
-                        sources.append(file_id)
-                        attachments.append(ArchiveFile(
-                            key=key, field=field_key, item=item_key, filename=file["filename"],
-                            media_type=file["media_type"], byte_size=file["byte_size"], sha256=file["sha256"],
-                        ))
-                    value = keys
-                values.append(ArchiveCell(field=field_key, value=value))
-            rows.append(ArchiveRow(key=item_key, values=values))
-        markers = ("name", "field_type", "max_length", "is_required", "is_sortable", "reuse_deleted_ids")
-        manifest = InventoryManifest(
-            format="inventory-manager", version=1,
-            inventory=ArchiveInventory(name=source.name, description=source.description),
-            fields=[
-                ArchiveField(
-                    key=field_keys[field.id], last_assigned_id=field.last_assigned_id,
-                    options=[
-                        ArchiveOption(
-                            key=option_keys[choice["id"]], available=choice["deleted_at"] is None,
-                            name=choice["name"] if choice["deleted_at"] is None else None,
-                        )
-                        for choice in known_options[field.id]
-                        if choice["deleted_at"] is None or choice["id"] in selected
-                    ],
-                    **{name: getattr(field, name) for name in markers},
-                )
-                for field in field_rows
-            ], items=rows, attachments=attachments,
-        )
-    manifest.validate_references()
-    return manifest, sources
+class _Damaged(Exception):
+    """The ZIP layout cannot be decoded, like a ``yauzl`` decoding error."""
 
 
-def export_archive(root: Path, inventory_id: str, output: Path) -> InventoryManifest:
-    """Create a v1 ZIP with the qualified inventory and hash-checked originals."""
-    manifest, sources = export_snapshot(SqliteStore(root / "data" / "inventory.db"), inventory_id)
-    originals = root / "data" / "attachments"
-    with output.open("xb") as target:
+def private_workspace(parent: Path, prefix: str) -> Path:
+    """Create ``<prefix>-XXXXXX`` like ``mkdtemp``, so either backend recognizes stale leftovers."""
+    parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    while True:
+        path = parent / f"{prefix}-{''.join(secrets.choice(WORKSPACE_LETTERS) for _ in range(6))}"
         try:
-            with ZipFile(target, "w", compression=ZIP_DEFLATED) as archive:
-                archive.writestr("inventory.json", manifest.model_dump_json())
-                for file, file_id in zip(manifest.attachments, sources, strict=True):
-                    with (
-                        open_blob(originals, file_id, file.byte_size) as source,
-                        archive.open(f"attachments/{file.key}", "w", force_zip64=True) as entry,
-                    ):
-                        verify_content(source, file, entry)
-        except BaseException:
-            target.close()
-            output.unlink()
+            path.mkdir(mode=0o700)
+            return path
+        except FileExistsError:
+            continue
+
+
+def create_private(path: Path) -> BinaryIO:
+    """Create a new private file for writing; an existing entry is an error."""
+    return os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600), "wb")
+
+
+def finish(file: BinaryIO) -> None:
+    """Make written bytes durable before they are published or reported complete."""
+    file.flush()
+    os.fsync(file.fileno())
+
+
+def _entry_checks(info: ZipInfo, names: dict[str, ZipInfo]) -> None:
+    """Apply the per-entry rules of ``validateArchive`` in their reference order."""
+    name = info.orig_filename
+    # yauzl's strict file names reject these before the archive rules see the entry.
+    if "\\" in name or name.startswith("/") or re.match(r"[a-zA-Z]:", name) or ".." in name.split("/"):
+        raise _Damaged
+    if name in names:
+        raise invalid_archive("Duplicate archive entry names are not allowed.")
+    directory = name == "attachments/"
+    if not (name == MANIFEST_NAME or directory or ENTRY_NAME.fullmatch(name)):
+        raise invalid_archive("The archive contains an unexpected or unsafe entry path.")
+    kind = (info.external_attr >> 16) & 0o170000
+    if (
+        info.flag_bits & 1 or info.compress_type not in {ZIP_STORED, ZIP_DEFLATED}
+        or kind not in {0, stat.S_IFDIR if directory else stat.S_IFREG}
+        or (not directory and info.external_attr & 0x10)
+        or max(info.compress_size, info.file_size, info.header_offset) > MAX_SAFE_INTEGER
+        or (directory and info.file_size != 0)
+    ):
+        raise invalid_archive("Only unencrypted regular files using ZIP Store or Deflate are supported.")
+
+
+def _read_entry(
+    archive: BinaryIO, info: ZipInfo, sink: Callable[[bytes], None], expected: tuple[int, str] | None = None,
+) -> None:
+    """Stream one entry from its local header with size, CRC and optional SHA-256 checks.
+
+    Decoding problems, including more or fewer bytes than the central directory
+    declares, are layout errors; a mismatching CRC or digest is a verification failure.
+    """
+    archive.seek(info.header_offset)
+    header = archive.read(30)
+    if len(header) != 30 or header[:4] != b"PK\x03\x04":
+        raise _Damaged
+    name_length, extra_length = struct.unpack("<HH", header[26:30])
+    archive.seek(info.header_offset + 30 + name_length + extra_length)
+    if info.compress_type == ZIP_STORED and info.compress_size != info.file_size:
+        raise _Damaged
+    inflate = zlib.decompressobj(-15) if info.compress_type == ZIP_DEFLATED else None
+    size, crc, digest = 0, 0, hashlib.sha256()
+
+    def accept(data: bytes) -> None:
+        nonlocal size, crc
+        size += len(data)
+        if size > info.file_size:
+            raise _Damaged
+        crc = zlib.crc32(data, crc)
+        digest.update(data)
+        sink(data)
+
+    remaining = info.compress_size
+    while remaining:
+        block = archive.read(min(BLOCK, remaining))
+        if not block:
+            raise _Damaged
+        remaining -= len(block)
+        if inflate is None:
+            accept(block)
+            continue
+        data = inflate.decompress(block, BLOCK)
+        while data:
+            accept(data)
+            data = inflate.decompress(inflate.unconsumed_tail, BLOCK) if inflate.unconsumed_tail else b""
+    if inflate is not None:
+        accept(inflate.flush())
+        if not inflate.eof:
+            raise _Damaged
+    if size != info.file_size:
+        raise _Damaged
+    if crc != info.CRC or (expected is not None and (size, digest.hexdigest()) != expected):
+        raise invalid_archive(VERIFICATION_FAILED)
+
+
+def _decode_manifest(content: bytes) -> object:
+    try:
+        # TextDecoder drops one leading byte order mark.
+        return json_values.loads(content.decode("utf-8").removeprefix("﻿"))
+    except ValueError as error:
+        raise invalid_archive("inventory.json is not valid UTF-8 JSON.") from error
+
+
+def _validate_open_archive(archive: BinaryIO, workspace: Path) -> tuple[Manifest, dict[str, Path]]:
+    try:
+        infos = ZipFile(archive).infolist()
+    except (BadZipFile, ValueError, EOFError, struct.error) as error:
+        raise _Damaged from error
+    if len(infos) > ENTRY_LIMIT:
+        raise invalid_archive("The archive exceeds the entry-count processing bound.")
+    entries: dict[str, ZipInfo] = {}
+    for info in infos:
+        _entry_checks(info, entries)
+        entries[info.orig_filename] = info
+    manifest_entry = entries.get(MANIFEST_NAME)
+    if manifest_entry is None or manifest_entry.file_size > MANIFEST_LIMIT:
+        raise invalid_archive("The archive needs one inventory.json within the 64 MiB metadata processing bound.")
+    content = bytearray()
+    _read_entry(archive, manifest_entry, content.extend)
+    parsed = _decode_manifest(bytes(content))
+    if isinstance(parsed, dict) and parsed.get("format") == "inventory-manager" and "version" in parsed and (
+        parsed["version"] != 1 or isinstance(parsed["version"], bool)
+    ):
+        raise DomainError("unsupported_inventory_archive_version", "This inventory archive version is not supported.")
+    manifest = parse_manifest(parsed)
+    if sum(file["byte_size"] for file in manifest["attachments"]) > MAX_SAFE_INTEGER:
+        raise invalid_archive("The total attachment size cannot be represented safely.")
+    expected = {MANIFEST_NAME, *(f"attachments/{file['key']}" for file in manifest["attachments"])}
+    if (entries.keys() - {"attachments/"}) != expected:
+        raise invalid_archive("The archive files do not match the inventory manifest.")
+    files: dict[str, Path] = {}
+    for index, file in enumerate(manifest["attachments"]):
+        entry = entries[f"attachments/{file['key']}"]
+        if entry.file_size != file["byte_size"]:
+            raise invalid_archive("An attachment size does not match the manifest.")
+        staged = workspace / f"file-{index}"
+        with create_private(staged) as output:
+            _read_entry(archive, entry, output.write, (file["byte_size"], file["sha256"]))
+            finish(output)
+        files[file["key"]] = staged
+    return manifest, files
+
+
+def validate_archive(path: Path, workspace: Path) -> tuple[Manifest, dict[str, Path]]:
+    """Validate a privately copied v1 inventory archive and stage its originals.
+
+    Args:
+        path: The private copy, never a user-supplied path.
+        workspace: Private staging directory for ``file-<index>`` copies.
+
+    Returns:
+        The validated manifest and the staged file of each archive file key.
+
+    Raises:
+        DomainError: ``invalid_inventory_archive`` or ``unsupported_inventory_archive_version``.
+        OSError: Storage failures such as a full disk or missing permissions.
+    """
+    try:
+        with path.open("rb") as archive:
+            return _validate_open_archive(archive, workspace)
+    except DomainError:
+        raise
+    except OSError as error:
+        if error.errno in STORAGE_ERRORS:
             raise
-    return manifest
+        raise invalid_archive(DAMAGED) from error
+    except Exception as error:
+        raise invalid_archive(DAMAGED) from error
+
+
+def inspect_archive(path: Path) -> Manifest:
+    """Validate a v1 inventory archive, including each original, without keeping copies."""
+    with TemporaryDirectory(prefix="inspect-") as workspace:
+        return validate_archive(path, Path(workspace))[0]
+
+
+def write_archive(
+    path: Path, manifest: Manifest, originals: Iterable[Callable[[], BinaryIO]],
+) -> None:
+    """Write a completed v1 ZIP; each original is verified against its manifest entry.
+
+    Args:
+        originals: Openers of the managed files in manifest attachment order.
+
+    Raises:
+        DomainError: ``inventory_export_unavailable`` for an original that fails verification.
+        FileExistsError: ``path`` already exists.
+    """
+    stamp = time.localtime()[:6]
+
+    def entry(name: str, size: int) -> ZipInfo:
+        info = ZipInfo(name, date_time=stamp)
+        info.compress_type, info.create_system, info.external_attr, info.file_size = ZIP_DEFLATED, 3, ZIP_FILE_MODE, size
+        return info
+
+    content = (json_values.dumps_indented(manifest) + "\n").encode()
+    with create_private(path) as output:
+        with ZipFile(output, "w") as archive:
+            archive.writestr(entry(MANIFEST_NAME, len(content)), content)
+            for file, opener in zip(manifest["attachments"], originals, strict=True):
+                digest, size = hashlib.sha256(), 0
+                with opener() as source, archive.open(entry(f"attachments/{file['key']}", file["byte_size"]), "w") as target:
+                    for block in iter(lambda: source.read(BLOCK), b""):
+                        size += len(block)
+                        digest.update(block)
+                        target.write(block)
+                if (size, digest.hexdigest()) != (file["byte_size"], file["sha256"]):
+                    raise DomainError(
+                        "inventory_export_unavailable",
+                        "An attachment failed its saved size or checksum verification.",
+                    )
+        finish(output)

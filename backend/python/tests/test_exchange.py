@@ -9,7 +9,10 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 from inventory_local.database import connect
-from inventory_local.exchange import export_archive, inspect_archive, restore_backup
+from inventory_local.attachments import ManagedOriginals
+from inventory_local.exchange import inspect_archive, restore_backup
+from inventory_local.exports import write_inventory_archive
+from inventory_local.sqlite import SqliteStore
 from test_startup import FIXTURE, MIGRATIONS, fingerprint
 
 
@@ -32,13 +35,15 @@ class ExchangeTest(unittest.TestCase):
 
         reference = inspect_archive(self.fixture / "inventory.zip")
         output = self.root / "export.zip"
-        exported = export_archive(self.root, inventory_id, output)
+        store = SqliteStore(database)
+        originals = ManagedOriginals(self.root / "data" / "attachments", store)
+        exported = write_inventory_archive(store, originals, inventory_id, output).manifest
         self.assertEqual(inspect_archive(output), exported)
-        self.assertEqual(exported.inventory, reference.inventory)
-        self.assertEqual(exported.attachments[0].sha256, digest)
-        label = next(field.key for field in exported.fields if field.name == "Label")
+        self.assertEqual(exported["inventory"], reference["inventory"])
+        self.assertEqual(exported["attachments"][0]["sha256"], digest)
+        label = next(field["key"] for field in exported["fields"] if field["name"] == "Label")
         self.assertEqual(
-            [next(cell.value for cell in row.values if cell.field == label) for row in exported.items],
+            [next(cell["value"] for cell in row["values"] if cell["field"] == label) for row in exported["items"]],
             ["Gerät A", "Gerät B"],
         )
         with ZipFile(output) as archive:
