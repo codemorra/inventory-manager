@@ -522,6 +522,7 @@ import { caseFold } from "./src/validation/case-folding.ts";
 import { integerSchema, nameSchema } from "./src/validation/common.ts";
 import { validateTemporalValue } from "./src/items/temporal.ts";
 import { urlValueSchema } from "./src/items/url.ts";
+import { inspectPreview } from "./src/attachments/preview.ts";
 const input = JSON.parse(readFileSync(process.env.RULE_INPUT, "utf8"));
 const fold = createHash("sha256");
 for (const [start, end] of input.assigned) {
@@ -559,6 +560,13 @@ console.log(JSON.stringify({
     }),
   ),
   urls: input.urls.map((url) => urlValueSchema.safeParse({ url }).success),
+  previews: input.previews.map((hex) => {
+    try {
+      return inspectPreview(Buffer.from(hex, "hex"));
+    } catch {
+      return null;
+    }
+  }),
 }));
 `;
 
@@ -567,7 +575,8 @@ import hashlib, struct, sys, unicodedata
 from pathlib import Path
 from urllib.parse import unquote
 from inventory_domain import json_values
-from inventory_domain.errors import InputError
+from inventory_domain.errors import DomainError, InputError
+from inventory_domain.previews import inspect_preview
 from inventory_domain.temporal import valid_temporal
 from inventory_domain.urls import is_web_address
 from inventory_domain.validation import case_fold, integer_value, name_value
@@ -597,6 +606,11 @@ def check(rule, value):
         return {"value": rule(value)}
     except InputError as error:
         return {"issues": [{"type": issue.type, "msg": issue.msg} for issue in error.issues]}
+def preview(hex_header):
+    try:
+        return inspect_preview(bytes.fromhex(hex_header))
+    except DomainError:
+        return None
 print(json_values.dumps({
     "assigned": assigned,
     "fold": fold.hexdigest(),
@@ -606,6 +620,7 @@ print(json_values.dumps({
     "integers": [check(lambda value: integer_value(value, 0, 1000), value) for value in data["integers"]],
     "temporal": [[valid_temporal(kind, value) for kind in ("date", "time", "datetime")] for value in data["temporal"]],
     "urls": [is_web_address(url) for url in urls],
+    "previews": [preview(header) for header in data["previews"]],
     "url_inputs": urls,
 }))
 `;
@@ -689,6 +704,125 @@ function doubleBits() {
       bits.push(state.toString(16).padStart(16, "0"));
   }
   return bits;
+}
+
+/**
+ * Derive raster headers from the preview fixtures: truncations, single-byte
+ * mutations of signatures, segment lengths and dimensions, and crafted
+ * WebP, JPEG and boundary-size headers.
+ */
+async function previewHeaders() {
+  const images = await Promise.all(
+    ["png", "jpeg", "gif", "webp"].map((kind) =>
+      readFile(join(backend, `test/fixtures/preview/image.${kind}`)),
+    ),
+  );
+  const headers: Buffer[] = [];
+  let state = 0x9e3779b97f4a7c15n;
+  const next = () => {
+    state =
+      (state * 6364136223846793005n + 1442695040888963407n) & (2n ** 64n - 1n);
+    return Number(state >> 56n);
+  };
+  for (const image of images) {
+    for (let length = 0; length <= image.length; length++)
+      headers.push(image.subarray(0, length));
+    for (let index = 0; index < Math.min(image.length, 200); index++)
+      for (const value of [
+        0x00,
+        0x01,
+        0x2f,
+        0xd9,
+        0xda,
+        0xff,
+        next(),
+        next(),
+      ]) {
+        const mutated = Buffer.from(image);
+        mutated[index] = value;
+        headers.push(mutated);
+      }
+  }
+  const le = (value: number, bytes: number) => {
+    const buffer = Buffer.alloc(bytes);
+    buffer.writeUIntLE(value, 0, bytes);
+    return buffer;
+  };
+  const webp = (chunk: string, body: Buffer) =>
+    Buffer.concat([
+      Buffer.from("RIFF\0\0\0\0WEBP" + chunk, "latin1"),
+      body,
+      Buffer.alloc(16),
+    ]);
+  for (const [width, height] of [
+    [1, 1],
+    [32768, 1],
+    [32769, 1],
+    [6000, 6666],
+    [6000, 6667],
+    [16384, 16384],
+  ]) {
+    headers.push(
+      webp(
+        "VP8X",
+        Buffer.concat([
+          le(10, 4),
+          Buffer.alloc(4),
+          le(width! - 1, 3),
+          le(height! - 1, 3),
+        ]),
+      ),
+      webp(
+        "VP8L",
+        Buffer.concat([
+          Buffer.alloc(4),
+          Buffer.from([0x2f]),
+          le(((width! - 1) & 0x3fff) | (((height! - 1) & 0x3fff) << 14), 4),
+        ]),
+      ),
+      webp(
+        "VP8 ",
+        Buffer.concat([
+          Buffer.alloc(7),
+          Buffer.from([0x9d, 0x01, 0x2a]),
+          le(width! & 0x3fff, 2),
+          le(height! & 0x3fff, 2),
+        ]),
+      ),
+    );
+    const png = Buffer.from(images[0]!);
+    png.writeUInt32BE(width!, 16);
+    png.writeUInt32BE(height!, 20);
+    headers.push(png);
+  }
+  // JPEG segment walks with fill bytes, restart markers and truncated lengths.
+  for (const segments of [
+    [0xff, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x10, 0x00, 0x20],
+    [0x01, 0xff, 0xd0, 0xff, 0xc2, 0x00, 0x08, 0x08, 0x00, 0x10, 0x00, 0x20],
+    [
+      0xe0, 0x00, 0x02, 0xff, 0xc4, 0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00,
+    ],
+    [0xe0, 0x00, 0x01],
+    [0xc0, 0x00, 0x07, 0x08, 0x00, 0x10, 0x00],
+    [0xc0, 0x00, 0x40],
+  ])
+    headers.push(Buffer.from([0xff, 0xd8, 0xff, ...segments]));
+  for (let count = 0; count < 2000; count++) {
+    const signature = [
+      [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48,
+        0x44, 0x52,
+      ],
+      [0x47, 0x49, 0x46, 0x38, 0x39, 0x61],
+      [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50],
+      [0xff, 0xd8, 0xff],
+    ][count % 4]!;
+    headers.push(
+      Buffer.from([...signature, ...Array.from({ length: next() % 48 }, next)]),
+    );
+  }
+  return headers.map((header) => header.toString("hex"));
 }
 
 /** Concatenate fixed-seed random fragments into strings of one to `parts` pieces. */
@@ -909,6 +1043,7 @@ test.skipIf(!python)(
               (host) => `http://${host}/`,
             ),
           ],
+          previews: await previewHeaders(),
         }),
       );
       const { url_inputs: urls, ...py } = JSON.parse(
@@ -1009,6 +1144,12 @@ type Call = (
   path: string,
   body?: unknown,
 ) => Promise<{ id: string }>;
+type Raw = (
+  method: string,
+  path: string,
+  headers: Record<string, string>,
+  body?: Buffer,
+) => Promise<{ id: string }>;
 
 /** Record one backend's responses with generated IDs and times replaced in order of appearance. */
 function recorder(origin: string, token: string) {
@@ -1042,7 +1183,38 @@ function recorder(origin: string, token: string) {
     });
     return (text ? JSON.parse(text) : {}) as { id: string };
   };
-  return { call, log };
+  // Binary requests and responses: JSON bodies are normalized, others hashed.
+  const raw: Raw = async (method, path, headers, body) => {
+    const response = await networkFetch(`${origin}/api${path}`, {
+      method,
+      headers: { ...headers, Authorization: `Bearer ${token}` },
+      body: body && new Uint8Array(body),
+    });
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const type = response.headers.get("content-type") ?? "";
+    const json = type.startsWith("application/json");
+    log.push({
+      request: `${method} ${normalize(path)}`,
+      status: response.status,
+      headers: Object.fromEntries(
+        [
+          "content-type",
+          "content-length",
+          "content-disposition",
+          "cache-control",
+          "x-content-type-options",
+          "content-security-policy",
+        ].map((name) => [name, response.headers.get(name)]),
+      ),
+      body: json
+        ? normalize(bytes.toString("utf8"))
+        : createHash("sha256").update(bytes).digest("hex"),
+    });
+    return (json && bytes.length ? JSON.parse(bytes.toString("utf8")) : {}) as {
+      id: string;
+    };
+  };
+  return { call, raw, log };
 }
 
 /** Exercise group, inventory, field and option writes including their failures. */
@@ -1727,6 +1899,98 @@ async function viewScenario(call: Call) {
 }
 
 /** Exercise deletions of rows, options, fields and inventories with their cascades. */
+/** Upload, preview, download and discard originals, including rejected uploads. */
+async function attachmentScenario(call: Call, raw: Raw) {
+  const inventory = await call("POST", "/inventories", { name: "Files" });
+  const base = `/inventories/${inventory.id}`;
+  const files = await call("POST", `${base}/fields`, {
+    name: "Files",
+    field_type: "attachment",
+  });
+  const text = await call("POST", `${base}/fields`, { name: "Text" });
+  const path = `${base}/fields/${files.id}/attachments`;
+  const upload = (
+    content: Buffer,
+    headers: Record<string, string> = {},
+    target = path,
+  ) =>
+    raw(
+      "POST",
+      target,
+      {
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": "file.bin",
+        ...headers,
+      },
+      content,
+    );
+  const data = Buffer.from("data");
+  const rejected: Record<string, string>[] = [
+    { "X-File-Name": "" },
+    { "X-File-Name": "%ZZ" },
+    { "X-File-Name": encodeURIComponent("../outside") },
+    { "X-File-Name": encodeURIComponent("a\\file") },
+    { "X-File-Name": encodeURIComponent("bad\nname") },
+    { "X-File-Name": "." },
+    { "X-File-Name": ".." },
+    { "X-File-Name": "a".repeat(256) },
+    { "X-File-Name": "%20" },
+    { "X-File-Type": "invalid" },
+    { "X-File-Name": "", "X-File-Type": "invalid" },
+    { "Content-Type": "text/plain" },
+    { "Content-Type": "application/octet-stream; charset=x" },
+  ];
+  for (const headers of rejected) await upload(data, headers);
+  await upload(data, {}, `${base}/fields/${text.id}/attachments`);
+  await upload(data, {}, `/inventories/unknown/fields/${files.id}/attachments`);
+  const stored: { id: string }[] = [];
+  for (const kind of ["png", "jpeg", "gif", "webp"])
+    stored.push(
+      await upload(
+        await readFile(join(backend, `test/fixtures/preview/image.${kind}`)),
+        {
+          "X-File-Name": encodeURIComponent(`Bild ä "${kind}".${kind}`),
+          "X-File-Type": `image/${kind}`,
+        },
+      ),
+    );
+  const documents = [];
+  for (const content of [
+    '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
+    "%PDF-1.7 document",
+    "",
+  ])
+    documents.push(
+      await upload(Buffer.from(content), { "X-File-Name": "doc.txt" }),
+    );
+  for (const file of [...stored, ...documents]) {
+    await raw("GET", `${path}/${file.id}`, {});
+    await raw("GET", `${path}/${file.id}/preview`, {});
+    await raw("HEAD", `${path}/${file.id}/preview`, {});
+    await raw("GET", `${path}/${file.id}/download`, {});
+    await raw("HEAD", `${path}/${file.id}/download`, {});
+  }
+  await raw("GET", `${path}/unknown/preview`, {});
+  await raw(
+    "GET",
+    `${base}/fields/${text.id}/attachments/${stored[0]!.id}/preview`,
+    {},
+  );
+  const row = await call("POST", `${base}/items`, {
+    values: [{ field_id: files.id, value: [stored[0]!.id, stored[1]!.id] }],
+  });
+  await call("DELETE", `${path}/${stored[0]!.id}`);
+  await call("DELETE", `${path}/${documents[0]!.id}`);
+  await call("DELETE", `${path}/${documents[0]!.id}`);
+  await raw("GET", `${path}/${documents[0]!.id}/preview`, {});
+  await call("PATCH", `${base}/items/${row.id}`, {
+    expected_revision: 1,
+    values: [{ field_id: files.id, value: [stored[1]!.id] }],
+  });
+  await raw("GET", `${path}/${stored[0]!.id}/download`, {});
+  await call("GET", `${base}/items/${row.id}`);
+}
+
 async function deletionScenario(call: Call) {
   const inventory = await call("POST", "/inventories", { name: "Deletions" });
   const base = `/inventories/${inventory.id}`;
@@ -1826,7 +2090,7 @@ async function deletionScenario(call: Call) {
 }
 
 test.skipIf(!python)(
-  "configuration, editor, template, item, table, view and deletion writes match TypeScript",
+  "configuration, editor, template, item, table, view, attachment and deletion writes match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-config-"));
     const children: ChildProcess[] = [];
@@ -1846,15 +2110,16 @@ test.skipIf(!python)(
         itemScenario,
         tableScenario,
         viewScenario,
+        attachmentScenario,
         deletionScenario,
       ]) {
-        await scenario(ts.call);
-        await scenario(py.call);
+        await scenario(ts.call, ts.raw);
+        await scenario(py.call, py.raw);
       }
       // Guard against both backends failing the scenario in the same way.
       expect(
         new Set(ts.log.map((entry) => (entry as { status: number }).status)),
-      ).toEqual(new Set([200, 201, 204, 404, 409, 422]));
+      ).toEqual(new Set([200, 201, 204, 404, 409, 415, 422]));
       expect(py.log).toEqual(ts.log);
     } finally {
       await Promise.all(children.map(stopChild));

@@ -1,7 +1,10 @@
 """HTTP entry point and loopback request checks for the Local profile."""
 
+import asyncio
+import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from secrets import compare_digest
 from uuid import uuid4
@@ -10,10 +13,15 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from .attachments import ManagedOriginals
 from .contract import ApiResponse, error_response, install_error_handlers
 from .routes import local_routes
 from .sqlite import SqliteStore
 
+# Storage relocation coordinates its own cleanup.
+CLEANUP_EXEMPT = re.compile(r"/api/storage-locations(?:/|\Z)", re.I)
+MAINTENANCE_INTERVAL = 60
+logger = logging.getLogger(__name__)
 VIEW_PATHS = re.compile(r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences)(?:/|\Z)", re.I)
 
 
@@ -24,11 +32,43 @@ def create_app(
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
     generation = str(uuid4())
+    store = SqliteStore(root / "data" / "inventory.db")
+    originals = ManagedOriginals(root / "data" / "attachments", store)
+    cleanups: set[asyncio.Future] = set()
+
+    def clean(sweep: bool) -> None:
+        try:
+            originals.cleanup(sweep=sweep)
+        except Exception:
+            logger.exception("Attachment cleanup will be retried")
+
+    def schedule_cleanup() -> None:
+        """Remove originals of committed deletions without delaying the response."""
+        future = asyncio.get_running_loop().run_in_executor(None, clean, False)
+        cleanups.add(future)
+        future.add_done_callback(cleanups.discard)
+
+    async def maintain() -> None:
+        while True:
+            await asyncio.sleep(MAINTENANCE_INTERVAL)
+            await asyncio.to_thread(clean, True)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # Retry removals left over from a previous run before serving requests.
+        await asyncio.to_thread(clean, True)
+        maintenance = asyncio.create_task(maintain())
+        try:
+            yield
+        finally:
+            maintenance.cancel()
+            await asyncio.gather(maintenance, *cleanups, return_exceptions=True)
+
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None,
-        default_response_class=ApiResponse, redirect_slashes=False,
+        default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
-    app.include_router(local_routes(root, SqliteStore(root / "data" / "inventory.db")))
+    app.include_router(local_routes(root, store, originals))
     install_error_handlers(app)
 
     @app.middleware("http")
@@ -70,6 +110,13 @@ def create_app(
                 )
         response = await call_next(request)
         response.headers["X-Inventory-Generation"] = generation
+        if (
+            request.method not in {"GET", "HEAD", "OPTIONS"} and request.scope["path"].startswith("/api/")
+            and not CLEANUP_EXEMPT.match(request.scope["path"])
+        ):
+            # Deletions, cascades and row saves may have released originals; the
+            # pass also runs after failures, as Express does on every finished response.
+            schedule_cleanup()
         if VIEW_PATHS.match(request.scope["path"]) and not getattr(request.state, "body_rejected", False):
             # Express sets this before routing, so every API response on these paths
             # carries it, except body parser failures that occur earlier.

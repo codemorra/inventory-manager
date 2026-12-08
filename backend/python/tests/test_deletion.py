@@ -78,7 +78,9 @@ class DeletionTest(unittest.TestCase):
         self.ok("DELETE", f"{self.base}/fields/{self.files['id']}", None, 204)
         self.assertEqual(set(self.rows(
             "SELECT id, filename, byte_size, sha256, deleted_at IS NOT NULL, storage_purged FROM inventory_attachments"
-        )), {(staged["id"], "", 0, None, 1, 0), (claimed["id"], "", 0, None, 1, 0)})
+        )), {(staged["id"], "", 0, None, 1, 1), (claimed["id"], "", 0, None, 1, 1)})
+        # The cleanup scheduled after the committed deletion removed both originals.
+        self.assertEqual(list((self.root / "data" / "attachments").iterdir()), [])
         item = self.ok("GET", f"{self.items}/{affected['id']}")
         self.assertEqual((item["revision"], item["values"], "attachments" in item), (3, [], False))
         self.assertEqual(self.rows(

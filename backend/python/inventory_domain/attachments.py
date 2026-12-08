@@ -2,20 +2,23 @@
 
 import re
 
-from .errors import DomainError
+from .errors import DomainError, InputError, Issue
 from .identity import timestamp
 from .inventories import require_inventory
 from .ports import Transaction
 from .records import Attachment, Field
+from .validation import JS_TRIM_EDGES
 
 
 MEDIA_TYPE = r"[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+"
+# Zod reports the pattern in its JavaScript notation.
+MEDIA_TYPE_MESSAGE = "Invalid string: must match pattern /^[a-zA-Z0-9!#$&^_.+-]+\\/[a-zA-Z0-9!#$&^_.+-]+$/"
 
 
 def valid_filename(filename: str) -> bool:
     """Check that the metadata is suitable for display and download headers."""
     return (
-        0 < len(filename) <= 255 and bool(filename.strip()) and filename not in {".", ".."}
+        0 < len(filename) <= 255 and bool(JS_TRIM_EDGES.sub("", filename)) and filename not in {".", ".."}
         and not any(ch in "/\\" or ord(ch) < 32 or ord(ch) == 127 for ch in filename)
     )
 
@@ -23,6 +26,24 @@ def valid_filename(filename: str) -> bool:
 def valid_media_type(media_type: str) -> bool:
     """Accept a plain ``type/subtype`` without parameters."""
     return re.fullmatch(MEDIA_TYPE, media_type) is not None
+
+
+def parse_attachment_metadata(filename: str, media_type: str) -> tuple[str, str]:
+    """Check upload metadata like ``attachmentMetadataSchema``, reporting every issue.
+
+    Raises:
+        InputError: An empty or unsafe filename, or a media type that is not ``type/subtype``.
+    """
+    issues = []
+    if not filename:
+        issues.append(Issue(("filename",), "too_small", "Too small: expected string to have >=1 characters"))
+    if not valid_filename(filename):
+        issues.append(Issue(("filename",), "value_error", "Invalid filename."))
+    if not valid_media_type(media_type):
+        issues.append(Issue(("media_type",), "invalid_format", MEDIA_TYPE_MESSAGE))
+    if issues:
+        raise InputError(issues)
+    return filename, media_type
 
 
 def require_attachment_field(tx: Transaction, inventory_id: str, field_id: str) -> Field:
@@ -75,5 +96,7 @@ def discard_attachment(tx: Transaction, inventory_id: str, field_id: str, attach
     """
     attachment = get_attachment(tx, inventory_id, field_id, attachment_id)
     if attachment.item_id is not None:
-        raise DomainError("attachment_already_attached", "The attachment is already attached.")
+        raise DomainError(
+            "attachment_already_attached", "Saved attachments must be removed by editing their item."
+        )
     tx.attachments.remove([attachment_id], timestamp())

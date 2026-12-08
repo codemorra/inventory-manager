@@ -1,24 +1,20 @@
-"""Upload, metadata, download and discard of managed originals."""
+"""Upload, metadata, download, preview and discard of managed originals."""
 
-import asyncio
-import hashlib
-import os
 import re
-from pathlib import Path
-from urllib.parse import quote, unquote
+from collections.abc import Iterator
+from typing import BinaryIO
+from urllib.parse import unquote
 
 from fastapi import Request
 from fastapi.responses import Response, StreamingResponse
 
 from inventory_domain.attachments import (
-    discard_attachment, get_attachment, require_attachment_field, stage_attachment,
-    valid_filename, valid_media_type,
+    discard_attachment, get_attachment, parse_attachment_metadata, valid_filename,
 )
 from inventory_domain.errors import DomainError, InputError, Issue
-from inventory_domain.identity import new_id
 
-from ..attachments import blob_path, open_blob
-from ..contract import ApiRouter
+from ..attachments import ManagedOriginals
+from ..contract import ApiRouter, content_disposition
 from ..sqlite import SqliteStore
 from .responses import attachment_response
 
@@ -26,7 +22,20 @@ from .responses import attachment_response
 ROUTE = "/inventories/{inventory_id}/fields/{field_id}/attachments"
 
 
-def attachment_routes(originals: Path, store: SqliteStore) -> ApiRouter:
+def file_response(request: Request, source: BinaryIO, headers: dict[str, str], media_type: str) -> Response:
+    """Stream an opened original; the file is closed when the body ends or the client leaves."""
+    if request.method == "HEAD":
+        source.close()
+        return Response(headers=headers, media_type=media_type)
+
+    def chunks() -> Iterator[bytes]:
+        with source:
+            yield from iter(lambda: source.read(64 * 1024), b"")
+
+    return StreamingResponse(chunks(), headers=headers, media_type=media_type)
+
+
+def attachment_routes(originals: ManagedOriginals, store: SqliteStore) -> ApiRouter:
     router = ApiRouter()
 
     @router.post(ROUTE, status_code=201)
@@ -40,37 +49,10 @@ def attachment_routes(originals: Path, store: SqliteStore) -> ApiRouter:
             filename = unquote(filename_header, errors="strict")
         except ValueError as error:
             raise InputError([Issue(("filename",), "value_error", "Filename must be URI-encoded UTF-8.")]) from error
-        if not valid_filename(filename):
-            raise InputError([Issue(("filename",), "value_error", "Invalid filename.")])
-        media_type = request.headers.get("x-file-type", "application/octet-stream")
-        if not valid_media_type(media_type):
-            raise InputError([Issue(("media_type",), "invalid_format", "Invalid media type.")])
-        with store.transaction() as tx:
-            require_attachment_field(tx, inventory_id, field_id)
-        originals.mkdir(exist_ok=True, mode=0o700)
-        file_id = new_id()
-        destination = blob_path(originals, file_id)
-        staging = destination.with_suffix(".upload")
-        digest, size = hashlib.sha256(), 0
-        try:
-            fd = os.open(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
-            with os.fdopen(fd, "wb") as file:
-                async for chunk in request.stream():
-                    # Keep file I/O and hashing outside the write transaction.
-                    await asyncio.to_thread(file.write, chunk)
-                    size += len(chunk)
-                    digest.update(chunk)
-                await asyncio.to_thread(file.flush)
-                await asyncio.to_thread(os.fsync, file.fileno())
-            staging.rename(destination)
-            with store.transaction(write=True) as tx:
-                staged = stage_attachment(
-                    tx, inventory_id, field_id, file_id, filename, media_type, size, digest.hexdigest()
-                )
-        except BaseException:
-            staging.unlink(missing_ok=True)
-            destination.unlink(missing_ok=True)
-            raise
+        filename, media_type = parse_attachment_metadata(
+            filename, request.headers.get("x-file-type", "application/octet-stream")
+        )
+        staged = await originals.upload(inventory_id, field_id, filename, media_type, request.stream())
         return attachment_response(staged)
 
     @router.get(ROUTE + "/{file_id}")
@@ -78,38 +60,32 @@ def attachment_routes(originals: Path, store: SqliteStore) -> ApiRouter:
         with store.transaction() as tx:
             return attachment_response(get_attachment(tx, inventory_id, field_id, file_id))
 
-    @router.api_route(ROUTE + "/{file_id}/download", methods=["GET", "HEAD"])
+    @router.get(ROUTE + "/{file_id}/download")
     def download(inventory_id: str, field_id: str, file_id: str, request: Request) -> Response:
-        missing = DomainError("inventory_attachment_not_found", "Attachment content not found.")
-        with store.transaction() as tx:
-            metadata = get_attachment(tx, inventory_id, field_id, file_id)
-            if not valid_filename(metadata.filename):
-                raise missing
-            try:
-                source = open_blob(originals, file_id, metadata.byte_size)
-            except (OSError, ValueError) as error:
-                raise missing from error
-        name = metadata.filename
-        fallback = name.encode("latin-1", errors="replace").decode("latin-1")
-        fallback = fallback.replace('\\', '\\\\').replace('"', '\\"')
-        disposition = f'attachment; filename="{fallback}"'
-        if not name.isascii():
-            disposition += f"; filename*=UTF-8''{quote(name, safe='')}"
+        metadata, source = originals.open(inventory_id, field_id, file_id)
+        if not valid_filename(metadata.filename):
+            source.close()
+            raise DomainError("inventory_attachment_not_found", "Attachment content not found.")
         headers = {
-            "content-disposition": disposition,
+            "content-disposition": content_disposition("attachment", metadata.filename),
             "content-length": str(metadata.byte_size),
             "cache-control": "no-store",
             "x-content-type-options": "nosniff",
         }
-        if request.method == "HEAD":
-            source.close()
-            return Response(headers=headers, media_type="application/octet-stream")
+        return file_response(request, source, headers, "application/octet-stream")
 
-        def chunks():
-            with source:
-                yield from iter(lambda: source.read(64 * 1024), b"")
-
-        return StreamingResponse(chunks(), headers=headers, media_type="application/octet-stream")
+    # Only signature-checked raster originals may be displayed as images.
+    @router.get(ROUTE + "/{file_id}/preview")
+    def preview(inventory_id: str, field_id: str, file_id: str, request: Request) -> Response:
+        metadata, media_type, source = originals.preview(inventory_id, field_id, file_id)
+        headers = {
+            "content-length": str(metadata.byte_size),
+            "content-disposition": 'inline; filename="preview"',
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "default-src 'none'; sandbox",
+        }
+        return file_response(request, source, headers, media_type)
 
     @router.delete(ROUTE + "/{file_id}", status_code=204)
     def discard(inventory_id: str, field_id: str, file_id: str) -> Response:
