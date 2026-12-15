@@ -42,8 +42,10 @@ class SqliteStore:
     """Open SQLAlchemy Core connections against a prepared SQLite database."""
 
     def __init__(self, path: Path, *, read_only: bool = False):
+        # Connections are not pooled, so a storage relocation switches ``path`` between transactions.
+        self.path = path
         self.engine = create_engine(
-            "sqlite://", creator=lambda: connect(path, read_only=read_only), poolclass=NullPool
+            "sqlite://", creator=lambda: connect(self.path, read_only=read_only), poolclass=NullPool
         )
 
     @contextmanager

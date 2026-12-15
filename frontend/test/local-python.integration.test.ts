@@ -2,7 +2,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3357,6 +3357,227 @@ test.skipIf(!python)(
           ).rejects.toMatchObject({ code: "ENOENT" });
           await stopChild(children.pop()!);
         }
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+/** Exercise preference writes, storage plans and a live move with its way back. */
+async function settingsScenario(call: Call, root: string) {
+  await call("GET", "/application-settings");
+  for (const body of [
+    {},
+    { expected_revision: 0, preferences: {} },
+    { expected_revision: 0, preferences: { accent: "brand", extra: 1 } },
+    { expected_revision: "0", preferences: { theme: "dark" } },
+    { expected_revision: 4, preferences: { theme: "dark" } },
+    { expected_revision: 0, preferences: { theme: "dark", accent: "blue" } },
+    { expected_revision: 1, preferences: { language: "de" } },
+  ])
+    await call("PATCH", "/application-settings", body);
+  await call("GET", "/storage-locations");
+  const moved = `${root}-moved`;
+  const occupied = `${root}-occupied`;
+  await mkdir(occupied);
+  await writeFile(join(occupied, "keep.txt"), "Keep");
+  const target = {
+    expected_revision: 2,
+    dataDirectory: `${moved}/data`,
+    backupsDirectory: `${moved}/backups`,
+  };
+  for (const change of [
+    { dataDirectory: "relative", backupsDirectory: "" },
+    { dataDirectory: root },
+    { backupsDirectory: occupied },
+    { backupsDirectory: `${moved}/data/backups` },
+    { expected_revision: 9 },
+    { extra: true },
+  ])
+    await call("PUT", "/storage-locations", { ...target, ...change });
+  await call("DELETE", "/storage-locations", { expected_revision: 9 });
+  await call("DELETE", "/storage-locations", {});
+  await call("DELETE", "/storage-locations", { expected_revision: 2 });
+  await call("PUT", "/storage-locations", { ...target, expected_revision: 3 });
+  await call("PUT", "/storage-locations", { ...target, expected_revision: 3 });
+  await call("POST", "/inventories", { name: "Moved" });
+  await call("GET", "/inventories");
+  await call("POST", "/backups");
+  await call("GET", "/backups");
+  // Planning, activation and the source cleanup each advanced the revision.
+  await call("PUT", "/storage-locations", {
+    expected_revision: 6,
+    dataDirectory: `${root}/data`,
+    backupsDirectory: `${root}/backups`,
+  });
+  await call("GET", "/inventories");
+  await call("GET", "/application-settings");
+}
+
+test.skipIf(!python)(
+  "settings and live storage moves match TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-settings-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const roots = [join(work, "ts"), join(work, "python")] as const;
+      const origins = await Promise.all([
+        startTsBackend(roots[0], children),
+        startPythonBackend(roots[1], tokenFile, children),
+      ]);
+      const [ts, py] = origins.map((origin) => recorder(origin, apiToken));
+      await settingsScenario(ts.call, roots[0]);
+      await settingsScenario(py.call, roots[1]);
+      const paths = (log: unknown[], root: string) =>
+        JSON.parse(JSON.stringify(log).replaceAll(root, "<root>")) as unknown[];
+      expect(
+        new Set(ts.log.map((entry) => (entry as { status: number }).status)),
+      ).toEqual(new Set([200, 201, 409, 422]));
+      expect(paths(py.log, roots[1])).toEqual(paths(ts.log, roots[0]));
+      await Promise.all(children.splice(0).map(stopChild));
+      const settings = async (root: string) =>
+        (
+          await readFile(join(root, "config", "settings.json"), "utf8")
+        ).replaceAll(root, "<root>");
+      expect(await settings(roots[1])).toBe(await settings(roots[0]));
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+const tsInterruptedMove = `
+import { cp, readFile, rename, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { loadConfig } from "./src/config.ts";
+import { openDatabase } from "./src/db/connection.ts";
+import { createServices } from "./src/services.ts";
+import { initializeStorage } from "./src/storage.ts";
+import { createStorageLocationService } from "./src/storage-relocation.ts";
+const config = loadConfig({ INVENTORY_DATA_DIR: process.env.INVENTORY_DATA_DIR });
+await initializeStorage(config);
+const connection = openDatabase(config.databasePath);
+createServices(connection.db).inventories.create({ name: "Moved" });
+connection.close();
+await createStorageLocationService(config).schedule({
+  expected_revision: 0,
+  dataDirectory: join(process.env.TARGET, "data"),
+  backupsDirectory: join(process.env.TARGET, "backups"),
+});
+// The state of a move interrupted after publishing the data copy and retiring its source.
+const move = JSON.parse(await readFile(config.settingsPath, "utf8")).storage.relocation;
+await cp(move.source.dataDirectory, move.target.dataDirectory, { recursive: true });
+for (const path of [move.source.dataDirectory, move.target.dataDirectory])
+  await writeFile(join(path, ".inventory-manager-move.json"), JSON.stringify({ id: move.id }));
+await rename(move.source.dataDirectory, move.source.dataDirectory + ".inventory-old-" + move.id);
+`;
+
+const pythonInterruptedMove = `
+import sys
+from contextlib import closing
+from pathlib import Path
+from inventory_domain.identity import new_id, timestamp
+from inventory_local.database import connect, load_migrations, prepare_database
+from inventory_local.paths import LocalPaths
+from inventory_local.relocation import StorageLocations, complete_storage_relocation
+from inventory_local.settings import Settings
+from inventory_local.storage import prepare_storage
+root, target = Path(sys.argv[1]), Path(sys.argv[2])
+base = LocalPaths.for_root(root)
+paths = prepare_storage(base)
+prepare_database(paths.database, load_migrations(Path("..") / "drizzle"))
+with closing(connect(paths.database)) as db:
+    db.execute("INSERT INTO inventories (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+               (new_id(), "Moved", timestamp(), timestamp()))
+StorageLocations(paths, Settings(paths.settings)).schedule({
+    "expected_revision": 0, "dataDirectory": str(target / "data"), "backupsDirectory": str(target / "backups"),
+})
+class Crash(BaseException):
+    pass
+def crash(step):
+    if step == "retired:dataDirectory":
+        raise Crash(step)
+try:
+    complete_storage_relocation(base, fault=crash)
+except Crash:
+    pass
+`;
+
+test.skipIf(!python)(
+  "each backend completes a storage move the other one interrupted",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-move-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      for (const writer of ["ts", "python"] as const) {
+        const root = join(work, writer);
+        const target = join(work, `${writer}-target`);
+        if (writer === "ts")
+          await run(
+            process.execPath,
+            ["--import", "tsx", "--input-type=module", "-e", tsInterruptedMove],
+            {
+              cwd: backend,
+              env: { ...process.env, INVENTORY_DATA_DIR: root, TARGET: target },
+            },
+          );
+        else
+          await run(python!, ["-c", pythonInterruptedMove, root, target], {
+            cwd: pythonDirectory,
+          });
+        const origin =
+          writer === "ts"
+            ? await startPythonBackend(root, tokenFile, children)
+            : await startTsBackend(root, children);
+        const state = (await (
+          await networkFetch(`${origin}/api/storage-locations`)
+        ).json()) as {
+          paths: { dataDirectory: string; backupsDirectory: string };
+          pending: unknown;
+          cleanupPending: boolean;
+          moveFailed: boolean;
+        };
+        expect([writer, state]).toMatchObject([
+          writer,
+          {
+            paths: {
+              dataDirectory: join(target, "data"),
+              backupsDirectory: join(target, "backups"),
+            },
+            pending: null,
+            cleanupPending: false,
+            moveFailed: false,
+          },
+        ]);
+        const names = (
+          (await (await networkFetch(`${origin}/api/inventories`)).json()) as {
+            name: string;
+          }[]
+        ).map((entry) => entry.name);
+        expect([writer, names]).toEqual([writer, ["Moved"]]);
+        const settings = JSON.parse(
+          await readFile(join(root, "config", "settings.json"), "utf8"),
+        ) as { storage: Record<string, unknown> };
+        expect(settings.storage).toEqual({
+          dataDirectory: join(target, "data"),
+          backupsDirectory: join(target, "backups"),
+          moveFailed: false,
+        });
+        await expect(
+          readFile(join(root, "data", "inventory.db")),
+        ).rejects.toMatchObject({ code: "ENOENT" });
+        await stopChild(children.pop()!);
+      }
     } finally {
       await Promise.all(children.map(stopChild));
       await rm(work, { recursive: true, force: true });

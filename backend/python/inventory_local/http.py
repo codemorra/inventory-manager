@@ -20,6 +20,7 @@ from .database import Migration
 from .exports import Exports
 from .imports import Imports
 from .paths import LocalPaths
+from .relocation import StorageLocations
 from .restores import Restores
 from .routes import local_routes
 from .runtime import RequestBarrier, Runtime, StorageOperations
@@ -33,20 +34,26 @@ MAINTENANCE_INTERVAL = 60
 logger = logging.getLogger(__name__)
 NO_STORE_PATHS = re.compile(
     r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences|inventory-table-imports"
-    r"|backups|backup-restores)(?:/|\Z)",
+    r"|backups|backup-restores|application-settings|storage-locations)(?:/|\Z)",
     re.I,
 )
 
 
 def create_app(
-    port: int, state: str, api_token: str | None, root: Path, migrations: tuple[Migration, ...],
-    frontend: Path | None = None,
+    port: int, state: str, api_token: str | None, paths: LocalPaths, base: LocalPaths,
+    migrations: tuple[Migration, ...], frontend: Path | None = None,
 ) -> FastAPI:
-    """Create the Local API for an already-bound loopback port and validated database."""
+    """Create the Local API for an already-bound loopback port and validated database.
+
+    Args:
+        paths: The prepared active locations, shared by every service and switched by a relocation.
+        base: The configured locations without stored directories.
+    """
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
-    paths = LocalPaths.for_root(root)
     runtime = Runtime()
+    settings = Settings(paths.settings)
+    locations = StorageLocations(paths, settings)
     store = SqliteStore(paths.database)
     originals = ManagedOriginals(paths.attachments, store)
     exports = Exports(store, originals, paths.temp)
@@ -54,9 +61,8 @@ def create_app(
     tables = TableImports(store)
     catalog = BackupCatalog(paths)
     restores = Restores(paths, catalog, migrations)
-    operations = StorageOperations(runtime, paths, migrations, restores, exports, imports, tables)
     automatic = AutomaticBackups(
-        paths, catalog, Settings(paths.config_directory / "settings.json"), runtime.attempt,
+        paths, catalog, settings, runtime.attempt,
         create=lambda identity: create_backup(paths, "automatic", (identity["id"], identity["created_at"])),
         on_error=lambda error: logger.error("Automatic backup work will be retried", exc_info=error),
     )
@@ -79,6 +85,17 @@ def create_app(
                 clean_files()
             except Exception:
                 logger.exception("Managed file cleanup will be retried")
+
+    def switch(active: LocalPaths) -> None:
+        """Point the database and originals at relocated storage; the other services share ``paths``."""
+        paths.assign(active)
+        store.path = active.database
+        originals.directory = active.attachments
+
+    operations = StorageOperations(
+        runtime, paths, migrations, restores, exports, imports, tables, base=base, locations=locations,
+        cleanup=maintain_files, switch=switch,
+    )
 
     async def maintain() -> None:
         while True:
@@ -108,7 +125,7 @@ def create_app(
         default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
     app.include_router(local_routes(
-        root, store, originals, exports, imports, tables, catalog, restores, operations, automatic,
+        store, originals, exports, imports, tables, catalog, restores, operations, automatic, settings, locations,
     ))
     install_error_handlers(app)
 

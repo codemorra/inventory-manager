@@ -10,8 +10,9 @@ import re
 from typing import Literal, NotRequired, TypedDict
 
 from .backups import UUID, InvalidDocument
+from .errors import InputError, Issue
 from .json_values import MAX_SAFE_INTEGER, JSONValue
-from .validation import Location, enum_value, integer_value, strict_object
+from .validation import Issues, Location, enum_value, integer_value, strict_object, type_issue
 
 BACKUP_FREQUENCIES = ("disabled", "daily", "weekly")
 PREFERENCE_CHOICES: dict[str, tuple[str, ...]] = {
@@ -45,8 +46,85 @@ class SettingsDocument(TypedDict):
     backups: NotRequired[BackupPolicy]
 
 
+class PreferencesUpdate(TypedDict):
+    expected_revision: int
+    preferences: dict[str, str]
+
+
+class StorageChange(TypedDict):
+    expected_revision: int
+    dataDirectory: str
+    backupsDirectory: str
+
+
 def default_backup_policy() -> BackupPolicy:
     return {"frequency": "disabled", "retention": 10}
+
+
+def default_preferences() -> dict[str, str]:
+    return {"language": "system", "theme": "system", "accent": "turquoise", "attachmentWarnings": "show"}
+
+
+def _revision_input(value: object, location: Location) -> int:
+    return integer_value(value, 0, MAX_SAFE_INTEGER, location, coerce=False)
+
+
+def _preferences(value: object, location: Location) -> dict[str, str]:
+    issues = Issues()
+    parsed = issues.check(lambda: strict_object(value, {
+        key: lambda entry, at, choices=choices: enum_value(entry, choices, at)
+        for key, choices in PREFERENCE_CHOICES.items()
+    }, location, optional=tuple(PREFERENCE_CHOICES)))
+    if not issues.aborted and not parsed:
+        issues.items.append(Issue(location, "value_error", "At least one preference is required."))
+    issues.raise_any(parsed)
+    return parsed  # type: ignore[return-value]
+
+
+def parse_preferences_update(body: object) -> PreferencesUpdate:
+    """Validate a revision-checked appearance change like ``settingsUpdateSchema``.
+
+    Raises:
+        InputError: Invalid or unknown members, or no preference at all.
+    """
+    return strict_object(body, {"expected_revision": _revision_input, "preferences": _preferences})
+
+
+def _directory_input(value: object, location: Location) -> str:
+    """Validate ``directorySchema``; its length and path checks all report, as in Zod."""
+    if not isinstance(value, str):
+        raise InputError([type_issue(location, "string", value)])
+    length = len(value.encode("utf-16-le")) // 2
+    issues = []
+    if length < 1:
+        issues.append(Issue(location, "too_small", "Too small: expected string to have >=1 characters"))
+    if length > 4096:
+        issues.append(Issue(location, "too_big", "Too big: expected string to have <=4096 characters"))
+    if not is_storage_directory(value):
+        issues.append(Issue(location, "value_error", "An absolute storage directory is required."))
+    if issues:
+        raise InputError(issues, value)
+    return value
+
+
+def parse_storage_change(body: object) -> StorageChange:
+    """Validate a revision-checked relocation request like the ``storage-relocation.ts`` input schema.
+
+    Raises:
+        InputError: Invalid or unknown members.
+    """
+    return strict_object(body, {
+        "expected_revision": _revision_input, "dataDirectory": _directory_input, "backupsDirectory": _directory_input,
+    })
+
+
+def parse_storage_cancel(body: object) -> int:
+    """Validate a relocation cancellation and return its expected revision.
+
+    Raises:
+        InputError: Invalid or unknown members.
+    """
+    return strict_object(body, {"expected_revision": _revision_input})["expected_revision"]
 
 
 def _policy(value: object, location: Location) -> BackupPolicy:
@@ -63,7 +141,7 @@ def parse_backup_policy_update(body: object) -> BackupPolicyUpdate:
         InputError: Invalid or unknown members.
     """
     return strict_object(body, {
-        "expected_revision": lambda value, at: integer_value(value, 0, MAX_SAFE_INTEGER, at, coerce=False),
+        "expected_revision": _revision_input,
         "policy": _policy,
     })
 
