@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import unittest
@@ -140,6 +141,31 @@ class LocalStartupTest(unittest.TestCase):
                         ],
                     )
                     self.assertIn("already in use", log)
+
+    @unittest.skipIf(os.name == "nt", "Windows must not share a listening port")
+    def test_a_fixed_port_can_be_rebound_right_after_a_stop_with_served_connections(self) -> None:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with TemporaryDirectory() as directory:
+            for attempt in (1, 2):
+                process = subprocess.Popen(
+                    [sys.executable, "-m", "inventory_local", "--data-root", directory, "--port", str(port),
+                     "--desktop-control"],
+                    cwd=BACKEND / "python", stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True,
+                )
+                # The server ends this kept-alive connection, which leaves its side in TIME_WAIT.
+                client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    self.assertEqual(json.loads(process.stdout.readline())["port"], port, attempt)
+                    client.request("GET", "/api/health")
+                    self.assertEqual(client.getresponse().read(), b'{"status":"ok"}')
+                finally:
+                    process.stdin.close()
+                    _, diagnostics = process.communicate(timeout=30)
+                    client.close()
+                self.assertEqual(process.returncode, 0, diagnostics)
 
     def test_wrong_schema_fails_before_readiness(self) -> None:
         with TemporaryDirectory() as directory:

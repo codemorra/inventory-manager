@@ -41,21 +41,62 @@ class PythonControl extends EventEmitter implements BackendProcess {
   }
 }
 
-/** Launch the frozen Local backend using inherited private process streams. */
+export interface PythonLaunch {
+  command: string;
+  args: string[];
+}
+
+/**
+ * Choose how the Local backend is started.
+ * @param input Whether the application is packaged, and where the packaged runtime or the repository is.
+ * @returns The frozen backend of the package, or `uv run` on the source tree during development.
+ */
+export function pythonLaunch(input: {
+  packaged: boolean;
+  platform: NodeJS.Platform;
+  runtimeDirectory: string;
+  repositoryRoot: string;
+  environment: NodeJS.ProcessEnv;
+}): PythonLaunch {
+  if (input.packaged)
+    return {
+      command: join(
+        input.runtimeDirectory,
+        "python",
+        input.platform === "win32" ? "inventory-local.exe" : "inventory-local",
+      ),
+      args: [],
+    };
+  // The built frontend is served by the backend like in a package; npm run dev:desktop builds it first.
+  return {
+    command: input.environment.INVENTORY_UV || "uv",
+    args: [
+      "run",
+      "--directory",
+      join(input.repositoryRoot, "backend/python"),
+      "--locked",
+      "--extra",
+      "local",
+      "python",
+      "-m",
+      "inventory_local",
+      "--frontend-dir",
+      join(input.repositoryRoot, "frontend/dist"),
+    ],
+  };
+}
+
+/** Launch the Local backend using inherited private process streams. */
 export function startPythonBackend(
-  runtimeDirectory: string,
+  launch: PythonLaunch,
   paths: DesktopPaths,
   environment: NodeJS.ProcessEnv,
   onUnexpectedExit: (error: Error) => void,
 ) {
-  const executable = join(
-    runtimeDirectory,
-    "python",
-    process.platform === "win32" ? "inventory-local.exe" : "inventory-local",
-  );
   const child = spawn(
-    executable,
+    launch.command,
     [
+      ...launch.args,
       "--data-root",
       paths.storageRoot,
       "--temp-dir",

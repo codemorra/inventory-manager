@@ -53,13 +53,14 @@ Keep these copies together with a record of the application version. A raw insta
 
 ## Environment variables
 
-Backend development, compiled start and migration commands read optional `backend/.env`, based on [the example](../backend/.env.example). Process environment variables take precedence. The Electron launcher reads process environment variables directly and does not load that file. Docker uses the environment defined in [compose.yaml](../compose.yaml) and [Dockerfile](../Dockerfile).
+The Python backend and the Electron launcher read process environment variables only. The reference TypeScript backend reads an optional `backend/.env`. Docker uses the environment defined in [compose.yaml](../compose.yaml) and [Dockerfile](../Dockerfile).
 
 | Variable                 | Purpose / default                                                                |
 | ------------------------ | -------------------------------------------------------------------------------- |
 | `INVENTORY_DATA_DIR`     | Absolute application root; defaults depend on the runtime above                  |
 | `INVENTORY_DB_PATH`      | Absolute SQLite path; normally `<data folder>/inventory.db`                      |
-| `INVENTORY_HOST`         | Backend bind address; `127.0.0.1` for standalone runs                            |
+| `INVENTORY_HOST`         | Backend bind address: `127.0.0.1`, or `0.0.0.0` inside the container             |
+| `INVENTORY_PUBLIC_PORT`  | Container only: host port the container publishes; browser host and origin       |
 | `INVENTORY_PORT`         | Backend port; `8000` for standalone runs                                         |
 | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`; default `INFO`                |
 | `INVENTORY_FRONTEND_DIR` | Optional absolute path to built frontend files; enables combined browser serving |

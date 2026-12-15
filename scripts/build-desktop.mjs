@@ -10,12 +10,9 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  nodeDistribution,
-  prepareBuildRuntime,
-} from "../desktop/scripts/build-runtime.mjs";
-import { npm } from "../desktop/scripts/prepare.mjs";
 import { verifyPackageFiles } from "../desktop/scripts/package-content.mjs";
+import { npm } from "./build-tools.mjs";
+import { prepareRuntime } from "./build-python-runtime.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
@@ -117,12 +114,16 @@ export async function publishDesktopBuild(source, destination) {
  * @throws {Error} When the platform, installation or build is unsupported or fails.
  */
 export async function buildDesktop(format) {
-  nodeDistribution(process.platform, process.arch);
+  if (
+    process.arch !== "x64" ||
+    (process.platform !== "linux" && process.platform !== "win32")
+  )
+    throw new Error("Desktop builds require x64 Linux or Windows.");
   if (Number(process.versions.node.split(".")[0]) < 24)
     throw new Error("Desktop builds require Node.js 24 or later.");
-  for (const prefix of [".", "backend", "frontend", "desktop"])
+  for (const prefix of [".", "frontend", "desktop"])
     await npm(["--prefix", prefix, "ci"]);
-  await prepareBuildRuntime();
+  await prepareRuntime();
   await prepareDesktopApp();
   const output = join(root, "build", format);
   const packageArguments = [
@@ -146,7 +147,7 @@ export async function buildDesktop(format) {
     unpacked,
     "resources/app-runtime",
   );
-  for (const name of ["backend", "frontend", "node", "icons"])
+  for (const name of ["python", "icons"])
     await verifyPackageFiles(
       join(root, "build/.work/runtime", name),
       join(resources, name),

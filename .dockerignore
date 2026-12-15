@@ -22,15 +22,19 @@
 !frontend/public/**
 
 !backend/
-!backend/package.json
-!backend/package-lock.json
-!backend/tsconfig.json
-!backend/scripts/
-!backend/scripts/copy-doc-assets.mjs
 !backend/src/
-!backend/src/**
+!backend/src/openapi.json
+!backend/src/docs-assets/
+!backend/src/docs-assets/**
 !backend/drizzle/
 !backend/drizzle/**
+!backend/python/
+!backend/python/pyproject.toml
+!backend/python/uv.lock
+!backend/python/inventory_domain/
+!backend/python/inventory_domain/**
+!backend/python/inventory_local/
+!backend/python/inventory_local/**
 
 # Exclude generated or sensitive files even inside an allowed source directory.
 **/.env
@@ -44,3 +48,5 @@
 **/*.db-*
 **/*.sqlite*
 **/*.log
+**/__pycache__
+**/*.pyc

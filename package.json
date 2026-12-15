@@ -6,12 +6,11 @@
     "node": ">=24"
   },
   "scripts": {
-    "dev:backend": "npm --prefix backend run dev",
+    "dev:backend": "uv run --directory backend/python --locked --extra local python -m inventory_local --data-root ../../InventoryData --port 8000",
     "dev:frontend": "npm --prefix frontend run dev",
     "dev:desktop": "npm --prefix desktop run dev",
     "build:desktop": "node scripts/build-desktop.mjs",
     "build:desktop:dir": "node scripts/build-desktop.mjs --dir",
-    "build:desktop:python-qualification": "node scripts/build-python-qualification.mjs",
     "typecheck": "npm --prefix frontend run typecheck && npm --prefix backend run typecheck && npm --prefix desktop run typecheck",
     "lint": "npm --prefix frontend run lint && npm --prefix backend run lint && npm --prefix desktop run lint",
     "test": "npm --prefix frontend run test && npm --prefix backend run test && npm --prefix desktop run test",

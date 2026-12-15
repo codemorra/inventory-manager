@@ -1,13 +1,15 @@
-name: Qualify the Python Local desktop package
+name: Package the desktop application
 
 on:
   pull_request:
     branches: [dev]
     paths:
-      - ".github/workflows/qualify-python-desktop.yml"
+      - ".github/workflows/package-desktop.yml"
       - "assets/**"
       - "backend/drizzle/**"
       - "backend/python/**"
+      - "backend/src/openapi.json"
+      - "backend/src/docs-assets/**"
       - "backend/test/fixtures/compatibility-1.1.0/**"
       - "desktop/**"
       - "frontend/**"
@@ -19,7 +21,7 @@ permissions:
 
 jobs:
   package:
-    name: Python Local package (${{ matrix.platform }})
+    name: Desktop package (${{ matrix.platform }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -30,14 +32,14 @@ jobs:
             runner: ubuntu-24.04
             uv-archive: uv-x86_64-unknown-linux-gnu.tar.gz
             uv-sha256: bf65ac1a0af10f92c522d91ac096c7c0a39657647b155577e7836c2cbbb4526c
-            artifact: inventory-python-local-linux-amd64.tar.gz
+            artifact: inventory-manager-linux-amd64.tar.gz
           - platform: windows-amd64
             runner: windows-2025
             uv-archive: uv-x86_64-pc-windows-msvc.zip
             uv-sha256: 297b3881fe1adfb922becc2c1613202abb41dc83ea5ff43d472aa087ca1f8683
-            artifact: inventory-python-local-windows-amd64.zip
+            artifact: inventory-manager-windows-amd64.zip
     env:
-      APP_PACKAGE: dist/python-qualification/inventory-manager-python-qualification
+      APP_PACKAGE: dist/onedir/inventory-manager
     steps:
       - name: Check out pull request
         uses: actions/checkout@v7
@@ -74,8 +76,8 @@ jobs:
           }
           $destination >> $env:GITHUB_PATH
 
-      - name: Build the native qualification package
-        run: npm run build:desktop:python-qualification
+      - name: Build the native desktop package
+        run: npm run build:desktop:dir
 
       - name: Check Linux glibc requirements
         if: runner.os == 'Linux'
@@ -85,7 +87,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          name=inventory-manager-python-qualification
+          name=inventory-manager
           executable="$(realpath -e "$APP_PACKAGE/$name")"
           smoke_dir="$(mktemp -d "$(realpath "$RUNNER_TEMP")/inventory-python-smoke.XXXXXX")"
           trap 'rm -rf -- "$smoke_dir"' EXIT
@@ -97,24 +99,24 @@ jobs:
           abi <abi/4.0>,
           include <tunables/global>
 
-          profile inventory-manager-qualification-smoke "$executable" flags=(unconfined) {
+          profile inventory-manager-smoke "$executable" flags=(unconfined) {
             userns,
           }
-          profile inventory-manager-qualification-smoke-replacement "$smoke_dir/inventory-frozen-qualification-*/replacement-package/$name" flags=(unconfined) {
+          profile inventory-manager-smoke-replacement "$smoke_dir/inventory-frozen-smoke-*/replacement-package/$name" flags=(unconfined) {
             userns,
           }
           EOF
           sudo apparmor_parser -a "$profile"
           trap 'sudo apparmor_parser -R "$profile"; rm -rf -- "$smoke_dir"' EXIT
-          TMPDIR="$smoke_dir" node desktop/scripts/smoke-python-qualification.mjs "$APP_PACKAGE"
+          TMPDIR="$smoke_dir" node desktop/scripts/smoke-frozen.mjs "$APP_PACKAGE"
 
       - name: Exercise the frozen backend and Electron on Windows
         if: runner.os == 'Windows'
-        run: node desktop/scripts/smoke-python-qualification.mjs
+        run: node desktop/scripts/smoke-frozen.mjs
 
       - name: Archive the Linux package with executable permissions
         if: runner.os == 'Linux'
-        run: tar -czf "${{ matrix.artifact }}" -C dist/python-qualification inventory-manager-python-qualification
+        run: tar -czf "${{ matrix.artifact }}" -C dist/onedir inventory-manager
 
       - name: Archive the Windows package
         if: runner.os == 'Windows'
@@ -124,6 +126,6 @@ jobs:
       - name: Upload the test package
         uses: actions/upload-artifact@v7
         with:
-          name: python-local-${{ matrix.platform }}
+          name: desktop-${{ matrix.platform }}
           path: ${{ matrix.artifact }}
           if-no-files-found: error

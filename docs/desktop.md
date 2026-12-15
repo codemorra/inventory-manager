@@ -1,10 +1,10 @@
 # Desktop setup
 
-Inventory Manager uses Electron for the window and a separate Node.js process for the backend. Desktop builds support Linux and Windows x64. Build on the operating system where the application will run.
+Inventory Manager uses Electron for the window and a separate Python process for the backend. Desktop builds support Linux and Windows x64. Build on the operating system where the application will run.
 
 ## Build locally
 
-Install Node.js 24 or later and npm. The build extracts the Node runtime with `tar` on Linux and PowerShell `Expand-Archive` on Windows. Internet access is required for dependencies and runtimes.
+Install Node.js 24 or later, npm and [uv](https://docs.astral.sh/uv/) 0.13.10 or later (`INVENTORY_UV` selects another uv binary). uv downloads the pinned CPython 3.14.10 the backend is frozen with. Internet access is required for dependencies and runtimes.
 
 From the repository root, choose one format:
 
@@ -16,7 +16,7 @@ npm run build:desktop
 npm run build:desktop:dir
 ```
 
-The commands install dependencies with `npm ci`, download and verify a pinned official Node.js runtime, build the application and check the packaged runtime files. Existing project `node_modules` directories are replaced.
+The commands install dependencies with `npm ci`, freeze the Python backend with the locked dependencies, build the application and check the packaged runtime files. Existing project `node_modules` directories are replaced.
 
 | Format              | Output                                                        | Start                                 |
 | ------------------- | ------------------------------------------------------------- | ------------------------------------- |
@@ -25,7 +25,7 @@ The commands install dependencies with `npm ci`, download and verify a pinned of
 | Linux directory     | `dist/onedir/inventory-manager/`                              | Run `inventory-manager` inside it     |
 | Windows directory   | `dist/onedir/inventory-manager/`                              | Run `Inventory Manager.exe` inside it |
 
-Keep directory builds together with all their files. They generally start faster because the runtime files are already unpacked. The Windows single-file EXE extracts its contents on launch; Linux AppImages normally mount theirs, with extraction available as a fallback. Both formats include their runtime and need no separate Node.js installation to run. Finished builds stay in `dist/`; intermediate files stay in `build/`. Neither is committed or published by the project.
+Keep directory builds together with all their files. They generally start faster because the runtime files are already unpacked. The Windows single-file EXE extracts its contents on launch; Linux AppImages normally mount theirs, with extraction available as a fallback. Both formats include their runtime and need no separate Node.js or Python installation to run. Finished builds stay in `dist/`; intermediate files stay in `build/`. Neither is committed or published by the project.
 
 ### Platform notes
 
@@ -47,7 +47,7 @@ npm --prefix desktop ci
 npm run dev:desktop
 ```
 
-The launcher builds the application and prepares `.local/desktop-runtime/`, reusing unchanged backend dependencies. It starts its own backend on a free loopback port. Stop any development backend using the same storage first. The launcher reads process environment variables rather than `backend/.env`.
+The launcher builds the frontend and the desktop host and starts the backend from source with `uv run` (`uv` 0.13.10 or later on the `PATH`, or `INVENTORY_UV`). The backend listens on a free loopback port. Stop any development backend using the same storage first. The launcher reads process environment variables only.
 
 Only one desktop instance uses an application root; starting it again activates the existing window. Closing the last window shuts down the backend and exits. Unsaved changes require confirmation. External links open in your browser, downloads use a Save As dialog, and window size, position and maximized state are saved.
 
@@ -61,13 +61,13 @@ Database migrations run at startup and are not undone by replacing the applicati
 
 ## Build internals and checks
 
-Packaged resources live under `resources/app-runtime/`, including backend production dependencies, the built frontend, Linux window icon and an ordinary Node.js runtime. `npm --prefix desktop run prepare:build-runtime` prepares these in `build/.work/runtime/`, verifies the Node download's SHA-256 checksum and uses its Node/npm versions to install compatible backend dependencies. Packaging verifies the prepared runtime files, including dependency license files.
+Packaged resources live under `resources/app-runtime/`: the frozen Python backend in `python/`, which also serves the built frontend, and the Linux window icon. The build freezes it with PyInstaller from the locked dependencies into `build/.work/runtime/`; packaging verifies the prepared files.
 
 See the [development guide](development.md#desktop-smoke-tests) for unit checks, runtime smoke tests and packaged replacement tests using temporary data.
 
 On Ubuntu 24.04, AppArmor restricts unprivileged user namespaces. An unpacked
 Electron package or AppImage can fail at startup under that policy, even
-when the same package starts on other distributions. The qualification
+when the same package starts on other distributions. The package
 workflow temporarily allows user namespaces for the two test executables
 so Chromium can start its namespace sandbox.
 

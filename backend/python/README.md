@@ -1,9 +1,9 @@
-# Python Local qualification
+# Python Local backend
 
-The Local profile is a separate compatibility build. Pass a disposable copy
-of an application root or use an empty root. The root lock is shared with the
-TypeScript backend. The regular application entry points continue to use
-TypeScript.
+The Local profile is the backend of the desktop application, the local browser
+use and the local container. A data root written by 1.1.0 is upgraded in place
+after a verified backup (see below). The TypeScript backend of 1.1.0 stays in
+the repository only as the reference for the HTTP comparison.
 
 From `backend/python` with uv 0.13.10 or later:
 
@@ -112,7 +112,7 @@ grants CORS to no origin: the development server proxies `/api` to the backend
 (`frontend/vite.config.ts`, backend port from `INVENTORY_PORT`, default 8000) and
 presents its own origin as the backend's loopback origin, so the browser never
 calls the backend directly. Writes still need `X-Inventory-Local: 1`, which the
-qualification frontend sends.
+frontend always sends.
 
 Remaining deviations from the TypeScript backend:
 
@@ -319,10 +319,9 @@ INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
 
 The comparison also runs the published 1.1.0 contract checks
 (`backend/test/fixtures/compatibility-1.1.0/compare.ts`) completely against a
-fresh install with a development origin, including the HTTP restore, CORS and
-the exchange round trip. It compares fresh installs and every older Drizzle
+fresh install, including the HTTP restore and the exchange round trip. It compares fresh installs and every older Drizzle
 prefix with the TypeScript migration, frontend serving, both API modes, the
-documentation and development CORS, and checks that every operation of
+documentation, and checks that every operation of
 `backend/src/openapi.json` except the live update check reached both backends.
 Backups and restores are compared separately, including restores of each
 backend's backups by the other and recovery of a restore the other backend
@@ -332,12 +331,11 @@ completion of a storage move the other backend interrupted.
 
 ## Browser check
 
-To use the unchanged editor in a browser against this backend, build the
-qualification UI and serve it from the backend. From the repository root on
-Linux:
+To use the editor in a browser against this backend, build the frontend and serve
+it from the backend. From the repository root on Linux:
 
 ```sh
-VITE_API_BASE_URL=/api VITE_PYTHON_LOCAL_QUALIFICATION=true \
+VITE_API_BASE_URL=/api \
   npm --prefix frontend run build -- --outDir "$PWD/dist/python-ui" --emptyOutDir
 DATA_ROOT="$(mktemp -d)"
 cd backend/python
@@ -349,35 +347,35 @@ Open `http://127.0.0.1:47913/` in the browser. If startup reports `Address
 already in use`, choose another `--port`. Writes are accepted only from that
 exact origin, so use `127.0.0.1` rather than `localhost`. The data root stays
 in place after the backend stops; reuse it with the same `--data-root` to
-check persistence.
+check persistence. For development use `npm run dev:backend` and
+`npm run dev:frontend` from the repository root instead.
 
-## Desktop test package
+## Desktop package and container
 
 From the repository root on AMD64 Linux or Windows, build with Node.js 24 and
-uv 0.13.10 or later. Set `INVENTORY_QUALIFICATION_UV` to select a specific uv
-binary. The build obtains managed CPython 3.14.10 and installs the locked
-`local` extra and `package` group in its staging directory.
+uv 0.13.10 or later. Set `INVENTORY_UV` to select a specific uv binary. The
+build obtains managed CPython 3.14.10 and installs the locked `local` extra and
+`package` group in its staging directory.
 
 ```sh
-npm run build:desktop:python-qualification
-node desktop/scripts/smoke-python-qualification.mjs
+npm run build:desktop:dir
+node desktop/scripts/smoke-frozen.mjs
 ```
 
-Copy the entire output directory in
-`dist/python-qualification/inventory-manager-python-qualification`. The app
+The package is `dist/onedir/inventory-manager`; copy the entire directory. The app
 starts without installed development runtimes. The frozen CLI is
 `resources/app-runtime/python/inventory-local` (`inventory-local.exe` on
-Windows). Its `--data-root ABSOLUTE_PATH --prepare-example` command creates a
-fresh sample with automatic IDs from the bundled synthetic backup. Open the
-Electron application with `--data-root ABSOLUTE_PATH` to edit the sample.
-The bundled `backup.zip`, `inventory.zip` and `attachment.txt` are under
-`resources/app-runtime/python/_internal/inventory_local/example`.
+Windows). Its `--data-root ABSOLUTE_PATH --prepare-example BACKUP` test helper
+creates a fresh sample with automatic IDs from a reference backup such as
+`backend/test/fixtures/compatibility-1.1.0/backup.zip`; the smoke test uses it.
 
 The desktop parent and frozen backend communicate over inherited private
 streams. The frontend and API use the same bound loopback origin. CI builds
 AMD64 packages on Ubuntu 24.04 and Windows Server 2025 and verifies the Linux
 glibc ABI. The frozen backend uses glibc and `libz.so.1`, provided by
 `libc6` and `zlib1g` in the tested Debian Stable and Ubuntu LTS base images.
-SQLite is bundled with CPython. Manual acceptance covers Arch Linux and
-Windows 11. Debian and Ubuntu desktop testing follows in the later platform
-qualification.
+SQLite is bundled with CPython.
+
+The container image (`Dockerfile`, Debian 13 with the locked dependencies and
+`ca-certificates`) is exercised by `node scripts/smoke-docker.mjs`: fresh
+install, restart, loopback origin rules and the upgrade of a 1.1.0 volume.

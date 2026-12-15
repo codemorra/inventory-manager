@@ -36,7 +36,13 @@ async function run() {
     async function api(path, options = {}) {
       const response = await fetch(origin + "/api" + path, {
         ...options,
-        headers: { "Content-Type": "application/json", ...options.headers },
+        // Local writes need the backend's own origin and this header.
+        headers: {
+          "Content-Type": "application/json",
+          Origin: origin,
+          "X-Inventory-Local": "1",
+          ...options.headers,
+        },
         signal: AbortSignal.timeout(15000),
       });
       assert.equal(
@@ -231,7 +237,7 @@ async function run() {
         }),
       );
       console.log(
-        "PASS: real Electron renderer, isolated Node backend, single instance, native modules, downloads/previews, backup/restore, storage relocation and external-link handling",
+        "PASS: real Electron renderer, isolated Python backend, single instance, native modules, downloads/previews, backup/restore, storage relocation and external-link handling",
       );
     } else {
       const saved = JSON.parse(await readFile(report, "utf8"));
