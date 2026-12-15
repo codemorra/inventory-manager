@@ -1,0 +1,235 @@
+{
+  "format": "inventory-sync-vectors",
+  "contract": 1,
+  "description": "Canonical bytes (spec section 6). 'input' is JSON text parsed with JavaScript number semantics; 'bytes' is the canonical text whose UTF-8 encoding is hashed. Error cases name the stable error code of a strict message parser (section 6, last paragraph).",
+  "canonical": [
+    {
+      "name": "typed values and ordered attachments",
+      "input": "{\"url\":{\"url\":\"https://example.org\",\"label\":\"Öl\"},\"photos\":[\"b\",\"a\"],\"enabled\":false,\"amount\":0}",
+      "bytes": "{\"amount\":0,\"enabled\":false,\"photos\":[\"b\",\"a\"],\"url\":{\"label\":\"Öl\",\"url\":\"https://example.org\"}}",
+      "sha256": "88b06e0f96e3de2ff23462d4d7a30ed9f8dcd6171fa72a00d0b1942a8c40c608"
+    },
+    {
+      "name": "UTF-16 key order and unchanged combining mark",
+      "input": "{\"\\ue000\":1,\"\\ud83d\\ude00\":\"e\\u0301\"}",
+      "bytes": "{\"😀\":\"é\",\"\":1}",
+      "sha256": "e7504f5871c0fbfce34d4f4a6e74720d07d527c5060cd51dd173540779e08811"
+    },
+    {
+      "name": "integer-like member names sort as strings",
+      "input": "{\"b\":1,\"a\":2,\"aa\":3,\"A\":4,\"10\":5,\"9\":6}",
+      "bytes": "{\"10\":5,\"9\":6,\"A\":4,\"a\":2,\"aa\":3,\"b\":1}",
+      "sha256": "819c36d8f689e70fdbf86872853640914a51e71e2c35d1b998bb0f4e19b213ef"
+    },
+    {
+      "name": "whitespace removed and empty containers",
+      "input": "{ \"b\" : [ ] , \"a\" : { } }",
+      "bytes": "{\"a\":{},\"b\":[]}",
+      "sha256": "aeeba1e56a144077f89e26c930dad7cf933e9383cfb8e33ddff618233b29be76"
+    },
+    {
+      "name": "literals",
+      "input": "[true,false,null]",
+      "bytes": "[true,false,null]",
+      "sha256": "4d0f18de2133118249c26acc481838d4f6bb6bc1de882d99abbd19ae9397e8df"
+    },
+    {
+      "name": "negative zero and integral float",
+      "input": "[-0.0,1.0,12.5,9007199254740991]",
+      "bytes": "[0,1,12.5,9007199254740991]",
+      "sha256": "f992d28c9214adf92e73b1c286927d2a286bbb53914bf1cf8e0f02721833bcbb"
+    },
+    {
+      "name": "small finite number",
+      "input": "1e-7",
+      "bytes": "1e-7",
+      "sha256": "5b33e02f2c5103a05d32f6ba9cb058294452bfbf393967f68bb30c1bdcbbab22"
+    },
+    {
+      "name": "small number with fraction",
+      "input": "1.5e-7",
+      "bytes": "1.5e-7",
+      "sha256": "bbe54b73760f9025086de0202c3caa81352dc0260869890c9dca3cda39ba767f"
+    },
+    {
+      "name": "smallest plain decimal",
+      "input": "0.000001",
+      "bytes": "0.000001",
+      "sha256": "159fb29a827ad04b260aa6c8ab6d8637f8f2b38af5c4f3cb49d6a21205e040f8"
+    },
+    {
+      "name": "largest plain integer form",
+      "input": "1e20",
+      "bytes": "100000000000000000000",
+      "sha256": "c344e9487bfbd5c4e03c9fb90d62a5dde5e00b54d55c46e9f4a803aea162b80c"
+    },
+    {
+      "name": "exponent form from 1e21",
+      "input": "1E21",
+      "bytes": "1e+21",
+      "sha256": "241c4643fa70b1dcde1205b71be4e3bebb17e9f880c8e1a33d0ead6c27271d3c"
+    },
+    {
+      "name": "first unsafe integer",
+      "input": "9007199254740992",
+      "bytes": "9007199254740992",
+      "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+    },
+    {
+      "name": "unsafe integer rounds to the nearest double",
+      "input": "9007199254740993",
+      "bytes": "9007199254740992",
+      "sha256": "c681da39d7273a6a24c15c9cac3a75526ff2ecf8ba4ee60346a0c70c8163bdb2"
+    },
+    {
+      "name": "large integer literal",
+      "input": "123456789012345678901234567890",
+      "bytes": "1.2345678901234568e+29",
+      "sha256": "a2379507385d6bf639d8eb6afb3c4c1937b9f994691c57b1f2cc08a0ece3ab4a"
+    },
+    {
+      "name": "smallest subnormal",
+      "input": "5e-324",
+      "bytes": "5e-324",
+      "sha256": "c46e7ca1be4c8734f373a56530787288fa2058d73d07855e9247e949f811a42a"
+    },
+    {
+      "name": "shortest round-trip digits",
+      "input": "[0.1,-2.5,0.30000000000000004]",
+      "bytes": "[0.1,-2.5,0.30000000000000004]",
+      "sha256": "550d7946e39989789ebf0c01274833c3f1037b440fa9177c45d2c83ab97d6b79"
+    },
+    {
+      "name": "control characters and escapes",
+      "input": "\"\\u0000\\b\\t\\n\\f\\r\\u001F\\\"\\\\\\/\\u007f\"",
+      "bytes": "\"\\u0000\\b\\t\\n\\f\\r\\u001f\\\"\\\\/\"",
+      "sha256": "124ee92bf414108a3ae6460fd120dcaeade70f8406785aa7143f296326e79cf0"
+    },
+    {
+      "name": "escaped non-ASCII is written raw",
+      "input": "\"\\u00E9\\u20ac\"",
+      "bytes": "\"é€\"",
+      "sha256": "79193dd8f4f0994b1c0c0fad2229f4dc43951abebeb6f923745f5d01cfae5be4"
+    },
+    {
+      "name": "surrogate pair is written raw",
+      "input": "\"\\ud83d\\ude00\"",
+      "bytes": "\"😀\"",
+      "sha256": "7a0c50b92434b015545fe93ab723db2d4b2cdd14a441405624a9ce8be29f1d5a"
+    },
+    {
+      "name": "lone surrogates stay escaped in lowercase",
+      "input": "[\"a\\ud800b\",\"\\uDC00\"]",
+      "bytes": "[\"a\\ud800b\",\"\\udc00\"]",
+      "sha256": "8e62eb3a829a0898174dadee484671ebfcd024187fde71864c5a7ee4bbb5fcca"
+    },
+    {
+      "name": "64 nested containers",
+      "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "bytes": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "sha256": "b3ff3b51ce17ef2a2a68203329ff0e73738c07df874044149c283b28841a0035"
+    },
+    {
+      "name": "duplicate member name",
+      "input": "{\"a\":1,\"a\":2}",
+      "error": "duplicate-member"
+    },
+    {
+      "name": "NaN literal",
+      "input": "[NaN]",
+      "error": "non-standard-literal"
+    },
+    {
+      "name": "Infinity literal",
+      "input": "[-Infinity]",
+      "error": "non-standard-literal"
+    },
+    {
+      "name": "number beyond the double range",
+      "input": "1e400",
+      "error": "non-finite"
+    },
+    {
+      "name": "65 nested containers",
+      "input": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+      "error": "too-deep"
+    },
+    {
+      "name": "trailing comma",
+      "input": "{\"a\":1,}",
+      "error": "invalid-json"
+    }
+  ],
+  "equality": [
+    {
+      "name": "false versus zero",
+      "left": "false",
+      "right": "0",
+      "equal": false
+    },
+    {
+      "name": "integral double equals integer",
+      "left": "1.0",
+      "right": "1",
+      "equal": true
+    },
+    {
+      "name": "member order is irrelevant",
+      "left": "{\"a\":1,\"b\":2}",
+      "right": "{\"b\":2,\"a\":1}",
+      "equal": true
+    },
+    {
+      "name": "null versus empty string",
+      "left": "null",
+      "right": "\"\"",
+      "equal": false
+    },
+    {
+      "name": "empty string versus empty array",
+      "left": "\"\"",
+      "right": "[]",
+      "equal": false
+    },
+    {
+      "name": "combining mark versus precomposed letter",
+      "left": "\"e\\u0301\"",
+      "right": "\"\\u00e9\"",
+      "equal": false
+    },
+    {
+      "name": "multiselect ignores order",
+      "field_type": "multiselect",
+      "left": "[\"a\",\"b\"]",
+      "right": "[\"b\",\"a\"]",
+      "equal": true
+    },
+    {
+      "name": "multiselect keeps multiplicity",
+      "field_type": "multiselect",
+      "left": "[\"a\",\"a\"]",
+      "right": "[\"a\"]",
+      "equal": false
+    },
+    {
+      "name": "multiselect historical scalar",
+      "field_type": "multiselect",
+      "left": "\"a\"",
+      "right": "[\"a\"]",
+      "equal": false
+    },
+    {
+      "name": "attachment order is meaningful",
+      "field_type": "attachment",
+      "left": "[\"p\",\"q\"]",
+      "right": "[\"q\",\"p\"]",
+      "equal": false
+    },
+    {
+      "name": "untyped arrays keep order",
+      "left": "[\"a\",\"b\"]",
+      "right": "[\"b\",\"a\"]",
+      "equal": false
+    }
+  ]
+}
