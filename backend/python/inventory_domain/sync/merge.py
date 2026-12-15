@@ -9,10 +9,9 @@ no part; equality is canonical-byte equality (multiselect: multiset).
 
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from typing import Any, TypeGuard
 
-from ..json_values import JSONValue
 from .canonical import ContractError, canonical_text, values_equal
-from .projection import Document
 
 
 KIND_ORDER = ("group", "inventory", "field", "option", "template", "item", "attachment")
@@ -27,6 +26,8 @@ IMMUTABLE: dict[str, tuple[str, ...]] = {
 }
 OPTION_TYPES = ("select", "multiselect")
 
+# Documents are JSON objects whose members are checked at run time.
+type Document = dict[str, Any]
 type Path = tuple[str, ...]
 type Unit = tuple[str, Path]
 
@@ -44,14 +45,14 @@ class MergeResult:
     """The merged state (object ID to document) and the open cases, both in a deterministic order."""
 
     documents: dict[str, Document]
-    cases: list[dict[str, JSONValue]]
+    cases: list[dict[str, Any]]
 
 
 def _deleted(doc: Document | None) -> bool:
     return doc is not None and doc.get("deleted") is True
 
 
-def _live(doc: Document | None) -> bool:
+def _live(doc: Document | None) -> TypeGuard[Document]:
     return doc is not None and not _deleted(doc)
 
 
@@ -61,7 +62,7 @@ def _same(left: object, right: object, field_type: str | None = None) -> bool:
     return values_equal(left, right, field_type)
 
 
-def _cells(doc: Document | None) -> dict[str, JSONValue]:
+def _cells(doc: Document | None) -> dict[str, Any]:
     cells = doc.get("cells") if _live(doc) else None
     return cells if isinstance(cells, dict) else {}
 
@@ -107,7 +108,7 @@ class _Merge:
 
     # Case bookkeeping ---------------------------------------------------------------------------
 
-    def case(self, kind: str, key: str, **members: JSONValue) -> dict:
+    def case(self, kind: str, key: str, **members: Any) -> dict:
         entry = self.cases.setdefault((kind, key), {"kind": kind, **members, "withheld": []})
         return entry
 
@@ -225,6 +226,7 @@ class _Merge:
                 root = self.root(self.c, target)
                 self.case("deletion", root, root=self.ref(root), deleted_by="confirmed")
                 self.withhold(unit, ("deletion", root))
+        self.restorable()
         # Proposed deletions of objects the confirmed side changed or newly depends on.
         groups: dict[str, list[Unit]] = {}
         for i in self.ids:
@@ -257,6 +259,25 @@ class _Merge:
             self.cases[key]["confirmed"] = confirmed
             for unit in units:
                 self.withhold(unit, key)
+
+    def restorable(self) -> None:
+        """List what a confirmed deletion removed under each root, as the base held it, for a restore."""
+        for (kind, root), case in self.cases.items():
+            if kind != "deletion" or case.get("deleted_by") != "confirmed":
+                continue
+            subtree = {i for i in self.ids if self.concurrently_deleted(self.c, i) and self.root(self.c, i) == root}
+            deleted = [{"object": self.ref(i), "path": [], "base": self.b[i]} for i in subtree]
+            for i in self.ids:
+                c, b = self.c[i], self.b[i]
+                if not _live(c) or not _live(b):
+                    continue
+                if self.kinds[i] == "item":
+                    for field_id, value in _cells(b).items():
+                        if field_id in subtree and field_id not in _cells(c):
+                            deleted.append({"object": self.ref(i), "path": ["cells", field_id], "base": value})
+                if self.kinds[i] == "inventory" and b.get("group_id") in subtree and c.get("group_id") is None:
+                    deleted.append({"object": self.ref(i), "path": ["group_id"], "base": b["group_id"]})
+            case["deleted"] = deleted
 
     def apply(self) -> None:
         for i in self.ids:
@@ -392,8 +413,9 @@ class _Merge:
         cases = sorted(self.cases.values(), key=lambda case: (CASE_ORDER.index(case["kind"]), self._case_id(case)))
         for case in cases:
             case["withheld"].sort(key=lambda unit: (self._order(unit["object"]["id"]), unit["path"]))
-            if "confirmed" in case and isinstance(case["confirmed"], list):
-                case["confirmed"].sort(key=lambda unit: (self._order(unit["object"]["id"]), unit["path"]))
+            for key in ("confirmed", "deleted"):
+                if isinstance(case.get(key), list):
+                    case[key].sort(key=lambda unit: (self._order(unit["object"]["id"]), unit["path"]))
         documents = {i: self.merged[i] for i in self.ids if i in self.merged}
         return MergeResult(documents, cases)
 

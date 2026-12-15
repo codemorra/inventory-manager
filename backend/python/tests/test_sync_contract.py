@@ -9,7 +9,9 @@ from inventory_domain.records import Attachment, Field, Group, Inventory, Item, 
 from inventory_domain.sync.canonical import (
     ContractError, canonical_bytes, canonical_text, content_hash, parse_message, values_equal,
 )
+from inventory_domain.sync.cases import open_case, resolve
 from inventory_domain.sync.merge import merge
+from inventory_domain.sync.protocol import ERRORS, assemble_snapshot, check_cursor, classify_operation, negotiate
 from inventory_domain.sync.projection import (
     attachment_document, field_document, group_document, inventory_document, item_document,
     option_document, template_document, tombstone_document, valid_order_key,
@@ -152,6 +154,47 @@ class MergeVectorsTest(unittest.TestCase):
                 result = merge(base, confirmed, {})
                 self.assertEqual(result.cases, [])
                 self.assertEqual(canonical_text(result.documents), canonical_text(confirmed))
+
+
+class CaseVectorsTest(unittest.TestCase):
+    def test_open(self) -> None:
+        for case in vectors("cases.json")["open"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(canonical_text(open_case(case["found"], case["case_id"])), canonical_text(case["expected"]))
+
+    def test_resolutions(self) -> None:
+        for name in ("cases.json", "numbers.json"):
+            for case in vectors(name)["resolutions"]:
+                with self.subTest(case["name"]):
+                    documents = {doc["id"]: doc for doc in case["documents"]}
+                    result = resolve(case["case"], case["resolution"], documents)
+                    self.assertEqual(canonical_text(result), canonical_text(case["expected"]))
+
+
+class ProtocolVectorsTest(unittest.TestCase):
+    def test_decisions(self) -> None:
+        content = vectors("protocol.json")
+        groups = (
+            ("handshakes", lambda case: negotiate(case["client"], case["server"])),
+            ("cursors", lambda case: check_cursor(case["cursor"], case["feed"])),
+            ("snapshots", lambda case: assemble_snapshot(case["pages"])),
+            ("operations", lambda case: classify_operation(case["operation"], case["device"])),
+        )
+        for group, decide in groups:
+            for case in content[group]:
+                with self.subTest(f"{group}: {case['name']}"):
+                    self.assertEqual(canonical_text(decide(case)), canonical_text(case["expected"]))
+
+    def test_error_catalogue(self) -> None:
+        catalogue = {entry["code"]: entry["action"] for entry in vectors("protocol.json")["errors"]}
+        self.assertEqual(catalogue, ERRORS)
+        used = set()
+        for name in ("cases.json", "numbers.json", "protocol.json"):
+            for group in vectors(name).values():
+                for case in group if isinstance(group, list) else ():
+                    if isinstance(case.get("expected"), dict) and "error" in case["expected"]:
+                        used.add(case["expected"]["error"])
+        self.assertLessEqual(used, set(catalogue))
 
 
 if __name__ == "__main__":

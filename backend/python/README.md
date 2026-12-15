@@ -59,13 +59,13 @@ command-line option wins over its variable:
 
 ## Code layout
 
-| Package                                              | Responsibility                                                                                                                                                                    |
-| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                               |
-| `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge. Checked against `contracts/sync/vectors/`.                    |
-| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                              |
-| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                  |
-| `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control. |
+| Package                                              | Responsibility                                                                                                                                                                                    |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                                               |
+| `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge, open cases and protocol decisions. Checked against `contracts/sync/vectors/`. |
+| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                                              |
+| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
+| `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
 
 The API follows the TypeScript backend: JSON written like `JSON.stringify`
 (for example `1.0` becomes `1`), `express.json` body rules with a 1 MiB limit,

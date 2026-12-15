@@ -1,0 +1,1569 @@
+{
+  "format": "inventory-sync-vectors",
+  "contract": 1,
+  "description": "Protocol decisions (spec section 11) and the error catalogue (section 12).",
+  "handshakes": [
+    {
+      "name": "first connection",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": [],
+        "account_data": null
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "ok",
+        "contract": 1,
+        "capabilities": [],
+        "binding": "first-connection",
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      }
+    },
+    {
+      "name": "optional capability unknown to the client is compatible",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "ok",
+        "contract": 1,
+        "capabilities": [],
+        "binding": "bound",
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      }
+    },
+    {
+      "name": "common capability",
+      "client": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "ok",
+        "contract": 1,
+        "capabilities": ["files.resume"],
+        "binding": "bound",
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      }
+    },
+    {
+      "name": "highest common contract",
+      "client": {
+        "contracts": [1, 2],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "ok",
+        "contract": 1,
+        "capabilities": [],
+        "binding": "bound",
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      }
+    },
+    {
+      "name": "no common contract",
+      "client": {
+        "contracts": [2],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "unsupported-contract",
+        "contracts": [1]
+      }
+    },
+    {
+      "name": "unknown required capability",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["field-type.rating"],
+        "requires": ["field-type.rating"],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "client-update-required",
+        "missing": ["field-type.rating"]
+      }
+    },
+    {
+      "name": "client requires a capability the server lacks",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": ["files.resume", "x.new"],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "server-update-required",
+        "missing": ["x.new"]
+      }
+    },
+    {
+      "name": "server data has a newer generation",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 2
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "generation-changed",
+        "generation": 3
+      }
+    },
+    {
+      "name": "client knows a generation the server does not",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 4
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "unknown-generation",
+        "generation": 3
+      }
+    },
+    {
+      "name": "binding to other account data",
+      "client": {
+        "contracts": [1],
+        "capabilities": [],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000002",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "foreign-account-data"
+      }
+    },
+    {
+      "name": "invalid capability name",
+      "client": {
+        "contracts": [1],
+        "capabilities": ["Files Resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        }
+      },
+      "server": {
+        "contracts": [1],
+        "capabilities": ["files.resume"],
+        "requires": [],
+        "account_data": {
+          "id": "80000000-0000-4000-8000-000000000001",
+          "generation": 3
+        },
+        "limits": {
+          "max_batch_objects": 500,
+          "max_page_objects": 1000,
+          "max_message_bytes": 1048576
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    }
+  ],
+  "cursors": [
+    {
+      "name": "continue after a retained position",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "position": 110
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "ok",
+        "from": 111
+      }
+    },
+    {
+      "name": "cursor at the head",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "position": 120
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "ok",
+        "from": 121
+      }
+    },
+    {
+      "name": "cursor at the retention bound",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "position": 100
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "ok",
+        "from": 101
+      }
+    },
+    {
+      "name": "cursor older than the retention",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "position": 99
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "error",
+        "error": "cursor-expired"
+      }
+    },
+    {
+      "name": "cursor beyond the head",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "position": 121
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-cursor"
+      }
+    },
+    {
+      "name": "cursor of an older generation",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 2,
+        "position": 110
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "error",
+        "error": "generation-changed",
+        "generation": 3
+      }
+    },
+    {
+      "name": "cursor of other account data",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000002",
+        "generation": 3,
+        "position": 110
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "head": 120,
+        "retained_after": 100
+      },
+      "expected": {
+        "status": "error",
+        "error": "foreign-account-data"
+      }
+    },
+    {
+      "name": "empty feed",
+      "cursor": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 1,
+        "position": 0
+      },
+      "feed": {
+        "data_id": "80000000-0000-4000-8000-000000000001",
+        "generation": 1,
+        "head": 0,
+        "retained_after": 0
+      },
+      "expected": {
+        "status": "ok",
+        "from": 1
+      }
+    }
+  ],
+  "snapshots": [
+    {
+      "name": "complete snapshot",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "a",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "A"
+              }
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 3,
+          "last": true,
+          "cursor": "c120",
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "B"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "status": "complete",
+        "cursor": "c120",
+        "objects": {
+          "10000000-0000-4000-8000-000000000001": {
+            "kind": "inventory",
+            "id": "10000000-0000-4000-8000-000000000001",
+            "name": "Kabel",
+            "description": null,
+            "group_id": null
+          },
+          "20000000-0000-4000-8000-000000000001": {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": "Ort",
+            "field_type": "text",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0,
+            "order_key": "a"
+          },
+          "30000000-0000-4000-8000-000000000001": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "order_key": "a",
+            "cells": {
+              "20000000-0000-4000-8000-000000000001": "A"
+            }
+          },
+          "30000000-0000-4000-8000-000000000002": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000002",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "order_key": "b",
+            "cells": {
+              "20000000-0000-4000-8000-000000000001": "B"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "pages in any order and a repeated page",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 3,
+          "last": true,
+          "cursor": "c120",
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "B"
+              }
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "a",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "A"
+              }
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "status": "complete",
+        "cursor": "c120",
+        "objects": {
+          "10000000-0000-4000-8000-000000000001": {
+            "kind": "inventory",
+            "id": "10000000-0000-4000-8000-000000000001",
+            "name": "Kabel",
+            "description": null,
+            "group_id": null
+          },
+          "20000000-0000-4000-8000-000000000001": {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": "Ort",
+            "field_type": "text",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0,
+            "order_key": "a"
+          },
+          "30000000-0000-4000-8000-000000000001": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "order_key": "a",
+            "cells": {
+              "20000000-0000-4000-8000-000000000001": "A"
+            }
+          },
+          "30000000-0000-4000-8000-000000000002": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000002",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "order_key": "b",
+            "cells": {
+              "20000000-0000-4000-8000-000000000001": "B"
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "missing middle page is no deletion",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 3,
+          "last": true,
+          "cursor": "c120",
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "B"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "status": "error",
+        "error": "snapshot-incomplete"
+      }
+    },
+    {
+      "name": "missing last page",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "a",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "A"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "status": "error",
+        "error": "snapshot-incomplete"
+      }
+    },
+    {
+      "name": "no pages",
+      "pages": [],
+      "expected": {
+        "status": "error",
+        "error": "snapshot-incomplete"
+      }
+    },
+    {
+      "name": "pages of two read sets",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "a",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "A"
+              }
+            }
+          ]
+        },
+        {
+          "snapshot": "s2",
+          "page": 3,
+          "last": true,
+          "cursor": "c120",
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "B"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "status": "error",
+        "error": "snapshot-mixed"
+      }
+    },
+    {
+      "name": "repeated page with other content",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "a",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "A"
+              }
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 3,
+          "last": true,
+          "cursor": "c120",
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "B"
+              }
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": []
+        }
+      ],
+      "expected": {
+        "status": "error",
+        "error": "snapshot-mixed"
+      }
+    },
+    {
+      "name": "object on two pages",
+      "pages": [
+        {
+          "snapshot": "s1",
+          "page": 1,
+          "last": false,
+          "objects": [
+            {
+              "kind": "inventory",
+              "id": "10000000-0000-4000-8000-000000000001",
+              "name": "Kabel",
+              "description": null,
+              "group_id": null
+            },
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 2,
+          "last": false,
+          "objects": [
+            {
+              "kind": "field",
+              "id": "20000000-0000-4000-8000-000000000001",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "name": "Ort",
+              "field_type": "text",
+              "max_length": null,
+              "is_required": false,
+              "is_sortable": true,
+              "reuse_deleted_ids": false,
+              "last_assigned_id": 0,
+              "order_key": "a"
+            }
+          ]
+        },
+        {
+          "snapshot": "s1",
+          "page": 3,
+          "last": true,
+          "cursor": "c120",
+          "objects": [
+            {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000001": "B"
+              }
+            }
+          ]
+        }
+      ],
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    }
+  ],
+  "operations": [
+    {
+      "name": "next operation",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 6,
+        "payload_sha256": "444523f39461970c202f2191ca0ec6138c7518ba887d3e275fa61f22404c40c8"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "new"
+      }
+    },
+    {
+      "name": "lost response, value undone by another device meanwhile, same operation resent",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 5,
+        "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "replay",
+        "response": {
+          "applied": 5,
+          "cursor": "c120"
+        }
+      }
+    },
+    {
+      "name": "older retained operation resent",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 3,
+        "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "replay",
+        "response": {
+          "applied": 3
+        }
+      }
+    },
+    {
+      "name": "same sequence with another payload",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 5,
+        "payload_sha256": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "replay-mismatch"
+      }
+    },
+    {
+      "name": "gap in the sequence",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 8,
+        "payload_sha256": "077565082fc5a06df817f906deb430ab8873f08c2721eaffc205ad3c5803e2a3"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "sequence-gap",
+        "expected": 6
+      }
+    },
+    {
+      "name": "operation below the compacted bound",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 2,
+        "payload_sha256": "2465a128ca302ed5d3a3a2c232fa6895f02c62fb632deb33193ea12d4224dba7"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "sequence-compacted"
+      }
+    },
+    {
+      "name": "other device",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000002",
+        "generation": 3,
+        "sequence": 6,
+        "payload_sha256": "444523f39461970c202f2191ca0ec6138c7518ba887d3e275fa61f22404c40c8"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "unknown-device"
+      }
+    },
+    {
+      "name": "operation of an older generation",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 2,
+        "sequence": 6,
+        "payload_sha256": "444523f39461970c202f2191ca0ec6138c7518ba887d3e275fa61f22404c40c8"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "generation-changed",
+        "generation": 3
+      }
+    },
+    {
+      "name": "invalid sequence",
+      "operation": {
+        "device_id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "sequence": 0,
+        "payload_sha256": "43a20c82a640f6fe6003a3a6e1a6180712a40d726f667a2e729414d019b29699"
+      },
+      "device": {
+        "id": "90000000-0000-4000-8000-000000000001",
+        "generation": 3,
+        "last_sequence": 5,
+        "lower_bound": 2,
+        "receipts": {
+          "3": {
+            "payload_sha256": "5f34e666d53c0fc5ab0d0266a94e8df043084e6c13bd8e48bf519ad7b562a870",
+            "response": {
+              "applied": 3
+            }
+          },
+          "4": {
+            "payload_sha256": "ff440b71efa89943fc99d004692505be563006033fe5340c127ec3936be7400a",
+            "response": {
+              "applied": 4
+            }
+          },
+          "5": {
+            "payload_sha256": "603177a2746366a62c4e176ca3ef38572f0439fac169de9f4a1b23bfe9bb8118",
+            "response": {
+              "applied": 5,
+              "cursor": "c120"
+            }
+          }
+        }
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    }
+  ],
+  "errors": [
+    {
+      "code": "invalid-message",
+      "action": "fix"
+    },
+    {
+      "code": "unsupported-contract",
+      "action": "update"
+    },
+    {
+      "code": "client-update-required",
+      "action": "update"
+    },
+    {
+      "code": "server-update-required",
+      "action": "update"
+    },
+    {
+      "code": "foreign-account-data",
+      "action": "rebind"
+    },
+    {
+      "code": "generation-changed",
+      "action": "snapshot"
+    },
+    {
+      "code": "unknown-generation",
+      "action": "rebind"
+    },
+    {
+      "code": "invalid-cursor",
+      "action": "snapshot"
+    },
+    {
+      "code": "cursor-expired",
+      "action": "snapshot"
+    },
+    {
+      "code": "snapshot-incomplete",
+      "action": "restart-snapshot"
+    },
+    {
+      "code": "snapshot-mixed",
+      "action": "restart-snapshot"
+    },
+    {
+      "code": "snapshot-expired",
+      "action": "restart-snapshot"
+    },
+    {
+      "code": "unknown-device",
+      "action": "rebind"
+    },
+    {
+      "code": "sequence-gap",
+      "action": "resend"
+    },
+    {
+      "code": "sequence-compacted",
+      "action": "fix"
+    },
+    {
+      "code": "replay-mismatch",
+      "action": "fix"
+    },
+    {
+      "code": "stale-case",
+      "action": "reload-case"
+    },
+    {
+      "code": "invalid-choice",
+      "action": "fix"
+    },
+    {
+      "code": "invalid-resolution",
+      "action": "fix"
+    },
+    {
+      "code": "number-changed",
+      "action": "confirm-again"
+    },
+    {
+      "code": "number-exhausted",
+      "action": "decide"
+    },
+    {
+      "code": "precondition-failed",
+      "action": "merge"
+    },
+    {
+      "code": "busy",
+      "action": "retry"
+    }
+  ]
+}
