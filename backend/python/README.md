@@ -22,6 +22,15 @@ answers `{"status":"ok"}` like the TypeScript backend.
 The installed migration directory contains the original Drizzle SQL and
 journal. Unexpected schemas and histories stop startup.
 
+A data root last written by 1.1.0 (no `config/.python-local-runtime`) is backed up
+before anything changes: `upgrade_backup.py` copies `config/` (without the lock and
+Electron's `desktop/`), the data directory tree and the database (SQLite backup API,
+compared with its source) to `upgrade-backups/python-<UTC>-<id>/` with a hashed
+`manifest.json`, then writes the marker. Not enough free space (size plus 10 %, at
+least 64 MiB), an entry that is neither file nor directory, or a mismatching copy
+stops startup with exit code 1 and leaves the root unchanged. The user documentation
+is in `docs/storage.md`.
+
 Same-origin browser writes require the exact loopback origin and the
 `X-Inventory-Local: 1` header. API clients can start the backend with
 `--api-token-file` pointing to a private file containing a random URL-safe
