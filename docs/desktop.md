@@ -41,7 +41,6 @@ With Node.js 24 or later and npm installed, run from the repository root:
 
 ```bash
 npm ci
-npm --prefix backend ci
 npm --prefix frontend ci
 npm --prefix desktop ci
 npm run dev:desktop

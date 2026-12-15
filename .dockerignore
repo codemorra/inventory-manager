@@ -22,10 +22,6 @@
 !frontend/public/**
 
 !backend/
-!backend/src/
-!backend/src/openapi.json
-!backend/src/docs-assets/
-!backend/src/docs-assets/**
 !backend/drizzle/
 !backend/drizzle/**
 !backend/python/

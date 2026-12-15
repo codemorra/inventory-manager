@@ -8,8 +8,6 @@ on:
       - "assets/**"
       - "backend/drizzle/**"
       - "backend/python/**"
-      - "backend/src/openapi.json"
-      - "backend/src/docs-assets/**"
       - "backend/test/fixtures/compatibility-1.1.0/**"
       - "desktop/**"
       - "frontend/**"

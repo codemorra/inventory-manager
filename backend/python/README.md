@@ -2,8 +2,9 @@
 
 The Local profile is the backend of the desktop application, the local browser
 use and the local container. A data root written by 1.1.0 is upgraded in place
-after a verified backup (see below). The TypeScript backend of 1.1.0 stays in
-the repository only as the reference for the HTTP comparison.
+after a verified backup (see below). The TypeScript backend of 1.1.0 is no longer
+part of the tree. This document names it as the reference for the contracts;
+its source is `git show 2a4f3a0:backend/src/<path>`.
 
 From `backend/python` with uv 0.13.10 or later:
 
@@ -75,7 +76,7 @@ backend.
 
 ## API coverage
 
-All 71 operations in `backend/src/openapi.json` are served:
+All 71 operations in `inventory_local/docs/openapi.json` are served:
 
 | Area               | Operations                                                                                                                                                                          |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -103,7 +104,7 @@ returns `index.html` with `Cache-Control: no-cache` for `/`, `/settings` and
 the inventory item and field pages, but only to clients that accept HTML.
 Without a frontend directory the API answers both below `/api` and at the
 root, for development clients. `/api/docs` and `/api/redoc` show the
-unchanged `backend/src/openapi.json` with the bundled Swagger UI and ReDoc
+unchanged `inventory_local/docs/openapi.json` with the bundled Swagger UI and ReDoc
 files; the document carries the application version.
 
 The TypeScript backend grants CORS to `http://localhost:5173` and
@@ -121,6 +122,8 @@ Remaining deviations from the TypeScript backend:
 - No CORS: `OPTIONS` requests answer like unknown routes and no response carries `Access-Control-*` headers.
 - `index.html` additionally carries `Content-Security-Policy` and
   `X-Content-Type-Options: nosniff`.
+- A valid inventory archive with foreign bytes before or after the ZIP data is
+  accepted; the TypeScript backend rejected it. Every entry is still verified.
 - The readiness event carries the database state instead of `GET /health`.
 - The update check needs the system CA certificates (for example the
   `ca-certificates` package); Node.js ships its own.
@@ -293,8 +296,7 @@ For non-ASCII hosts the standard library lacks the UTS #46 mapping table, so
 mapping, validity and joiner rules are approximated from CPython's Unicode 16.0
 database; rare internationalized hosts can be judged differently from the
 TypeScript backend. Hosts with right-to-left labels follow the Bidi rule of the
-URL standard (RFC 5893). Node.js builds differ there, so the TypeScript
-comparison leaves these hosts out and the Python tests check them instead.
+URL standard (RFC 5893). Node.js builds differ there, so the Python tests check them.
 
 The command-line exchange checks operate with the application stopped. Use a fresh
 destination root for restore and a new filename for export. The restore applies
@@ -309,25 +311,16 @@ uv run --locked --extra local python -m inventory_local --data-root /path/to/cop
 uv run --locked --extra local python -m inventory_local --inspect-archive /path/to/export.zip
 ```
 
-For the HTTP comparison, install the locked npm dependencies in `backend`
-and `frontend`. From the repository root on Linux:
+The frontend's Local integration tests start this backend and run the
+frontend services against it. They also run the published 1.1.0 contract
+checks (`backend/test/fixtures/compatibility-1.1.0/compare.ts`) against a fresh
+install, including the HTTP restore and the exchange round trip. Install the
+locked npm dependencies in `frontend`. From the repository root on Linux:
 
 ```sh
-INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
-  npm --prefix frontend run test -- test/local-python.integration.test.ts
+INVENTORY_LOCAL_PYTHON="$PWD/backend/python/.venv/bin/python" \
+  npm --prefix frontend run test -- test/local-backend.integration.test.ts
 ```
-
-The comparison also runs the published 1.1.0 contract checks
-(`backend/test/fixtures/compatibility-1.1.0/compare.ts`) completely against a
-fresh install, including the HTTP restore and the exchange round trip. It compares fresh installs and every older Drizzle
-prefix with the TypeScript migration, frontend serving, both API modes, the
-documentation, and checks that every operation of
-`backend/src/openapi.json` except the live update check reached both backends.
-Backups and restores are compared separately, including restores of each
-backend's backups by the other and recovery of a restore the other backend
-interrupted, as are backup schedules, including each backend continuing the
-other's settings and ledger, settings and live storage moves, and the
-completion of a storage move the other backend interrupted.
 
 ## Browser check
 

@@ -31,13 +31,11 @@ FROM python-base AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-# The source layout is kept: the backend finds the version, migrations and API documents relative to itself.
+# The source layout is kept: the backend finds the version and migrations relative to itself.
 WORKDIR /app/backend/python
 COPY --from=python-dependencies /opt/venv /opt/venv
 COPY package.json /app/package.json
 COPY backend/drizzle/ /app/backend/drizzle/
-COPY backend/src/openapi.json /app/backend/src/openapi.json
-COPY backend/src/docs-assets/ /app/backend/src/docs-assets/
 COPY backend/python/inventory_domain/ ./inventory_domain/
 COPY backend/python/inventory_local/ ./inventory_local/
 COPY --from=frontend-build /build/frontend/dist/ /app/frontend/dist/

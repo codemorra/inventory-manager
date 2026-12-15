@@ -99,7 +99,6 @@ With Node.js 24 or later, npm and [uv](https://docs.astral.sh/uv/) 0.13.10 or la
 
 ```bash
 npm ci
-npm --prefix backend ci
 npm --prefix frontend ci
 npm --prefix desktop ci
 ```
@@ -134,7 +133,7 @@ npm run check
 
 If formatting fails, run `npx prettier --write <file>` for each reported file, then repeat `npm run check`.
 
-See the [development guide](docs/development.md) for project structure, individual checks and desktop smoke tests, and the [backend README](backend/README.md) for migrations and API maintenance.
+See the [development guide](docs/development.md) for project structure, individual checks and desktop smoke tests, and the [Python backend README](backend/python/README.md) for the backend, its checks and API maintenance.
 
 This project was developed with the assistance of generative AI tools. Suggestions were reviewed, modified and tested as part of development.
 
