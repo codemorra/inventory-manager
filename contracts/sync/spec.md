@@ -10,9 +10,9 @@ credentials are not part of it. The key words MUST, MUST NOT, SHOULD and MAY
 are used as in RFC 2119.
 
 Part 1 (sections 1–8) defines scope, identities, capabilities, the content
-projection and canonical bytes. Comparison and merge rules, open cases and the
-protocol cases (handshake, cursor, snapshots, retries, errors) follow in later
-parts of this draft. The test vectors in `vectors/` are part of the
+projection and canonical bytes. Part 2 (section 9) defines the three-way
+merge. Open cases, their resolution and the protocol cases (handshake,
+cursor, snapshots, retries, errors) follow in a later part of this draft. The test vectors in `vectors/` are part of the
 contract; an implementation conforms only if it reproduces every vector.
 
 ## 1. Versioning
@@ -253,3 +253,114 @@ literals (`NaN`, `Infinity`) and nesting beyond 64 levels.
   revisions, never local revision counters or timestamps. Two documents with
   equal canonical bytes are the same content, whatever revisions or times
   either peer recorded for them.
+
+## 9. Three-way merge
+
+The merge decides which changes of a **proposed** state (a device) apply to
+the **confirmed** state (the server) relative to the **base**, the last state
+both confirmed. It is defined over complete states (object ID → document);
+an implementation MAY work incrementally but MUST produce the same result.
+Vectors: `vectors/merge.json`.
+
+### 9.1 Principle
+
+- The merged state is the confirmed state plus every proposed change that is
+  clearly compatible. A proposed change that is not is **withheld**: the
+  confirmed state stays and an open case keeps the proposed alternative
+  (section 9.6). Nothing is lost and nothing is decided silently.
+- A side that lacks an object of the base left it unchanged (section 5.9).
+- A proposed change is a difference between the proposed and the base
+  document by canonical bytes. Compatible changes converge: if no case
+  opens, swapping the roles of both sides gives the same merged state (up to
+  the order inside multiselect values, see step 3 below).
+- Timestamps, local revisions and the order in which changes were made play
+  no part.
+
+### 9.2 Objects and members
+
+For each object with a proposed change, in the order group, inventory,
+field, option, template, item, attachment and then by ID:
+
+1. **New object** (no base): applied if the confirmed side lacks it; if both
+   sides created it with equal content, nothing changes; otherwise a
+   `creation` case.
+2. **Deletion** (proposed tombstone): applied unless section 9.3 withholds it.
+3. **Change of a live object**: each member, and for items each cell, merges
+   on its own. With `b`, `c`, `p` the base, confirmed and proposed value
+   (absent counts as a value of its own):
+   - `c = p` or `p = b`: keep `c` (for multiselect cells compared as
+     multisets, the confirmed bytes stay);
+   - `c = b`: take `p`;
+   - otherwise the member conflicts: `c` stays and a `content` case lists
+     the member with its base, confirmed and proposed value.
+4. `last_assigned_id` of a field never conflicts: the merged value is the
+   larger of both sides, so numbers assigned on either side stay reserved.
+5. `order_key` merges like any member: different objects moved on both
+   sides all keep their new keys; the same object moved to different keys
+   is a `content` case for that object; new objects never move others.
+
+### 9.3 Deletions
+
+A **dependency** of a change is what it relies on to stay valid:
+
+| Change                            | Depends on                        |
+| --------------------------------- | --------------------------------- |
+| New or changed object             | the object itself and its parents |
+| Changed cell (incl. removed)      | the cell's field                  |
+| Cell that newly selects an option | that option                       |
+| `group_id` newly naming a group   | that group                        |
+
+Structural parents: field → inventory; option → field; item → inventory;
+attachment → inventory, item and field. Groups are no structural parent.
+
+- **Deleted on the confirmed side:** every proposed change with a dependency
+  that the confirmed side deleted since the base is withheld. The case is
+  rooted at the topmost structural ancestor (or the object itself) that the
+  confirmed side deleted, so one decision covers a deleted inventory and all
+  rows edited in it (`deletion`, `deleted_by: "confirmed"`).
+- **Deleted on the proposed side:** proposed deletions are grouped under
+  their topmost deleted ancestor, together with the proposed cell changes
+  that depend on a deleted field. If any confirmed change since the base
+  depends on an object of the group, the whole group is withheld; the case
+  lists the confirmed changes (`deletion`, `deleted_by: "proposed"`).
+- Otherwise a deletion applies and cascades as in section 5.9: deleting a
+  group detaches inventories; cells keep references to deleted options,
+  unless a proposed change newly selects one.
+- A change of a deleted object is never applied by the merge; only a
+  resolution can restore an object.
+
+### 9.4 Automatic numbers
+
+After the members are merged, two live items of one `id` field must not hold
+the same number. A proposed item whose number collides with another item is
+withheld (a new item completely, an existing item's number cell only) in a
+`number` case that names the field, the number and the items holding it.
+Numbers that neither side changed since the base are never checked, so
+historical duplicates stay valid.
+
+### 9.5 Integrity
+
+A proposed change is withheld in an `integrity` case when it changes the
+kind of an object (`kind-mismatch`), turns a base tombstone live
+(`revived-tombstone`), or changes a member fixed at creation
+(`immutable-member`: a field's `inventory_id`, `field_type` and
+`max_length`; an option's `field_id`; an item's `inventory_id`; any member of
+an attachment).
+
+### 9.6 Withheld changes and files
+
+- Proposed attachment changes (new or deleted) follow their cell: if the
+  cell's change or the whole item is withheld, the attachment change is
+  withheld into the same case, so the original stays referenced as a
+  candidate and an attachment still referenced by the merged cell stays live.
+- A merged state never references a deleted object (parent, cell field,
+  group or attachment); an implementation that would produce one is wrong.
+- Every case lists its withheld units as `{"object": {kind, id}, "path":
+[...], "proposed": value}`; `path` is empty for a whole document,
+  `["cells", field ID]` for a cell or `[member]`; `proposed` is omitted for
+  an absent value. Case kinds are ordered `integrity`, `creation`,
+  `deletion`, `content`, `number`, then by object or root ID. The final case
+  format, case versions and resolutions are defined in section 10.
+- Values that today's input rules would reject but that were historically
+  valid are merged like any other value. A merged required field without a
+  value stays valid, as in 1.1.0.

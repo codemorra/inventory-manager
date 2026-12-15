@@ -9,6 +9,7 @@ from inventory_domain.records import Attachment, Field, Group, Inventory, Item, 
 from inventory_domain.sync.canonical import (
     ContractError, canonical_bytes, canonical_text, content_hash, parse_message, values_equal,
 )
+from inventory_domain.sync.merge import merge
 from inventory_domain.sync.projection import (
     attachment_document, field_document, group_document, inventory_document, item_document,
     option_document, template_document, tombstone_document, valid_order_key,
@@ -111,6 +112,46 @@ class ProjectionVectorsTest(unittest.TestCase):
         for key in vectors("projection.json")["valid_order_keys"]:
             with self.subTest(key=key[:10]):
                 self.assertTrue(valid_order_key(key))
+
+
+class MergeVectorsTest(unittest.TestCase):
+    def test_merges(self) -> None:
+        for case in vectors("merge.json")["merges"]:
+            with self.subTest(case["name"]):
+                sides = [{doc["id"]: doc for doc in case[side]} for side in ("base", "confirmed", "proposed")]
+                result = merge(*sides)
+                self.assertEqual(canonical_text(list(result.documents.values())), canonical_text(case["merged"]))
+                self.assertEqual(canonical_text(result.cases), canonical_text(case["cases"]))
+
+    def test_compatible_changes_converge_regardless_of_role(self) -> None:
+        for case in vectors("merge.json")["merges"]:
+            if case["cases"]:
+                continue
+            with self.subTest(case["name"]):
+                base, confirmed, proposed = ({doc["id"]: doc for doc in case[side]} for side in ("base", "confirmed", "proposed"))
+                swapped = merge(base, proposed, confirmed)
+                self.assertEqual(swapped.cases, [])
+                # Equal multiselect values keep the confirmed bytes, so only their order may differ.
+                multiselect = {doc["id"] for doc in case["base"] if doc.get("field_type") == "multiselect"}
+
+                def normalized(documents: list[dict]) -> str:
+                    return canonical_text([
+                        doc | {"cells": {
+                            key: sorted(value) if key in multiselect else value for key, value in doc["cells"].items()
+                        }} if "cells" in doc else doc
+                        for doc in documents
+                    ])
+
+                self.assertEqual(normalized(list(swapped.documents.values())), normalized(case["merged"]))
+
+    def test_unchanged_proposal_returns_the_confirmed_state(self) -> None:
+        for case in vectors("merge.json")["merges"]:
+            with self.subTest(case["name"]):
+                base = {doc["id"]: doc for doc in case["base"]}
+                confirmed = base | {doc["id"]: doc for doc in case["confirmed"]}
+                result = merge(base, confirmed, {})
+                self.assertEqual(result.cases, [])
+                self.assertEqual(canonical_text(result.documents), canonical_text(confirmed))
 
 
 if __name__ == "__main__":
