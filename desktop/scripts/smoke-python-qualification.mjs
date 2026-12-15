@@ -69,6 +69,30 @@ async function controlEvent(child) {
   }
 }
 
+/** Check the bundled offline API documentation and its build version. */
+async function checkDocumentation(origin) {
+  const { version } = JSON.parse(
+    await readFile(new URL("../../package.json", import.meta.url), "utf8"),
+  );
+  const specification = await read(origin, "/openapi.json");
+  assert.equal(specification.info.version, version);
+  assert.deepEqual(specification.servers, [{ url: "/api" }]);
+  for (const path of [
+    "/api/docs",
+    "/api/redoc",
+    "/api/docs-assets/swagger-init.js",
+    "/api/docs-assets/swagger-ui/swagger-ui-bundle.js",
+    "/api/docs-assets/redoc/redoc.standalone.js",
+    "/docs",
+  ]) {
+    const response = await fetch(origin + path, {
+      signal: AbortSignal.timeout(3000),
+    });
+    assert.equal(response.status, 200, path);
+    await response.arrayBuffer();
+  }
+}
+
 /** Qualify stoppage by closing the private stream and through real parent loss. */
 async function checkControl(root) {
   const args = ["--data-root", root, "--desktop-control"];
@@ -78,8 +102,10 @@ async function checkControl(root) {
   try {
     const ready = await controlEvent(child);
     assert.equal(ready.event, "ready");
+    assert.equal(ready.database, "initialized");
     origin = `http://127.0.0.1:${ready.port}`;
-    assert.equal((await read(origin, "/health")).database, "initialized");
+    assert.deepEqual(await read(origin, "/health"), { status: "ok" });
+    await checkDocumentation(origin);
     assert.deepEqual(await read(origin, "/inventories"), []);
     await assert.rejects(run(binary, args, { timeout: 10000 }), (error) => {
       assert.equal(JSON.parse(error.stdout).event, "failed");
@@ -113,8 +139,9 @@ async function checkControl(root) {
   try {
     const message = await controlEvent(parent);
     assert.equal(message.event, "ready");
+    assert.equal(message.database, "existing");
     origin = `http://127.0.0.1:${message.port}`;
-    assert.equal((await read(origin, "/health")).database, "existing");
+    assert.deepEqual(await read(origin, "/health"), { status: "ok" });
   } finally {
     parent.kill("SIGKILL");
     await parentExited;
@@ -132,6 +159,64 @@ async function checkControl(root) {
       return true;
     }
   }, "The packaged Python process survived losing its parent.");
+}
+
+/** Poll a renderer condition, treating evaluation during navigation as not yet true. */
+function rendered(renderer, expression) {
+  return async () => {
+    try {
+      return Boolean(await renderer.evaluate(expression));
+    } catch {
+      return false;
+    }
+  };
+}
+
+/**
+ * Upload an image as the renderer would and check that its preview dialog renders it,
+ * including under the content policy of the served page.
+ */
+async function checkImagePreview(origin, renderer, inventoryId) {
+  const fields = await read(origin, `/inventories/${inventoryId}/fields`);
+  const files = fields.find((field) => field.field_type === "attachment");
+  // A 1 × 1 PNG.
+  const pixel =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  const statuses = await renderer.evaluate(`(async () => {
+    const base = "/api/inventories/${inventoryId}";
+    const upload = await fetch(base + "/fields/${files.id}/attachments", {
+      method: "POST",
+      headers: {
+        "X-Inventory-Local": "1",
+        "Content-Type": "application/octet-stream",
+        "X-File-Name": "preview.png",
+        "X-File-Type": "image/png",
+      },
+      body: Uint8Array.from(atob("${pixel}"), (character) => character.charCodeAt(0)),
+    });
+    const file = await upload.json();
+    const row = await fetch(base + "/items", {
+      method: "POST",
+      headers: { "X-Inventory-Local": "1", "Content-Type": "application/json" },
+      body: JSON.stringify({ values: [{ field_id: "${files.id}", value: [file.id] }] }),
+    });
+    return [upload.status, row.status];
+  })()`);
+  assert.deepEqual(statuses, [201, 201]);
+  await renderer.navigate(`${origin}/inventories/${inventoryId}/items`);
+  const link = `document.querySelector('a[title="preview.png"]')`;
+  await until(rendered(renderer, `!!${link}`), "The preview link is missing.");
+  await renderer.evaluate(`${link}.click(), true`);
+  await until(
+    rendered(
+      renderer,
+      `(() => {
+        const image = document.querySelector('img[alt="preview.png"]');
+        return !!image && image.complete && image.naturalWidth === 1;
+      })()`,
+    ),
+    "The packaged attachment preview did not render.",
+  );
 }
 
 /** Save a draft through the real packaged React controls in the Electron renderer. */
@@ -284,16 +369,17 @@ try {
   await runApplication(
     join(replacement, electronName),
     copy,
-    async (origin) => {
+    async (origin, renderer) => {
       assert.deepEqual(
         await read(origin, `/inventories/${identity}/items`),
         saved,
       );
+      await checkImagePreview(origin, renderer, identity);
     },
     args,
   );
   console.log(
-    "PASS: frozen migration, process control, parent loss, Electron table save, files, v1 exchange and restart with a replacement package.",
+    "PASS: frozen migration, process control, parent loss, Electron table save, files, image preview, v1 exchange and restart with a replacement package.",
   );
 } finally {
   await rm(work, { recursive: true, force: true });
