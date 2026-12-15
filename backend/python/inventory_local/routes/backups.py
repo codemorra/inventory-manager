@@ -10,6 +10,7 @@ from inventory_domain.backups import UUID
 from inventory_domain.errors import InputError, Issue
 from inventory_domain.validation import string_value, strict_object
 
+from ..automatic import AutomaticBackups
 from ..backups import BLOCK, BackupCatalog
 from ..contract import ApiResponse, ApiRouter, content_disposition, error_response, read_json
 from ..restores import Restores
@@ -24,10 +25,24 @@ def restore_id(value: str) -> str:
     return value
 
 
-def backup_routes(catalog: BackupCatalog, restores: Restores, operations: StorageOperations) -> ApiRouter:
+def backup_routes(
+    catalog: BackupCatalog, restores: Restores, operations: StorageOperations, automatic: AutomaticBackups,
+) -> ApiRouter:
     router = ApiRouter()
 
     # ``Cache-Control: no-store`` for these paths is added by the app middleware, also on errors.
+    @router.get("/backups/schedule")
+    async def schedule() -> dict:
+        return await asyncio.to_thread(automatic.read)
+
+    @router.put("/backups/schedule")
+    async def update_schedule(request: Request) -> dict:
+        body = await read_json(request)
+        result = await asyncio.to_thread(automatic.update, body)
+        # The check waits until this request has completed before it may pause the runtime.
+        automatic.tick()
+        return result
+
     @router.post("/backups", status_code=201)
     async def create(request: Request) -> dict:
         # The body is unused, but malformed JSON is rejected as by ``express.json``.

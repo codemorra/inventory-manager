@@ -33,7 +33,7 @@ token (at least 32 characters) and send it as a bearer token without an Origin.
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state. |
 | `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                    |
-| `inventory_local` (other modules)                    | Root lock, migrations, managed originals, v1 exchange, backups and restore, and process control.                                    |
+| `inventory_local` (other modules)                    | Root lock, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings and process control.           |
 
 The API follows the TypeScript backend: JSON written like `JSON.stringify`
 (for example `1.0` becomes `1`), `express.json` body rules with a 1 MiB limit,
@@ -45,7 +45,7 @@ backend.
 
 ## API coverage
 
-64 of the 71 operations in `backend/src/openapi.json` are served:
+66 of the 71 operations in `backend/src/openapi.json` are served:
 
 | Area               | Operations                                                                                                                                                                          |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -60,10 +60,10 @@ backend.
 | Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                                                               |
 | Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                                                                         |
 | Backups            | `GET`, `POST /backups`; `GET`, `HEAD /backups/{filename}/download`; `DELETE /backups/{filename}`; `POST /backup-restores`; `GET`, `DELETE /backup-restores/{id}`; `POST …/confirm`  |
+| Automatic backups  | `GET`, `PUT /backups/schedule`                                                                                                                                                      |
 
-The remaining 7 operations follow with the storage and recovery port: the
-automatic backup schedule, storage locations, `PATCH /application-settings`
-and `GET /application-update`. Until then the backend answers them like
+The remaining 5 operations follow with the storage and recovery port:
+storage locations, `PATCH /application-settings` and `GET /application-update`. Until then the backend answers them like
 unknown routes. Cross-origin access (CORS), which the TypeScript backend
 grants to the development frontend, is intentionally not granted by the Local
 protection.
@@ -146,6 +146,25 @@ interrupted restore of either backend before SQLite is opened. If that
 recovery fails while the backend runs, it answers every request with `503`
 until it is restarted. Settings, logs and backups are not part of a restore.
 
+## Automatic backups
+
+The policy (`disabled`, `daily` or `weekly`, keeping 1 to 1,000 automatic
+backups) is stored in `config/settings.json` and saved only at the expected
+settings revision. A damaged or unsupported settings document is never
+replaced; the schedule then answers `503`. A day or week is a calendar
+period in the operating system's time zone, and a week starts on Monday.
+A period is satisfied only by a successful automatic backup recorded in
+`config/.automatic-backups.json`; manual and pre-restore backups never count.
+
+The check runs at startup before requests are served, every minute and after
+a saved schedule. A due backup is created like a manual one, with the
+identity recorded first, so an interrupted publication is verified and
+adopted after a restart instead of creating another backup. A failed
+attempt is retried after five minutes. Retention then deletes only the
+oldest automatic backups that the ledger still matches; archives that are
+being downloaded, replaced or unreadable are kept and retried. A damaged
+ledger is preserved and the schedule answers `503`.
+
 ## Rows and cell values
 
 Rows can be listed, created, read, replaced and deleted (with the expected row
@@ -193,7 +212,8 @@ The comparison also runs the published 1.1.0 contract checks
 restored through the command line, without the HTTP restore and CORS parts.
 Backups and restores are compared separately, including restores of each
 backend's backups by the other and recovery of a restore the other backend
-interrupted.
+interrupted, as are backup schedules, including each backend continuing the
+other's settings and ledger.
 
 ## Browser check
 

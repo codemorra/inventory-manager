@@ -13,7 +13,8 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .attachments import ManagedOriginals
-from .backups import BackupCatalog
+from .automatic import AutomaticBackups
+from .backups import BackupCatalog, create_backup
 from .contract import ApiResponse, error_response, install_error_handlers
 from .database import Migration
 from .exports import Exports
@@ -22,6 +23,7 @@ from .paths import LocalPaths
 from .restores import Restores
 from .routes import local_routes
 from .runtime import RequestBarrier, Runtime, StorageOperations
+from .settings import Settings
 from .sqlite import SqliteStore
 from .table_imports import TableImports
 
@@ -53,6 +55,11 @@ def create_app(
     catalog = BackupCatalog(paths)
     restores = Restores(paths, catalog, migrations)
     operations = StorageOperations(runtime, paths, migrations, restores, exports, imports, tables)
+    automatic = AutomaticBackups(
+        paths, catalog, Settings(paths.config_directory / "settings.json"), runtime.attempt,
+        create=lambda identity: create_backup(paths, "automatic", (identity["id"], identity["created_at"])),
+        on_error=lambda error: logger.error("Automatic backup work will be retried", exc_info=error),
+    )
 
     def clean(sweep: bool) -> None:
         try:
@@ -78,24 +85,31 @@ def create_app(
             await asyncio.sleep(MAINTENANCE_INTERVAL)
             # Exclusive storage operations drain tracked work and skip passes meanwhile.
             if not runtime.paused and not runtime.unavailable:
+                # The check waits for the tracked cleanup before it runs exclusively.
+                automatic.tick()
                 await runtime.track(asyncio.ensure_future(asyncio.to_thread(maintain_files)))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         # Retry removals left over from a previous run before serving requests.
         await asyncio.to_thread(maintain_files)
+        # Like Express, a due automatic backup completes before the server accepts requests.
+        await automatic.tick()
         maintenance = asyncio.create_task(maintain())
         try:
             yield
         finally:
             maintenance.cancel()
+            await automatic.stop()
             await asyncio.gather(maintenance, *runtime.background(), return_exceptions=True)
 
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None,
         default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
-    app.include_router(local_routes(root, store, originals, exports, imports, tables, catalog, restores, operations))
+    app.include_router(local_routes(
+        root, store, originals, exports, imports, tables, catalog, restores, operations, automatic,
+    ))
     install_error_handlers(app)
 
     @app.middleware("http")

@@ -26,6 +26,7 @@ from .exports import write_inventory_archive
 from .http import create_app
 from .paths import LocalPaths
 from .restores import recover_restore, restore_fresh
+from .settings import initialize_settings
 from .sqlite import SqliteStore
 
 logger = logging.getLogger("inventory_local")
@@ -142,6 +143,7 @@ def main() -> int:
                 snapshot = write_inventory_archive(store, originals, inventory_id, Path(output))
                 print(json_values.dumps(snapshot.manifest))
                 return 0
+            initialize_settings(paths.config_directory / "settings.json")
             paths.create_directories()
             cleanup_backup_workspaces(paths)
             state = prepare_database(database, migrations)
