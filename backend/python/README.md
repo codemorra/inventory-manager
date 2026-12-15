@@ -63,6 +63,7 @@ command-line option wins over its variable:
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                                               |
 | `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge, open cases and protocol decisions. Checked against `contracts/sync/vectors/`. |
+| `inventory_server`                                   | Sync and Full server profiles: configuration, root checks and lock, structured logs, liveness and readiness.                                                                                      |
 | `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                                              |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
 | `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
@@ -74,6 +75,34 @@ for unknown routes and methods, and Zod-compatible `loc`/`type`/`msg` validation
 lists. Name comparisons fold case with CPython's Unicode 16.0 database; letters
 added in later Unicode versions can compare differently from the TypeScript
 backend.
+
+## Server profiles
+
+`inventory_server` holds the Sync and Full profiles in separate entry points
+(`python -m inventory_server.sync`, `python -m inventory_server.full`); the profile is
+runtime configuration only. Dependencies are the optional extra `server`
+(`uv run --locked --extra server python -m inventory_server.sync --data-root /srv/inventory`).
+A server root is separate from a Local root: startup refuses a root with Local markers before it
+changes anything, and a second server on the same root is refused by its exclusive lock
+(`config/.server-lock.sqlite`).
+
+| Option        | Variable                 | Meaning                                                                                   |
+| ------------- | ------------------------ | ----------------------------------------------------------------------------------------- |
+| `--data-root` | `INVENTORY_DATA_DIR`     | Absolute application root (`config/`, `logs/`, `data/`); required                         |
+| —             | `INVENTORY_DATABASE_URL` | PostgreSQL URL (`postgresql://user:password@host/db`); without it SQLite `data/server.db` |
+| `--host`      | `INVENTORY_HOST`         | Listening address, default `127.0.0.1`; TLS may end at the operator's proxy               |
+| `--port`      | `INVENTORY_PORT`         | Listening port, default 8000 (`0` selects a free port)                                    |
+| `--log-level` | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                                         |
+
+The database URL has no command-line option, because arguments are visible in process listings;
+it never appears in logs, errors or readiness answers. Logs are one JSON object per line in
+`logs/inventory-server.log` (1 MB, five rotated files). Until authentication exists the only routes
+are `GET /health/live` and `GET /health/ready`; everything else answers 404 and no Local system
+route exists. Readiness answers 200 only if the database answers, the schema is current, the
+original storage `data/originals` accepts writes and `config/recovery-pending` is absent; otherwise
+503 with a status per check. The readiness event on standard output is
+`{"event": "ready", "port": N, "profile": "sync"}`. A stop by signal ends the process with that signal,
+as Uvicorn re-raises it.
 
 ## API coverage
 
