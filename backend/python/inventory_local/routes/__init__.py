@@ -11,6 +11,7 @@ from ..restores import Restores
 from ..runtime import StorageOperations
 from ..settings import Settings
 from ..table_imports import TableImports
+from ..updates import UpdateChecker
 from ..sqlite import SqliteStore
 from .attachments import attachment_routes
 from .backups import backup_routes
@@ -23,12 +24,13 @@ from .preferences import preference_routes
 from .storage import storage_routes
 from .table_imports import table_import_routes
 from .templates import template_routes
+from .updates import update_routes
 
 
 def local_routes(
     store: SqliteStore, originals: ManagedOriginals, exports: Exports, imports: Imports,
     tables: TableImports, catalog: BackupCatalog, restores: Restores, operations: StorageOperations,
-    automatic: AutomaticBackups, settings: Settings, locations: StorageLocations,
+    automatic: AutomaticBackups, settings: Settings, locations: StorageLocations, updates: UpdateChecker,
 ) -> ApiRouter:
     """Mount the ported API under ``/api``."""
     router = ApiRouter(prefix="/api")
@@ -43,4 +45,5 @@ def local_routes(
     router.include_router(preference_routes(settings, store))
     router.include_router(backup_routes(catalog, restores, operations, automatic))
     router.include_router(storage_routes(locations, operations))
+    router.include_router(update_routes(updates))
     return router

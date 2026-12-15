@@ -50,6 +50,7 @@ async function build() {
     const application = join(stage, "app");
     const output = join(stage, "package");
     const example = join(stage, "example");
+    const version = join(stage, "app-version.json");
     const fixtures = join(root, "backend/test/fixtures/compatibility-1.1.0");
     for (const prefix of ["frontend", "desktop"])
       await npm(["--prefix", prefix, "ci"]);
@@ -83,6 +84,11 @@ async function build() {
     ]) {
       await cp(join(fixtures, file), join(example, file));
     }
+    // The frozen backend keeps the version it was built with, like the generated APP_VERSION.
+    const manifest = JSON.parse(
+      await readFile(join(root, "package.json"), "utf8"),
+    );
+    await writeFile(version, JSON.stringify({ version: manifest.version }));
 
     await run(
       process.env.INVENTORY_QUALIFICATION_UV || "uv",
@@ -117,6 +123,8 @@ async function build() {
         `${frontend}:inventory_local/frontend`,
         "--add-data",
         `${example}:inventory_local/example`,
+        "--add-data",
+        `${version}:inventory_local`,
         "--hidden-import",
         "uvicorn.loops.asyncio",
         "--hidden-import",

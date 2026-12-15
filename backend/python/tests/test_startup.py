@@ -122,6 +122,15 @@ class LocalStartupTest(unittest.TestCase):
                     _, diagnostics = process.communicate(timeout=10)
                 if os.name != "nt":
                     self.assertIn("Application shutdown complete", diagnostics)
+                    log = (root / "logs" / "inventory-manager.log").read_text(encoding="utf-8")
+                    self.assertEqual(
+                        [line.split(" ", 3)[1:] for line in log.splitlines() if " inventory_manager " in line], [
+                            ["INFO", "inventory_manager", "Application started"],
+                            ["ERROR", "inventory_manager", "Application startup failed Traceback (most recent call last):"],
+                            ["INFO", "inventory_manager", "Application stopped"],
+                        ],
+                    )
+                    self.assertIn("already in use", log)
 
     def test_wrong_schema_fails_before_readiness(self) -> None:
         with TemporaryDirectory() as directory:

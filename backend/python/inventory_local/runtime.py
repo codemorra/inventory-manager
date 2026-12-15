@@ -46,6 +46,8 @@ class Runtime:
     def __init__(self) -> None:
         self.generation = str(uuid4())
         self.unavailable = False
+        # Set when shutdown begins: requests not yet admitted and new storage work are refused.
+        self.closing = False
         self._paused: asyncio.Future | None = None
         self._requests: set[object] = set()
         self._work: set[asyncio.Future] = set()
@@ -71,11 +73,11 @@ class Runtime:
         """Wait for a running exclusive operation, then track a new request.
 
         Returns:
-            The request's token, or ``None`` when storage is unavailable.
+            The request's token, or ``None`` when storage is unavailable or shutdown has begun.
         """
         while self._paused is not None:
             await asyncio.shield(self._paused)
-        if self.unavailable:
+        if self.unavailable or self.closing:
             return None
         token = object()
         self._requests.add(token)
@@ -90,6 +92,11 @@ class Runtime:
     def background(self) -> list[asyncio.Future]:
         """Return tracked background work and a running exclusive operation, for shutdown."""
         return [*self._work, *([self._operation] if self._operation else [])]
+
+    async def settle(self) -> None:
+        """Wait for a running exclusive operation; its outcome belongs to its requester."""
+        if self._operation is not None:
+            await asyncio.wait([self._operation])
 
     async def idle(self) -> None:
         """Wait until no tracked request or background work remains."""
@@ -107,9 +114,9 @@ class Runtime:
 
         Raises:
             DomainError: ``conflict``, by default ``backup_conflict``, while another storage
-                operation runs or after storage became unavailable.
+                operation runs, after storage became unavailable or once shutdown has begun.
         """
-        if self._paused is not None or self.unavailable:
+        if self._paused is not None or self.unavailable or self.closing:
             raise conflict or DomainError("backup_conflict", "Another storage operation is in progress.")
         self.release(request.get(REQUEST_KEY))
         return await asyncio.shield(self._start(operation))
@@ -118,10 +125,10 @@ class Runtime:
         """Run background ``operation`` exclusively, like ``exclusive`` without a request.
 
         Returns:
-            ``False`` without running it while another storage operation runs or
-            after storage became unavailable.
+            ``False`` without running it while another storage operation runs, after
+            storage became unavailable or once shutdown has begun.
         """
-        if self._paused is not None or self.unavailable:
+        if self._paused is not None or self.unavailable or self.closing:
             return False
         await asyncio.shield(self._start(operation))
         return True

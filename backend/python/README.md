@@ -40,12 +40,12 @@ command-line option wins over its variable:
 
 ## Code layout
 
-| Package                                              | Responsibility                                                                                                                                               |
-| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                          |
-| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                         |
-| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                             |
-| `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation and process control. |
+| Package                                              | Responsibility                                                                                                                                                                    |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                               |
+| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                              |
+| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                  |
+| `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control. |
 
 The API follows the TypeScript backend: JSON written like `JSON.stringify`
 (for example `1.0` becomes `1`), `express.json` body rules with a 1 MiB limit,
@@ -57,7 +57,7 @@ backend.
 
 ## API coverage
 
-70 of the 71 operations in `backend/src/openapi.json` are served:
+All 71 operations in `backend/src/openapi.json` are served:
 
 | Area               | Operations                                                                                                                                                                          |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -74,9 +74,8 @@ backend.
 | Backups            | `GET`, `POST /backups`; `GET`, `HEAD /backups/{filename}/download`; `DELETE /backups/{filename}`; `POST /backup-restores`; `GET`, `DELETE /backup-restores/{id}`; `POST …/confirm`  |
 | Automatic backups  | `GET`, `PUT /backups/schedule`                                                                                                                                                      |
 | Storage locations  | `GET`, `PUT`, `DELETE /storage-locations`                                                                                                                                           |
+| Updates            | `GET /application-update`                                                                                                                                                           |
 
-The remaining operation, `GET /application-update`, follows with the
-diagnostics port; until then the backend answers it like an unknown route.
 Cross-origin access (CORS), which the TypeScript backend grants to the
 development frontend, is intentionally not granted by the Local protection.
 
@@ -200,6 +199,33 @@ With `INVENTORY_DB_PATH` only the backups can move. `DELETE
 /storage-locations` discards a recorded move that has not been activated.
 The command-line restore and example operations need a fresh root with the
 default locations.
+
+## Updates, logs and shutdown
+
+`GET /application-update` compares the application version from the root
+`package.json` (packages keep the version they were built with) with the
+latest published release of the public GitHub repository. Like the
+TypeScript backend it sends no credentials, follows no redirects, uses no
+proxy, ends the whole check after seven seconds, shares one check between
+concurrent requests and pauses checks after a rate limit until GitHub's retry
+time. Certificates are verified with the system trust store; on Linux the
+distribution CA bundle is loaded explicitly, and `SSL_CERT_FILE` and
+`SSL_CERT_DIR` still apply. `Retry-After` dates are read as HTTP dates.
+
+The server writes `logs/inventory-manager.log` in the TypeScript line format,
+from `INVENTORY_LOG_LEVEL` on, and rotates it at 1,000,000 bytes into up to
+five numbered files. The log records startup, shutdown, manual backups and
+restores, and failures with their traceback; it never contains the API
+token. Uvicorn's own messages stay on standard error. Command-line operations
+do not write the log.
+
+On a signal or when the desktop parent closes its control stream, the
+backend refuses requests that have not started yet with `503`, stops
+automatic backups, finishes a running backup, restore or storage move, and
+then stops accepting connections. Running requests and downloads are
+completed without a time limit, as in the TypeScript backend. Finally the
+managed files are cleaned up, background work is awaited and the database is
+closed.
 
 ## Rows and cell values
 
