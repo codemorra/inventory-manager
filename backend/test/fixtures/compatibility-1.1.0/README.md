@@ -54,5 +54,8 @@ ordering expectations:
 | Append field after deletion  | Position 4            | Position 5                    |
 | Append option after deletion | Position 3            | Position 4                    |
 
-The backend test suite also validates a copy of the standalone database
-against the original migration and schema contract.
+The Python backend tests validate a copy of the standalone database against
+the original migration and schema contract. The frontend's Local integration
+tests run these HTTP checks in `current` mode against a fresh Python backend.
+The TypeScript backend of 1.1.0 is no longer in the tree (`git show
+2a4f3a0:backend/src/<path>`); `generate.mjs` needs a checkout of that revision.

@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import unittest
@@ -35,6 +36,7 @@ from inventory_local.database import (
 BACKEND = Path(__file__).resolve().parents[2]
 FIXTURE = BACKEND / "test" / "fixtures" / "compatibility-1.1.0" / "inventory.db"
 MIGRATIONS = load_migrations(BACKEND / "drizzle")
+STAMP = "2026-12-15T00:00:00.000Z"
 
 
 def fingerprint(path: Path) -> tuple[list[tuple], list[tuple]]:
@@ -56,6 +58,23 @@ class DatabaseStartupTest(unittest.TestCase):
         copied_bytes = source.read_bytes()
         self.assertEqual(prepare_database(source, MIGRATIONS), "existing")
         self.assertEqual(source.read_bytes(), copied_bytes)
+
+    def test_connections_enforce_foreign_keys_without_cascades_and_roll_back_failed_transactions(self) -> None:
+        prepare_database(self.path, MIGRATIONS)
+        inventory = "INSERT INTO inventories (id, created_at, updated_at, name) VALUES (?, ?, ?, ?)"
+        item = "INSERT INTO inventory_items (id, created_at, updated_at, inventory_id) VALUES (?, ?, ?, ?)"
+        with closing(connect(self.path)) as db:
+            self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone(), (1,))
+            db.execute(inventory, ("parent", STAMP, STAMP, "Synthetic inventory"))
+            db.execute(item, ("child", STAMP, STAMP, "parent"))
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "FOREIGN KEY constraint failed"):
+                db.execute("DELETE FROM inventories WHERE id = 'parent'")
+            db.execute("BEGIN")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute(inventory, ("rolled-back", STAMP, STAMP, "Must roll back"))
+                db.execute(item, ("orphan", STAMP, STAMP, "missing-inventory"))
+            db.execute("ROLLBACK")
+            self.assertEqual(db.execute("SELECT id FROM inventories").fetchall(), [("parent",)])
 
     def test_upgrade_exact_prefix(self) -> None:
         with closing(connect(self.path)) as db:

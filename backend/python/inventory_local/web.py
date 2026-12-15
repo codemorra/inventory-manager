@@ -1,7 +1,6 @@
 """Offline API documentation and the production frontend, as ``routes/docs.ts`` and ``frontend-serving.ts`` serve them."""
 
 import re
-import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -173,6 +172,5 @@ def serve_frontend(app: FastAPI, directory: Path, is_api: Callable[[str], bool])
 
 
 def docs_directory() -> Path:
-    """Locate ``openapi.json`` and ``docs-assets``: bundled in a package, else the TypeScript sources."""
-    here = Path(__file__).resolve()
-    return here.parent / "docs" if getattr(sys, "frozen", False) else here.parents[2] / "src"
+    """Locate ``openapi.json`` and ``docs-assets`` next to this module; the frozen package bundles them there."""
+    return Path(__file__).resolve().parent / "docs"

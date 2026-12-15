@@ -53,7 +53,7 @@ Keep these copies together with a record of the application version. A raw insta
 
 ## Environment variables
 
-The Python backend and the Electron launcher read process environment variables only. The reference TypeScript backend reads an optional `backend/.env`. Docker uses the environment defined in [compose.yaml](../compose.yaml) and [Dockerfile](../Dockerfile).
+The Python backend and the Electron launcher read process environment variables only. Docker uses the environment defined in [compose.yaml](../compose.yaml) and [Dockerfile](../Dockerfile).
 
 | Variable                 | Purpose / default                                                                |
 | ------------------------ | -------------------------------------------------------------------------------- |

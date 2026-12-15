@@ -50,17 +50,14 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: |
-            backend/package-lock.json
-            frontend/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
 
-      - name: Compare TypeScript and Python through the frontend services
+      - name: Run the frontend services against the Local backend
         working-directory: .
         run: |
-          npm --prefix backend ci
           npm --prefix frontend ci
-          INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
-            npm --prefix frontend run test -- test/local-python.integration.test.ts
+          INVENTORY_LOCAL_PYTHON="$PWD/backend/python/.venv/bin/python" \
+            npm --prefix frontend run test -- test/local-backend.integration.test.ts
 
   docker-image:
     name: Verify the local Docker image
@@ -90,8 +87,6 @@ jobs:
         include:
           - package: root
             directory: .
-          - package: backend
-            directory: backend
           - package: frontend
             directory: frontend
           - package: desktop
@@ -137,13 +132,11 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             frontend/package-lock.json
-            backend/package-lock.json
             desktop/package-lock.json
 
       - name: Install dependencies
         run: |
           npm ci
-          npm --prefix backend ci
           npm --prefix frontend ci
           npm --prefix desktop ci
 

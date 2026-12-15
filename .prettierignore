@@ -7,8 +7,8 @@
 **/.mypy_cache/
 **/.ruff_cache/
 **/drizzle/meta/
-backend/src/docs-assets/swagger-ui/
-backend/src/docs-assets/redoc/
+backend/python/inventory_local/docs/docs-assets/swagger-ui/
+backend/python/inventory_local/docs/docs-assets/redoc/
 InventoryData/
 build/
 .local/

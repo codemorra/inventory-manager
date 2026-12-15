@@ -9,10 +9,8 @@ frontend/dist-ssr/
 frontend/*.local
 
 # Backend
-/backend/src/generated/app-version.ts
 backend/.venv/
 node_modules/
-backend/dist/
 
 # Desktop
 /build/
