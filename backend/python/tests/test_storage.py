@@ -106,9 +106,17 @@ class RulesTest(unittest.TestCase):
             Path("/data"), 0, Path("/ui"), Path("/scratch"),
         ))
         self.assertEqual(load_configuration(arguments(), {}).port, 0)
+        self.assertEqual(
+            load_configuration(arguments(), {}).host, "127.0.0.1",
+        )
+        container = load_configuration(arguments(), {"INVENTORY_HOST": "0.0.0.0", "INVENTORY_PUBLIC_PORT": "8080"})
+        self.assertEqual((container.host, container.public_port), ("0.0.0.0", 8080))
+        for value in ("0", "65536", "http", "80.5"):
+            with self.assertRaises(ValueError, msg=value):
+                load_configuration(arguments(), {"INVENTORY_PUBLIC_PORT": value})
         for variable, value in (
             ("INVENTORY_DATA_DIR", ""), ("INVENTORY_DATA_DIR", "relative"), ("INVENTORY_DB_PATH", ""),
-            ("INVENTORY_FRONTEND_DIR", "frontend"), ("INVENTORY_HOST", "0.0.0.0"), ("INVENTORY_HOST", "localhost"),
+            ("INVENTORY_FRONTEND_DIR", "frontend"), ("INVENTORY_HOST", "::"), ("INVENTORY_HOST", "localhost"),
             ("INVENTORY_PORT", "0"), ("INVENTORY_PORT", "80.5"), ("INVENTORY_PORT", "port"),
             ("INVENTORY_LOG_LEVEL", "verbose"),
         ):
@@ -487,10 +495,10 @@ class ProcessTest(unittest.TestCase):
         self.assertFalse(state["dataMovable"])
         failed = subprocess.run(
             [sys.executable, "-m", "inventory_local"], cwd=BACKEND / "python",
-            env={**environment, "INVENTORY_HOST": "0.0.0.0"}, capture_output=True, text=True, timeout=15,
+            env={**environment, "INVENTORY_HOST": "192.168.1.5"}, capture_output=True, text=True, timeout=15,
         )
         self.assertEqual(failed.returncode, 1)
-        self.assertIn("listens only on 127.0.0.1", failed.stderr)
+        self.assertIn("listens only on 127.0.0.1 or, in a container, on 0.0.0.0", failed.stderr)
 
 
 if __name__ == "__main__":

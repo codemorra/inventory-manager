@@ -27,6 +27,12 @@ Same-origin browser writes require the exact loopback origin and the
 `--api-token-file` pointing to a private file containing a random URL-safe
 token (at least 32 characters) and send it as a bearer token without an Origin.
 
+In a container the service may listen on `0.0.0.0` (`INVENTORY_HOST`) while the
+host port is published on loopback only. `INVENTORY_PUBLIC_PORT` names that
+published port: `Host` and `Origin` may then be `localhost` or `127.0.0.1` with
+that port or with the listening port, and nothing else. Without it only
+`127.0.0.1` and the listening port are valid.
+
 The TypeScript environment variables apply with the same rules; a
 command-line option wins over its variable:
 
@@ -36,7 +42,8 @@ command-line option wins over its variable:
 | —                | `INVENTORY_DB_PATH`      | Fixed SQLite file; the data directory then cannot be moved             |
 | `--frontend-dir` | `INVENTORY_FRONTEND_DIR` | Built frontend to serve                                                |
 | `--port`         | `INVENTORY_PORT`         | Listening port; without both a free port is selected                   |
-| —                | `INVENTORY_HOST`         | Only `127.0.0.1` is accepted                                           |
+| —                | `INVENTORY_HOST`         | `127.0.0.1`, or `0.0.0.0` inside a container                           |
+| —                | `INVENTORY_PUBLIC_PORT`  | Host port a container publishes; Host and Origin may use it too        |
 | —                | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                      |
 | `--temp-dir`     | —                        | Temporary working directory, as the desktop passes it (default `temp`) |
 | `--dev-origin`   | —                        | Development origin granted CORS (repeatable, source runs only)         |

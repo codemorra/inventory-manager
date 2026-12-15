@@ -194,8 +194,8 @@ def main() -> int:
             cleanup_backup_workspaces(paths)
             state = prepare_database(paths.database, migrations)
             serve(
-                paths, base, configuration.port, state, token, migrations, frontend, parent_closed,
-                frozenset(args.dev_origin),
+                paths, base, configuration.host, configuration.port, configuration.public_port, state, token,
+                migrations, frontend, parent_closed, frozenset(args.dev_origin),
             )
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError, StartupFailed) as error:
         if logged:
@@ -216,18 +216,20 @@ def main() -> int:
 
 
 def serve(
-    paths: LocalPaths, base: LocalPaths, requested_port: int, state: str, api_token: str | None,
-    migrations: tuple[Migration, ...], frontend: Path | None, parent_closed: Event | None,
+    paths: LocalPaths, base: LocalPaths, host: str, requested_port: int, public_port: int | None, state: str,
+    api_token: str | None, migrations: tuple[Migration, ...], frontend: Path | None, parent_closed: Event | None,
     dev_origins: frozenset[str],
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", requested_port))
+        listener.bind((host, requested_port))
         port = listener.getsockname()[1]
-        app = create_app(port, api_token, paths, base, migrations, frontend, dev_origins=dev_origins)
+        app = create_app(
+            port, api_token, paths, base, migrations, frontend, dev_origins=dev_origins, public_port=public_port,
+        )
         config = uvicorn.Config(
             app,
-            host="127.0.0.1",
+            host=host,
             port=port,
             proxy_headers=False,
             access_log=False,

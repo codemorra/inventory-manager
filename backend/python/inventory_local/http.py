@@ -95,7 +95,7 @@ class DevOrigins:
 def create_app(
     port: int, api_token: str | None, paths: LocalPaths, base: LocalPaths,
     migrations: tuple[Migration, ...], frontend: Path | None = None, updates: UpdateChecker | None = None,
-    dev_origins: frozenset[str] = frozenset(), docs: Path | None = None,
+    dev_origins: frozenset[str] = frozenset(), docs: Path | None = None, public_port: int | None = None,
 ) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database.
 
@@ -110,13 +110,15 @@ def create_app(
         updates: The update checker; by default for the application version against GitHub.
         dev_origins: Development origins granted CORS and allowed to write with the local header.
         docs: The directory with ``openapi.json`` and ``docs-assets``.
+        public_port: The host port a container publishes. Host and Origin may then also name
+            ``localhost`` or ``127.0.0.1`` with that port; without it only ``127.0.0.1`` and ``port`` are valid.
 
     Raises:
         OSError, ValueError: The application version, API documentation or frontend is unavailable.
     """
-    authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
-    origin = f"http://{authority}"
-    write_origins = {origin, *dev_origins}
+    names = ("127.0.0.1",) if public_port is None else ("127.0.0.1", "localhost")
+    authorities = {name if number == 80 else f"{name}:{number}" for name in names for number in {port, public_port or port}}
+    write_origins = {f"http://{authority}" for authority in authorities} | dev_origins
     runtime = Runtime()
     version = application_version()
     updates = updates or UpdateChecker(version)
@@ -267,7 +269,8 @@ def create_app(
             request.scope["path"] = path[:-1]
         # Treat duplicate authority or Origin headers as ambiguous. The custom header
         # prevents browser forms from issuing a write; CORS alone grants no write.
-        if request.headers.getlist("host") != [authority]:
+        host = request.headers.getlist("host")
+        if len(host) != 1 or host[0] not in authorities:
             return error_response(400, "Invalid local Host.")
         # Like Express, a response reports the generation its request was dispatched with.
         generation = runtime.generation

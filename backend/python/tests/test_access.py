@@ -111,5 +111,45 @@ class AccessProtectionTest(unittest.TestCase):
             self.assertEqual(status, 200)
 
 
+class PublishedPortTest(unittest.TestCase):
+    """A container names its published port; every other host, port and origin stays rejected."""
+
+    PUBLIC = 8080
+
+    def call(self, app, method: str, path: str, host: str, **headers: str) -> int:
+        return request(app, method, path, headers={"host": host, **headers})[0]
+
+    def test_host_and_origin_accept_only_the_listed_names_and_ports(self) -> None:
+        with TemporaryDirectory() as directory:
+            container = local_app(Path(directory) / "container", public_port=self.PUBLIC)
+            plain = local_app(Path(directory) / "plain")
+            for host in (f"localhost:{self.PUBLIC}", f"127.0.0.1:{self.PUBLIC}", f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+                with self.subTest(host=host):
+                    self.assertEqual(self.call(container, "GET", "/api/inventories", host), 200)
+            for host in ("localhost", "localhost:9999", f"[::1]:{self.PUBLIC}", f"attacker.test:{self.PUBLIC}"):
+                with self.subTest(host=host):
+                    self.assertEqual(self.call(container, "GET", "/api/inventories", host), 400)
+            # Without a published port the loopback address and listening port remain the only authority.
+            self.assertEqual(self.call(plain, "GET", "/api/inventories", f"localhost:{PORT}"), 400)
+            self.assertEqual(self.call(plain, "GET", "/api/inventories", f"127.0.0.1:{self.PUBLIC}"), 400)
+            published = {"host": f"localhost:{self.PUBLIC}", "x-inventory-local": "1"}
+            body = json.dumps({"name": "Published"}).encode()
+            accepted = request(container, "POST", "/api/inventories", body=body, headers={
+                **published, **JSON, "origin": f"http://localhost:{self.PUBLIC}",
+            })
+            self.assertEqual(accepted[0], 201)
+            before = state(Path(directory) / "container")
+            for denied in (
+                {"origin": "http://localhost:9999"}, {"origin": f"http://attacker.test:{self.PUBLIC}"},
+                {"origin": f"http://[::1]:{self.PUBLIC}"}, {},
+            ):
+                with self.subTest(denied=denied):
+                    status, _, _ = request(container, "POST", "/api/inventories", body=body, headers={
+                        **published, **JSON, **denied,
+                    })
+                    self.assertEqual(status, 403)
+            self.assertEqual(state(Path(directory) / "container"), before)
+
+
 if __name__ == "__main__":
     unittest.main()

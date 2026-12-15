@@ -67,7 +67,9 @@ async def exchange(
 ) -> None:
     """Send one request on the running loop and collect the response messages in ``sent``."""
     path, _, query = path.partition("?")
-    raw_headers = [(b"host", f"127.0.0.1:{PORT}".encode())]
+    given = {name.lower() for name in headers or {}}
+    # A caller-supplied ``host`` replaces the default instead of being sent twice.
+    raw_headers = [] if "host" in given else [(b"host", f"127.0.0.1:{PORT}".encode())]
     raw_headers += [(name.lower().encode(), value.encode()) for name, value in (headers or {}).items()]
     if body is not None:
         raw_headers.append((b"content-length", str(len(body)).encode()))
