@@ -137,6 +137,13 @@ async function build() {
         "uvicorn.lifespan.on",
         "--hidden-import",
         "sqlalchemy.dialects.sqlite.pysqlite",
+        // SQLAlchemy's hook lists optional drivers for other databases; Local uses the standard library only.
+        "--exclude-module",
+        "pysqlite2",
+        "--exclude-module",
+        "MySQLdb",
+        "--exclude-module",
+        "psycopg2",
         join(project, "freeze_local.py"),
       ],
       {

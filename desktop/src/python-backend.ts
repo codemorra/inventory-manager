@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { connectBackend, type BackendProcess } from "./backend-controller.js";
+import type { DesktopPaths } from "./paths.js";
 
 class PythonControl extends EventEmitter implements BackendProcess {
   constructor(private readonly child: ChildProcessWithoutNullStreams) {
@@ -43,7 +44,7 @@ class PythonControl extends EventEmitter implements BackendProcess {
 /** Launch the frozen Local backend using inherited private process streams. */
 export function startPythonBackend(
   runtimeDirectory: string,
-  storageRoot: string,
+  paths: DesktopPaths,
   environment: NodeJS.ProcessEnv,
   onUnexpectedExit: (error: Error) => void,
 ) {
@@ -54,7 +55,13 @@ export function startPythonBackend(
   );
   const child = spawn(
     executable,
-    ["--data-root", storageRoot, "--desktop-control"],
+    [
+      "--data-root",
+      paths.storageRoot,
+      "--temp-dir",
+      paths.tempDirectory,
+      "--desktop-control",
+    ],
     { env: environment, stdio: "pipe", windowsHide: true },
   );
   return connectBackend(new PythonControl(child), onUnexpectedExit);

@@ -27,8 +27,15 @@ def storage_path(value: str) -> Path:
 
 
 def canonical_path(path: Path | str) -> str:
-    """Resolve links of the existing ancestors, so aliases participate in overlap checks."""
-    return os.path.realpath(path)
+    """Resolve links of the existing ancestors, so aliases participate in overlap checks.
+
+    Only missing path parts are tolerated, like ``realpath`` with ENOENT handling in TypeScript; other
+    errors (permissions, link loops, a file used as directory) must not weaken the overlap check.
+
+    Raises:
+        OSError: An existing ancestor cannot be resolved.
+    """
+    return os.path.realpath(path, strict=os.path.ALLOW_MISSING)
 
 
 def contains(parent: Path | str, child: Path | str) -> bool:

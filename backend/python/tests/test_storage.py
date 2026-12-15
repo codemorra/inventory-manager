@@ -123,6 +123,23 @@ class RulesTest(unittest.TestCase):
             with self.subTest(variable=variable, value=value), self.assertRaises(ValueError):
                 load_configuration(arguments(), {variable: value})
 
+    def test_overlap_check_fails_instead_of_ignoring_unresolvable_ancestors(self) -> None:
+        root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        (root / "file").write_text("not a directory")
+        (root / "loop-a").symlink_to(root / "loop-b")
+        (root / "loop-b").symlink_to(root / "loop-a")
+        base = LocalPaths.for_root(root / "application")
+        for blocked in (root / "file" / "data", root / "loop-a" / "data"):
+            with self.subTest(blocked=blocked), self.assertRaises(OSError):
+                base.located({"dataDirectory": str(blocked)}).validate()
+        # Missing parts remain fine, as in TypeScript.
+        base.located({"dataDirectory": str(root / "missing" / "deeper")}).validate()
+        if os.name != "nt" and os.geteuid() != 0:
+            (root / "closed").mkdir(mode=0)
+            self.addCleanup((root / "closed").chmod, 0o700)
+            with self.assertRaises(PermissionError):
+                base.located({"dataDirectory": str(root / "closed" / "data")}).validate()
+
     def test_layout_rejects_overlapping_locations_including_aliases(self) -> None:
         root = Path(self.enterContext(TemporaryDirectory())).resolve()
         base = LocalPaths.for_root(root / "application")
