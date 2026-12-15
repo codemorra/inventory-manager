@@ -1165,7 +1165,14 @@ function recorder(origin: string, token: string) {
           return ids.get(id)!;
         },
       )
-      .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>");
+      .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>")
+      // Creation times in generated backup filenames.
+      .replace(/\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-\d{3}Z/g, "<time>");
+  // Backup ZIPs and their database pages are encoded differently by each backend.
+  const sizes = (path: string, text: string) =>
+    path.startsWith("/backups")
+      ? text.replace(/"byte_size":\d+/g, '"byte_size":"<zip size>"')
+      : text;
   const call: Call = async (method, path, body) => {
     const response = await networkFetch(`${origin}/api${path}`, {
       method,
@@ -1180,7 +1187,7 @@ function recorder(origin: string, token: string) {
       request: `${method} ${normalize(path)}`,
       status: response.status,
       cache: response.headers.get("cache-control"),
-      body: normalize(text),
+      body: sizes(path, normalize(text)),
     });
     return (text ? JSON.parse(text) : {}) as { id: string };
   };
@@ -1206,10 +1213,13 @@ function recorder(origin: string, token: string) {
           "cache-control",
           "x-content-type-options",
           "content-security-policy",
-        ].map((name) => [name, response.headers.get(name)]),
+        ].map((name) => {
+          const value = response.headers.get(name);
+          return [name, value === null ? null : normalize(value)];
+        }),
       ),
       body: json
-        ? normalize(bytes.toString("utf8")).replace(
+        ? sizes(path, normalize(bytes.toString("utf8"))).replace(
             /("filename":"[^"]*\.zip","byte_size":)\d+/,
             "$1<zip size>",
           )
@@ -2496,7 +2506,7 @@ test.skipIf(!python)(
     const children: ChildProcess[] = [];
     try {
       const root = join(work, "python");
-      // HTTP restore and CORS follow in 04; prepare the corpus by CLI.
+      // The HTTP restore part also checks CORS, which follows with the API modes; restore by CLI.
       await run(
         python!,
         [
@@ -2825,4 +2835,409 @@ test.skipIf(!python)(
     }
   },
   30_000,
+);
+
+/** Exercise manual backups, the catalog and restores, including their failures. */
+async function backupScenario(call: Call, raw: Raw) {
+  await call("GET", "/backups");
+  const inventory = await call("POST", "/inventories", { name: "Backed up" });
+  const base = `/inventories/${inventory.id}`;
+  const files = await call("POST", `${base}/fields`, {
+    name: "Files",
+    field_type: "attachment",
+  });
+  const file = await raw(
+    "POST",
+    `${base}/fields/${files.id}/attachments`,
+    {
+      "Content-Type": "application/octet-stream",
+      "X-File-Name": "saved.txt",
+    },
+    Buffer.from("saved original"),
+  );
+  await call("POST", `${base}/items`, {
+    values: [{ field_id: files.id, value: [file.id] }],
+  });
+  const backup = (await call("POST", "/backups")) as unknown as {
+    filename: string;
+  };
+  await call("GET", "/backups");
+  const download = `/backups/${backup.filename}/download`;
+  await raw("HEAD", download, {}, undefined, true);
+  const { bytes } = await raw("GET", download, {}, undefined, true);
+  await call("GET", "/backups/not-a-backup/download");
+  await call("DELETE", "/backups/not-a-backup");
+  await call("POST", "/backup-restores", {});
+  await call("POST", "/backup-restores", { filename: 1, extra: true });
+  await call("POST", "/backup-restores", { filename: "missing.zip" });
+  await raw(
+    "POST",
+    "/backup-restores",
+    { "Content-Type": "text/plain" },
+    Buffer.from("x"),
+  );
+  const zip = { "Content-Type": "application/zip" };
+  await raw("POST", "/backup-restores", zip, Buffer.from("invalid ZIP"));
+  await call("GET", "/backup-restores/not-a-uuid");
+  await call("GET", `/backup-restores/${randomUUID()}`);
+  await call("DELETE", `/backup-restores/${randomUUID()}`);
+  const uploaded = await raw("POST", "/backup-restores", zip, bytes);
+  await call("DELETE", `/backup-restores/${uploaded.id}`);
+  await call("POST", `/backup-restores/${uploaded.id}/confirm`);
+  const preview = await call("POST", "/backup-restores", {
+    filename: backup.filename,
+  });
+  await call("GET", `/backup-restores/${preview.id}`);
+  await call("POST", "/inventories", { name: "Later" });
+  // The preview owns a copy, so the selected backup can be deleted meanwhile.
+  await call("DELETE", `/backups/${backup.filename}`);
+  await call("POST", `/backup-restores/${preview.id}/confirm`);
+  await call("POST", `/backup-restores/${preview.id}/confirm`);
+  await call("GET", `/backup-restores/${preview.id}`);
+  await call("GET", "/inventories");
+  await call("GET", `${base}/items`);
+  await call("GET", "/backups");
+}
+
+/** Download the latest backup of one backend for a restore on the other. */
+async function latestBackup(call: Call, raw: Raw) {
+  const [latest] = (await call("GET", "/backups")) as unknown as {
+    filename: string;
+  }[];
+  return (
+    await raw(
+      "GET",
+      `/backups/${latest!.filename}/download`,
+      {},
+      undefined,
+      true,
+    )
+  ).bytes;
+}
+
+/** Restore an uploaded backup and read the restored data back. */
+async function restoreUpload(call: Call, raw: Raw, archive: Buffer) {
+  const preview = await raw(
+    "POST",
+    "/backup-restores",
+    { "Content-Type": "application/zip" },
+    archive,
+  );
+  await call("POST", `/backup-restores/${preview.id}/confirm`);
+  const inventories = (await call("GET", "/inventories")) as unknown as {
+    id: string;
+  }[];
+  for (const inventory of inventories)
+    await call("GET", `/inventories/${inventory.id}/items`);
+}
+
+test.skipIf(!python)(
+  "backup and restore requests match TypeScript and each backend restores the other's backups",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-backups-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const origins = await Promise.all([
+        startTsBackend(join(work, "ts"), children),
+        startPythonBackend(join(work, "python"), tokenFile, children),
+      ]);
+      const [ts, py] = origins.map((origin) => recorder(origin, apiToken));
+      await backupScenario(ts.call, ts.raw);
+      await backupScenario(py.call, py.raw);
+      // Both safety backups hold the data from before the restore, including "Later".
+      const fromTs = await latestBackup(ts.call, ts.raw);
+      const fromPython = await latestBackup(py.call, py.raw);
+      await restoreUpload(ts.call, ts.raw, fromPython);
+      await restoreUpload(py.call, py.raw, fromTs);
+      expect(
+        new Set(ts.log.map((entry) => (entry as { status: number }).status)),
+      ).toEqual(new Set([200, 201, 204, 404, 415, 422]));
+      expect(py.log).toEqual(ts.log);
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+test.skipIf(!python)(
+  "after a restore the frontend services reject unsaved drafts and stale data generations like TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-generation-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const [ts, py] = await Promise.all([
+        startTsBackend(join(work, "ts"), children),
+        startPythonBackend(join(work, "python"), tokenFile, children),
+      ]);
+      const results = [];
+      for (const [origin, usePython] of [
+        [ts, false],
+        [py, true],
+      ] as const) {
+        const [inventories, definitions, rows] = await clients(
+          origin,
+          usePython,
+        );
+        const backups = await import("../src/services/backups");
+        const inventory = await inventories.createInventory({
+          name: "Restorable",
+        });
+        const label = await definitions.createInventoryField(inventory.id, {
+          name: "Label",
+        });
+        const row = await rows.createInventoryItem(inventory.id, {
+          values: [{ field_id: label.id, value: "Saved" }],
+        });
+        const backup = await backups.createBackup();
+        await inventories.createInventory({ name: "Later" });
+        const [current] = (await inventories.getInventories()).filter(
+          (entry) => entry.id === inventory.id,
+        );
+        const draft: UpdateInventoryItemsInput = {
+          expected_configuration_revision: current!.configuration_revision,
+          items: [
+            {
+              item_id: row.id,
+              expected_revision: row.revision,
+              values: [{ field_id: label.id, value: "Unsaved draft" }],
+            },
+          ],
+        };
+        const health = await networkFetch(`${origin}/api/health`);
+        const pinned = health.headers.get("x-inventory-generation")!;
+        await health.arrayBuffer();
+        const preview = await backups.prepareBackupRestore(backup.filename);
+        const receipt = await backups.confirmBackupRestore(preview.id);
+        const failures = [];
+        for (const pending of [
+          rows.updateInventoryItems(inventory.id, draft),
+          inventories.getInventories(),
+        ])
+          failures.push(
+            await pending.then(
+              () => "accepted",
+              (error: ApiError) => `${error.status} ${error.code}`,
+            ),
+          );
+        // A write queued with the old generation is refused by the backend itself.
+        const stale = await networkFetch(`${origin}/api/inventories`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiToken}`,
+            "X-Inventory-Generation": pinned,
+          },
+          body: JSON.stringify({ name: "Stale" }),
+        });
+        failures.push(
+          `${stale.status} ${((await stale.json()) as { detail: { code: string } }).detail.code}`,
+        );
+        expect(stale.headers.get("x-inventory-generation")).not.toBe(pinned);
+        const [fresh, , freshRows] = await clients(origin, usePython);
+        results.push({
+          preview: {
+            status: preview.status,
+            counts: preview.counts,
+            kind: preview.backup.kind,
+          },
+          receipt: receipt.backup_id === backup.id,
+          failures,
+          inventories: (await fresh.getInventories()).map(
+            (entry) => entry.name,
+          ),
+          values: (await freshRows.getInventoryItems(inventory.id)).map(
+            (entry) => entry.values.map((cell) => cell.value),
+          ),
+        });
+      }
+      expect(results[0]).toEqual({
+        preview: {
+          status: "ready",
+          counts: { inventories: 1, items: 1, attachments: 0 },
+          kind: "manual",
+        },
+        receipt: true,
+        failures: [
+          "409 application_data_changed",
+          "409 application_data_changed",
+          "409 application_data_changed",
+        ],
+        inventories: ["Restorable"],
+        values: [["Saved"]],
+      });
+      expect(results[1]).toEqual(results[0]);
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
+const tsInterruptedRestore = `
+import { randomUUID } from "node:crypto";
+import { mkdtemp, rename } from "node:fs/promises";
+import { join } from "node:path";
+import { loadConfig } from "./src/config.ts";
+import { initializeStorage } from "./src/storage.ts";
+import { openDatabase } from "./src/db/connection.ts";
+import { createServices } from "./src/services.ts";
+import { createBackup } from "./src/backups/service.ts";
+import { verifyBackup } from "./src/backups/archive.ts";
+import {
+  commitRestore, publishRestore, restoreContainers, stageRestore,
+} from "./src/backups/restore-storage.ts";
+const config = loadConfig({ INVENTORY_DATA_DIR: process.env.INVENTORY_DATA_DIR });
+await initializeStorage(config);
+const connection = openDatabase(config.databasePath);
+const services = createServices(connection.db);
+services.inventories.create({ name: "Backed up" });
+const backup = await createBackup(config, connection);
+services.inventories.create({ name: "Current" });
+const safety = await createBackup(config, connection, "pre-restore");
+const workspace = await mkdtemp(join(config.tempDirectory, "restore-check-"));
+const manifest = await verifyBackup(join(config.backupsDirectory, backup.filename), workspace, true);
+const id = randomUUID();
+const journal = await stageRestore(config, workspace, manifest, {
+  id, backup_id: manifest.id, safety_backup: safety.filename, completed_at: new Date().toISOString(),
+});
+connection.close();
+if (process.env.POINT === "committed") {
+  await publishRestore(journal);
+  await commitRestore(config, journal);
+} else {
+  const [database] = restoreContainers(journal);
+  await rename(config.databasePath, join(database, "previous"));
+  await rename(join(database, "incoming"), config.databasePath);
+}
+console.log(JSON.stringify({ id }));
+`;
+
+const pythonInterruptedRestore = `
+import json, os, sys, uuid
+from contextlib import closing
+from pathlib import Path
+from inventory_domain.identity import new_id, timestamp
+from inventory_local.backups import create_backup, verify_backup
+from inventory_local.database import connect, load_migrations, prepare_database
+from inventory_local.exchange import private_workspace
+from inventory_local.paths import LocalPaths
+from inventory_local.restores import commit_restore, publish_restore, restore_containers, stage_restore
+root, point = Path(sys.argv[1]), sys.argv[2]
+paths = LocalPaths.for_root(root)
+paths.config_directory.mkdir(parents=True)
+paths.create_directories()
+prepare_database(paths.database, load_migrations(Path("..") / "drizzle"))
+def add(name):
+    with closing(connect(paths.database)) as db:
+        db.execute("INSERT INTO inventories (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                   (new_id(), name, timestamp(), timestamp()))
+add("Backed up")
+backup = create_backup(paths)
+add("Current")
+safety = create_backup(paths, "pre-restore")
+workspace = private_workspace(paths.temp, "restore-check")
+manifest = verify_backup(paths.backups / backup["filename"], workspace, True)
+restore_id = str(uuid.uuid4())
+journal = stage_restore(paths, workspace, manifest, {
+    "id": restore_id, "backup_id": manifest["id"], "safety_backup": safety["filename"],
+    "completed_at": timestamp(),
+})
+if point == "committed":
+    publish_restore(journal)
+    commit_restore(paths, journal)
+else:
+    database, _ = restore_containers(journal)
+    os.rename(paths.database, database / "previous")
+    os.rename(database / "incoming", paths.database)
+print(json.dumps({"id": restore_id}))
+`;
+
+test.skipIf(!python)(
+  "each backend recovers a restore the other one interrupted",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-recovery-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      for (const point of ["database-published", "committed"])
+        for (const writer of ["ts", "python"] as const) {
+          const root = join(work, `${writer}-${point}`);
+          const { stdout } =
+            writer === "ts"
+              ? await run(
+                  process.execPath,
+                  [
+                    "--import",
+                    "tsx",
+                    "--input-type=module",
+                    "-e",
+                    tsInterruptedRestore,
+                  ],
+                  {
+                    cwd: backend,
+                    env: {
+                      ...process.env,
+                      INVENTORY_DATA_DIR: root,
+                      POINT: point,
+                    },
+                  },
+                )
+              : await run(
+                  python!,
+                  ["-c", pythonInterruptedRestore, root, point],
+                  { cwd: pythonDirectory },
+                );
+          const { id } = JSON.parse(stdout) as { id: string };
+          const origin =
+            writer === "ts"
+              ? await startPythonBackend(root, tokenFile, children)
+              : await startTsBackend(root, children);
+          const committed = point === "committed";
+          const names = (
+            (await (
+              await networkFetch(`${origin}/api/inventories`)
+            ).json()) as { name: string }[]
+          ).map((entry) => entry.name);
+          expect([writer, point, names.sort()]).toEqual([
+            writer,
+            point,
+            committed ? ["Backed up"] : ["Backed up", "Current"],
+          ]);
+          const status = await networkFetch(
+            `${origin}/api/backup-restores/${id}`,
+          );
+          expect([writer, point, status.status]).toEqual([
+            writer,
+            point,
+            committed ? 200 : 404,
+          ]);
+          if (committed)
+            expect(
+              ((await status.json()) as { receipt: { id: string } }).receipt.id,
+            ).toBe(id);
+          else await status.arrayBuffer();
+          await expect(
+            readFile(join(root, "config", ".restore-journal.json")),
+          ).rejects.toMatchObject({ code: "ENOENT" });
+          await stopChild(children.pop()!);
+        }
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  60_000,
 );

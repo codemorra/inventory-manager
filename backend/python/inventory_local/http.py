@@ -7,17 +7,21 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from secrets import compare_digest
-from uuid import uuid4
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from .attachments import ManagedOriginals
+from .backups import BackupCatalog
 from .contract import ApiResponse, error_response, install_error_handlers
+from .database import Migration
 from .exports import Exports
 from .imports import Imports
+from .paths import LocalPaths
+from .restores import Restores
 from .routes import local_routes
+from .runtime import RequestBarrier, Runtime, StorageOperations
 from .sqlite import SqliteStore
 from .table_imports import TableImports
 
@@ -26,23 +30,29 @@ CLEANUP_EXEMPT = re.compile(r"/api/storage-locations(?:/|\Z)", re.I)
 MAINTENANCE_INTERVAL = 60
 logger = logging.getLogger(__name__)
 NO_STORE_PATHS = re.compile(
-    r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences|inventory-table-imports)(?:/|\Z)", re.I
+    r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences|inventory-table-imports"
+    r"|backups|backup-restores)(?:/|\Z)",
+    re.I,
 )
 
 
 def create_app(
-    port: int, state: str, api_token: str | None, root: Path, frontend: Path | None = None,
+    port: int, state: str, api_token: str | None, root: Path, migrations: tuple[Migration, ...],
+    frontend: Path | None = None,
 ) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database."""
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
-    generation = str(uuid4())
-    store = SqliteStore(root / "data" / "inventory.db")
-    originals = ManagedOriginals(root / "data" / "attachments", store)
-    exports = Exports(store, originals, root / "temp")
-    imports = Imports(store, originals, root / "temp")
+    paths = LocalPaths.for_root(root)
+    runtime = Runtime()
+    store = SqliteStore(paths.database)
+    originals = ManagedOriginals(paths.attachments, store)
+    exports = Exports(store, originals, paths.temp)
+    imports = Imports(store, originals, paths.temp)
     tables = TableImports(store)
-    cleanups: set[asyncio.Future] = set()
+    catalog = BackupCatalog(paths)
+    restores = Restores(paths, catalog, migrations)
+    operations = StorageOperations(runtime, paths, migrations, restores, exports, imports, tables)
 
     def clean(sweep: bool) -> None:
         try:
@@ -52,12 +62,12 @@ def create_app(
 
     def schedule_cleanup() -> None:
         """Remove originals of committed deletions without delaying the response."""
-        future = asyncio.get_running_loop().run_in_executor(None, clean, False)
-        cleanups.add(future)
-        future.add_done_callback(cleanups.discard)
+        runtime.track(asyncio.get_running_loop().run_in_executor(None, clean, False))
 
     def maintain_files() -> None:
-        for clean_files in (lambda: originals.cleanup(sweep=True), exports.cleanup, imports.cleanup, tables.cleanup):
+        for clean_files in (
+            lambda: originals.cleanup(sweep=True), exports.cleanup, imports.cleanup, tables.cleanup, restores.cleanup,
+        ):
             try:
                 clean_files()
             except Exception:
@@ -66,7 +76,9 @@ def create_app(
     async def maintain() -> None:
         while True:
             await asyncio.sleep(MAINTENANCE_INTERVAL)
-            await asyncio.to_thread(maintain_files)
+            # Exclusive storage operations drain tracked work and skip passes meanwhile.
+            if not runtime.paused and not runtime.unavailable:
+                await runtime.track(asyncio.ensure_future(asyncio.to_thread(maintain_files)))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -77,13 +89,13 @@ def create_app(
             yield
         finally:
             maintenance.cancel()
-            await asyncio.gather(maintenance, *cleanups, return_exceptions=True)
+            await asyncio.gather(maintenance, *runtime.background(), return_exceptions=True)
 
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None,
         default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
-    app.include_router(local_routes(root, store, originals, exports, imports, tables))
+    app.include_router(local_routes(root, store, originals, exports, imports, tables, catalog, restores, operations))
     install_error_handlers(app)
 
     @app.middleware("http")
@@ -98,6 +110,8 @@ def create_app(
         # prevents browser forms from issuing a write, and we never grant CORS.
         if request.headers.getlist("host") != [authority]:
             return error_response(400, "Invalid local Host.")
+        # Like Express, a response reports the generation its request was dispatched with.
+        generation = runtime.generation
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origins = request.headers.getlist("origin")
             if origins:
@@ -137,6 +151,9 @@ def create_app(
             # carries it, except body parser failures that occur earlier.
             response.headers["Cache-Control"] = "no-store"
         return response
+
+    # Added last, so it wraps the request checks above.
+    app.add_middleware(RequestBarrier, runtime=runtime)
 
     @app.get("/api/health")
     async def health() -> dict[str, str]:

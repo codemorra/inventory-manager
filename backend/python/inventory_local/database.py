@@ -49,9 +49,16 @@ def load_migrations(directory: Path) -> tuple[Migration, ...]:
     return tuple(migrations)
 
 
-def connect(path: str | Path) -> sqlite3.Connection:
-    """Return a SQLite connection with foreign keys enabled and explicit transactions."""
-    connection = sqlite3.connect(path, autocommit=True)
+def connect(path: str | Path, *, read_only: bool = False) -> sqlite3.Connection:
+    """Return a SQLite connection with foreign keys enabled and explicit transactions.
+
+    Args:
+        read_only: Open an existing file without write access, like ``readonly`` in better-sqlite3.
+    """
+    if read_only:
+        connection = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", autocommit=True, uri=True)
+    else:
+        connection = sqlite3.connect(path, autocommit=True)
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA trusted_schema = OFF")
     return connection
@@ -83,11 +90,13 @@ def validate_schema(
     migrations: tuple[Migration, ...],
     *,
     allow_upgrade: bool = False,
+    integrity: bool = True,
 ) -> int:
     """Return the applied migration count or reject a schema or history mismatch.
 
     A pristine database and exact historical prefixes are accepted only for startup
     migration. A restore candidate must already match the complete schema.
+    ``integrity=False`` leaves the integrity checks to the caller.
     """
     schema = connection.execute(SCHEMA_QUERY).fetchall()
     if not schema and allow_upgrade:
@@ -106,7 +115,8 @@ def validate_schema(
             or schema != expected.execute(SCHEMA_QUERY).fetchall()
         ):
             raise IncompatibleDatabase("The database schema or Drizzle migration hashes differ.")
-    check_integrity(connection)
+    if integrity:
+        check_integrity(connection)
     return applied
 
 

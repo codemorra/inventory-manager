@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from inventory_domain.identity import new_id, timestamp
 
 from .database import Migration
-from .exchange import restore_backup
+from .restores import restore_fresh
 from .sqlite import SqliteStore
 
 
@@ -17,7 +17,7 @@ def prepare_example(backup: Path, root: Path, migrations: tuple[Migration, ...])
         raise ValueError("Choose a fresh copied root for the example.")
     with TemporaryDirectory(prefix=".example-", dir=root) as work:
         staging = Path(work)
-        restore_backup(backup, staging, migrations)
+        restore_fresh(backup, staging / "data", migrations)
         store = SqliteStore(staging / "data" / "inventory.db")
         with store.transaction(write=True) as tx:
             db = tx.connection

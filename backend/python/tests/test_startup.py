@@ -106,6 +106,8 @@ class LocalStartupTest(unittest.TestCase):
                         healthy = client.getresponse()
                         self.assertEqual(healthy.status, 200)
                         self.assertEqual(json.load(healthy)["database"], "initialized")
+                        # A restore replaces the attachment directory, so startup creates it.
+                        self.assertTrue((root / "data" / "attachments").is_dir())
                         client.request("GET", "/api/health", headers={"Host": "127.0.0.1:42"})
                         self.assertEqual(client.getresponse().status, 400)
                     second = subprocess.run(

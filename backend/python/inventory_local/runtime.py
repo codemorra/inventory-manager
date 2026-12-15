@@ -1,0 +1,278 @@
+"""Exclusive storage operations under a request and background-work barrier.
+
+Port of the backup and restore coordination in ``server.ts`` and of
+``runtime-activity.ts``: an exclusive operation holds new requests, waits for
+running requests and tracked background work, and then runs alone.
+"""
+
+import asyncio
+import logging
+from collections.abc import Awaitable, Callable
+from contextlib import closing
+from uuid import uuid4
+
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from inventory_domain.backups import RestoreJournal, RestoreReceipt
+from inventory_domain.errors import DomainError
+from inventory_domain.identity import timestamp
+
+from .backups import CreatedBackup, create_backup
+from .database import Migration, connect, prepare_database
+from .exports import Exports
+from .imports import Imports
+from .paths import LocalPaths
+from .restores import (
+    CheckedRestore, Restores, assert_restore_idle, commit_restore, publish_restore, read_restore_receipt,
+    recover_restore, stage_restore,
+)
+from .table_imports import TableImports
+
+REQUEST_KEY = "inventory.request"
+UNAVAILABLE = (
+    b'{"detail":{"code":"application_settings_unavailable","message":"Application storage is unavailable."}}'
+)
+logger = logging.getLogger(__name__)
+
+
+class Runtime:
+    """Track requests and background work, and run storage operations exclusively.
+
+    All methods run on the event loop.
+    """
+
+    def __init__(self) -> None:
+        self.generation = str(uuid4())
+        self.unavailable = False
+        self._paused: asyncio.Future | None = None
+        self._requests: set[object] = set()
+        self._work: set[asyncio.Future] = set()
+        self._operation: asyncio.Future | None = None
+        self._changed = asyncio.Event()
+
+    @property
+    def paused(self) -> bool:
+        return self._paused is not None
+
+    def track(self, work: asyncio.Future) -> asyncio.Future:
+        """Join background work, such as a cleanup pass, to the barrier."""
+        self._work.add(work)
+
+        def done(_future: asyncio.Future) -> None:
+            self._work.discard(work)
+            self._changed.set()
+
+        work.add_done_callback(done)
+        return work
+
+    async def admit(self) -> object | None:
+        """Wait for a running exclusive operation, then track a new request.
+
+        Returns:
+            The request's token, or ``None`` when storage is unavailable.
+        """
+        while self._paused is not None:
+            await asyncio.shield(self._paused)
+        if self.unavailable:
+            return None
+        token = object()
+        self._requests.add(token)
+        return token
+
+    def release(self, token: object) -> None:
+        """End a request's participation, also before its response completes."""
+        if token in self._requests:
+            self._requests.discard(token)
+            self._changed.set()
+
+    def background(self) -> list[asyncio.Future]:
+        """Return tracked background work and a running exclusive operation, for shutdown."""
+        return [*self._work, *([self._operation] if self._operation else [])]
+
+    async def idle(self) -> None:
+        """Wait until no tracked request or background work remains."""
+        while self._requests or self._work:
+            # A fresh event per wait keeps the barrier independent of the loop it was created on.
+            self._changed = asyncio.Event()
+            await self._changed.wait()
+
+    async def exclusive[T](self, request: Scope, operation: Callable[[], Awaitable[T]]) -> T:
+        """Run ``operation`` after the barrier has drained; new requests wait meanwhile.
+
+        The operation continues if the requesting client disconnects.
+
+        Raises:
+            DomainError: ``backup_conflict`` while another storage operation runs or
+                after storage became unavailable.
+        """
+        if self._paused is not None or self.unavailable:
+            raise DomainError("backup_conflict", "Another storage operation is in progress.")
+        self.release(request.get(REQUEST_KEY))
+        paused = self._paused = asyncio.get_running_loop().create_future()
+
+        async def run() -> T:
+            try:
+                await self.idle()
+                return await operation()
+            finally:
+                self._paused = None
+                paused.set_result(None)
+
+        self._operation = asyncio.ensure_future(run())
+        return await asyncio.shield(self._operation)
+
+
+class RequestBarrier:
+    """Outermost middleware: requests wait for exclusive operations and are tracked until complete."""
+
+    def __init__(self, app: ASGIApp, runtime: Runtime):
+        self.app = app
+        self.runtime = runtime
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        runtime = self.runtime
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        # Writes queued behind a restore keep the generation they were sent against.
+        if not any(name == b"x-inventory-generation" for name, _ in scope["headers"]):
+            scope["headers"] = [*scope["headers"], (b"x-inventory-generation", runtime.generation.encode())]
+        token = await runtime.admit()
+        if token is None:
+            await send({
+                "type": "http.response.start", "status": 503,
+                "headers": [(b"content-type", b"application/json"), (b"content-length", b"%d" % len(UNAVAILABLE))],
+            })
+            await send({"type": "http.response.body", "body": UNAVAILABLE})
+            return
+        scope[REQUEST_KEY] = token
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            runtime.release(token)
+
+
+class StorageOperations:
+    """Manual backups and confirmed restores of one data root."""
+
+    def __init__(
+        self, runtime: Runtime, paths: LocalPaths, migrations: tuple[Migration, ...], restores: Restores,
+        exports: Exports, imports: Imports, tables: TableImports,
+    ):
+        self.runtime = runtime
+        self.paths = paths
+        self.migrations = migrations
+        self.restores = restores
+        self.exports = exports
+        self.imports = imports
+        self.tables = tables
+
+    async def backup(self, request: Scope) -> CreatedBackup:
+        """Publish a verified manual backup while writes and background work are held.
+
+        Raises:
+            DomainError: ``backup_conflict`` or ``invalid_backup_archive``.
+        """
+
+        async def operation() -> CreatedBackup:
+            result = await asyncio.to_thread(create_backup, self.paths)
+            logger.info("Manual application backup completed")
+            return result
+
+        return await self.runtime.exclusive(request, operation)
+
+    def _finish(self, restore_id: str, receipt: RestoreReceipt) -> RestoreReceipt:
+        """Invalidate sessions of the replaced data; cleanup failures are retried later."""
+        for reset in (
+            self.imports.reset, self.tables.reset, self.exports.reset,
+            lambda: self.restores.complete(restore_id, receipt),
+        ):
+            try:
+                reset()
+            except Exception:
+                logger.exception("Restore session cleanup will be retried")
+        return receipt
+
+    @staticmethod
+    def _log_cleanup(error: Exception) -> None:
+        logger.error("Restore cleanup will be retried", exc_info=error)
+
+    def _stage(self, restore_id: str, checked: CheckedRestore) -> RestoreJournal:
+        """Back up the current data, then stage the checked copy under a pending journal."""
+        safety = create_backup(self.paths, "pre-restore")
+        return stage_restore(self.paths, checked.workspace, checked.manifest, {
+            "id": restore_id, "backup_id": checked.manifest["id"],
+            "safety_backup": safety["filename"], "completed_at": timestamp(),
+        })
+
+    def _switch(self, journal: RestoreJournal) -> RestoreReceipt:
+        """Swap the closed resources, reopen the database and record the activation."""
+        with closing(connect(self.paths.database)) as db:
+            busy, _, _ = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise RuntimeError("SQLite checkpoint could not drain external readers.")
+        publish_restore(journal)
+        # Opening validates the restored schema before the activation is recorded.
+        prepare_database(self.paths.database, self.migrations)
+        receipt = commit_restore(self.paths, journal)
+        recover_restore(self.paths, self._log_cleanup)
+        return receipt
+
+    def _recover(self, restore_id: str, switched: bool, error: BaseException) -> RestoreReceipt | None:
+        """Return to a usable state after a failed attempt; ``None`` means the current data stays."""
+        try:
+            committed = recover_restore(self.paths, self._log_cleanup)
+            if switched:
+                if not self.paths.database.is_file():
+                    raise RuntimeError("Recovered database is missing.") from error
+                prepare_database(self.paths.database, self.migrations)
+            if not committed:
+                return None
+            receipt = read_restore_receipt(self.paths)
+            if receipt is None or receipt["id"] != restore_id:
+                raise RuntimeError("Committed restore receipt is unavailable.") from error
+            return receipt
+        except Exception:
+            self.runtime.unavailable = True
+            logger.exception("Restore recovery requires attention")
+            return None
+
+    async def restore(self, restore_id: str, request: Scope) -> RestoreReceipt:
+        """Replace the data with a confirmed preview; a repeated confirmation returns the receipt.
+
+        Raises:
+            DomainError: ``backup_restore_not_found``, ``backup_conflict`` or
+                ``invalid_backup_archive``; the current data stays active.
+        """
+        status = await asyncio.to_thread(self.restores.read, restore_id)
+        if status["status"] == "completed":
+            return status["receipt"]
+
+        async def operation() -> RestoreReceipt:
+            checked: CheckedRestore | None = None
+            switched = False
+            try:
+                assert_restore_idle(self.paths)
+                checked = await asyncio.to_thread(self.restores.checked, restore_id)
+                journal = await asyncio.to_thread(self._stage, restore_id, checked)
+                switched = True
+                receipt = await asyncio.to_thread(self._switch, journal)
+                logger.info("Application data restored")
+                self.runtime.generation = str(uuid4())
+                return await asyncio.to_thread(self._finish, restore_id, receipt)
+            except BaseException as error:
+                if checked is not None:
+                    receipt = await asyncio.to_thread(self._recover, restore_id, switched, error)
+                    if receipt is not None:
+                        self.runtime.generation = str(uuid4())
+                        return await asyncio.to_thread(self._finish, restore_id, receipt)
+                raise
+            finally:
+                self.restores.release(restore_id)
+                if checked is not None:
+                    try:
+                        await asyncio.to_thread(self.restores.dispose, checked.workspace)
+                    except OSError:
+                        logger.exception("Restore staging cleanup will be retried")
+
+        return await self.runtime.exclusive(request, operation)

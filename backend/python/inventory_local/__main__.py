@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import logging
 import os
 import re
 import socket
@@ -17,12 +18,17 @@ from inventory_domain import json_values
 from inventory_domain.errors import DomainError
 
 from .attachments import ManagedOriginals
-from .database import hold_storage_lock, load_migrations, prepare_database
+from .backups import cleanup_backup_workspaces
+from .database import Migration, hold_storage_lock, load_migrations, prepare_database
 from .example import prepare_example
-from .exchange import inspect_archive, restore_backup
+from .exchange import inspect_archive
 from .exports import write_inventory_archive
 from .http import create_app
+from .paths import LocalPaths
+from .restores import recover_restore, restore_fresh
 from .sqlite import SqliteStore
+
+logger = logging.getLogger("inventory_local")
 
 
 class LocalServer(uvicorn.Server):
@@ -63,8 +69,6 @@ def validate_storage(root: Path) -> None:
     for path in (root / "data", root / "data" / "inventory.db"):
         if path.is_symlink() or path.is_junction():
             raise ValueError("The copied data root must use regular local paths.")
-    if (config_directory / ".restore-journal.json").exists():
-        raise ValueError("Finish the legacy restore before copying the data root.")
     settings = config_directory / "settings.json"
     if settings.exists():
         document = json.loads(settings.read_bytes())
@@ -112,7 +116,10 @@ def main() -> int:
             Thread(target=watch_parent, args=(sys.stdin.fileno(), parent_closed), daemon=True).start()
         with hold_storage_lock(root):
             validate_storage(root)
-            database = root / "data" / "inventory.db"
+            paths = LocalPaths.for_root(root)
+            # An interrupted restore of either backend is rolled back or completed first.
+            recover_restore(paths, lambda error: logger.error("Restore cleanup will be retried", exc_info=error))
+            database = paths.database
             if args.prepare_example:
                 example_dir = (
                     bundle / "example" if frozen
@@ -124,7 +131,7 @@ def main() -> int:
             if args.restore_backup is not None:
                 if database.parent.exists():
                     raise ValueError("Choose a fresh copied root for backup restore.")
-                print(restore_backup(args.restore_backup, root, migrations).model_dump_json())
+                print(json_values.dumps(restore_fresh(args.restore_backup, root / "data", migrations)))
                 return 0
             if args.export_archive is not None:
                 if not database.is_file():
@@ -135,8 +142,10 @@ def main() -> int:
                 snapshot = write_inventory_archive(store, originals, inventory_id, Path(output))
                 print(json_values.dumps(snapshot.manifest))
                 return 0
+            paths.create_directories()
+            cleanup_backup_workspaces(paths)
             state = prepare_database(database, migrations)
-            serve(root, args.port, state, token, frontend, parent_closed)
+            serve(root, args.port, state, token, migrations, frontend, parent_closed)
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError) as error:
         print(f"Local backend startup failed: {error}", file=sys.stderr)
         if args.desktop_control:
@@ -150,7 +159,7 @@ def main() -> int:
 
 
 def serve(
-    root: Path, requested_port: int, state: str, api_token: str | None,
+    root: Path, requested_port: int, state: str, api_token: str | None, migrations: tuple[Migration, ...],
     frontend: Path | None, parent_closed: Event | None,
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
@@ -158,7 +167,7 @@ def serve(
         listener.bind(("127.0.0.1", requested_port))
         port = listener.getsockname()[1]
         config = uvicorn.Config(
-            create_app(port, state, api_token, root, frontend),
+            create_app(port, state, api_token, root, migrations, frontend),
             host="127.0.0.1",
             port=port,
             proxy_headers=False,

@@ -62,6 +62,15 @@ def _preferences(value: object, location: Location) -> dict:
     }, location)
 
 
+def parse_view_preferences(value: object) -> dict:
+    """Validate a complete stored view document like ``viewPreferencesSchema``.
+
+    Raises:
+        InputError: Invalid or unknown members.
+    """
+    return _preferences(value, ())
+
+
 def parse_view_update(body: object) -> ViewUpdate:
     """Validate a revision-checked view replacement like ``viewUpdateSchema``.
 

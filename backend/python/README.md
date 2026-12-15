@@ -33,7 +33,7 @@ token (at least 32 characters) and send it as a bearer token without an Origin.
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state. |
 | `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                    |
-| `inventory_local` (other modules)                    | Root lock, migrations, managed originals, v1 exchange and process control.                                                          |
+| `inventory_local` (other modules)                    | Root lock, migrations, managed originals, v1 exchange, backups and restore, and process control.                                    |
 
 The API follows the TypeScript backend: JSON written like `JSON.stringify`
 (for example `1.0` becomes `1`), `express.json` body rules with a 1 MiB limit,
@@ -45,7 +45,7 @@ backend.
 
 ## API coverage
 
-55 of the 71 operations in `backend/src/openapi.json` are served:
+64 of the 71 operations in `backend/src/openapi.json` are served:
 
 | Area               | Operations                                                                                                                                                                          |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -59,15 +59,14 @@ backend.
 | Table imports      | `POST /inventory-table-imports`; `GET`, `DELETE …/{import_id}`; `GET …/rows`; `POST …/validate`; `POST …/confirm`                                                                   |
 | Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                                                               |
 | Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                                                                         |
+| Backups            | `GET`, `POST /backups`; `GET`, `HEAD /backups/{filename}/download`; `DELETE /backups/{filename}`; `POST /backup-restores`; `GET`, `DELETE /backup-restores/{id}`; `POST …/confirm`  |
 
-The remaining 16 operations follow with the storage and recovery port:
-backups (including `HEAD` download, schedule and restore),
-storage locations, `PATCH /application-settings` and
-`GET /application-update`. Until then the backend answers them like unknown
-routes, and backup restore is available only through the command line shown
-below. Cross-origin access
-(CORS), which the TypeScript backend grants to the development frontend, is
-intentionally not granted by the Local protection.
+The remaining 7 operations follow with the storage and recovery port: the
+automatic backup schedule, storage locations, `PATCH /application-settings`
+and `GET /application-update`. Until then the backend answers them like
+unknown routes. Cross-origin access (CORS), which the TypeScript backend
+grants to the development frontend, is intentionally not granted by the Local
+protection.
 
 ## Ported configuration API
 
@@ -121,6 +120,32 @@ import, their new field types and, for multiple choice, a cell separator;
 validation reports every failing source cell, and confirmation publishes the
 inventory in one transaction. Previews and receipts expire after 30 minutes.
 
+## Backups and restore
+
+A manual backup holds new requests, waits for running requests, downloads
+and cleanup passes, and then writes a ZIP with `backup.json`, a consistent
+SQLite snapshot (including committed WAL content) and every active original.
+The ZIP is written and fully verified in a private directory beside the
+backup directory before it is published under its generated name. Startup
+removes abandoned backup workspaces. A running download protects its archive
+from deletion. Archives with unreadable metadata stay listed with `null`
+metadata.
+
+A restore preview copies the stored or uploaded archive, verifies it and
+checks the database against the installed schema and the saved-data rules;
+it expires after 30 minutes. Confirming verifies the copy again, creates a
+`pre-restore` backup of the current data, stages the database and originals
+beside their targets and writes `config/.restore-journal.json`. The swap
+keeps the previous data until the activation is recorded; any failure before
+that rolls back. A completed restore changes the data generation
+(`X-Inventory-Generation`), so writes sent for the previous data fail with
+`409 application_data_changed`, and it invalidates prepared exports and
+imports. The receipt in `config/.restore-receipt.json` answers repeated
+confirmations, also after a restart. Startup completes or rolls back an
+interrupted restore of either backend before SQLite is opened. If that
+recovery fails while the backend runs, it answers every request with `503`
+until it is restarted. Settings, logs and backups are not part of a restore.
+
 ## Rows and cell values
 
 Rows can be listed, created, read, replaced and deleted (with the expected row
@@ -143,8 +168,9 @@ URL standard (RFC 5893). Node.js builds differ there, so the TypeScript
 comparison leaves these hosts out and the Python tests check them instead.
 
 The command-line exchange checks operate with the application stopped. Use a fresh
-destination root for restore and a new filename for export. The commands
-report the verified manifest as JSON.
+destination root for restore and a new filename for export. The restore applies
+the same archive and database checks as the HTTP restore. The commands report
+the verified manifest as JSON.
 
 ```sh
 uv run --locked --extra local python -m inventory_local --data-root /path/to/copy \
@@ -165,6 +191,9 @@ INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
 The comparison also runs the published 1.1.0 contract checks
 (`backend/test/fixtures/compatibility-1.1.0/compare.ts`) against a copy
 restored through the command line, without the HTTP restore and CORS parts.
+Backups and restores are compared separately, including restores of each
+backend's backups by the other and recovery of a restore the other backend
+interrupted.
 
 ## Browser check
 

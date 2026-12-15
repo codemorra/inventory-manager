@@ -3,8 +3,10 @@
 import asyncio
 from pathlib import Path
 
+from inventory_local.backups import cleanup_backup_workspaces
 from inventory_local.database import load_migrations, prepare_database
 from inventory_local.http import create_app
+from inventory_local.paths import LocalPaths
 
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -15,9 +17,13 @@ WRITE_HEADERS = {"origin": ORIGIN, "x-inventory-local": "1"}
 
 
 def local_app(root: Path):
-    """Create the Local API for a prepared database under ``root``."""
+    """Create the Local API for a prepared database under ``root``, as the process start does."""
+    (root / "config").mkdir(exist_ok=True)
+    paths = LocalPaths.for_root(root)
+    paths.create_directories()
+    cleanup_backup_workspaces(paths)
     prepare_database(root / "data" / "inventory.db", MIGRATIONS)
-    return create_app(PORT, "existing", None, root)
+    return create_app(PORT, "existing", None, root, MIGRATIONS)
 
 
 def run_app(application, sent: list[dict]) -> None:

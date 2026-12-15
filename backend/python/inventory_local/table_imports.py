@@ -229,6 +229,11 @@ class TableImports:
         with self._lock:
             self._sessions.pop(import_id, None)
 
+    def reset(self) -> None:
+        """Invalidate all previews and receipts after the application data was replaced."""
+        with self._lock:
+            self._sessions.clear()
+
     def cleanup(self, now: float | None = None) -> None:
         """Expire inactive previews and receipts; pending publications stay."""
         now = time.time() if now is None else now
