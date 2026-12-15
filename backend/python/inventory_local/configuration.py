@@ -3,7 +3,8 @@
 Port of ``config.ts``: ``INVENTORY_DATA_DIR``, ``INVENTORY_DB_PATH``,
 ``INVENTORY_FRONTEND_DIR``, ``INVENTORY_HOST``, ``INVENTORY_PORT`` and
 ``INVENTORY_LOG_LEVEL`` are read with the same rules; a command-line option
-wins over its variable. The Local backend binds only to IPv4 loopback.
+wins over its variable. The Local backend binds to IPv4 loopback; a container may set
+``INVENTORY_HOST=0.0.0.0`` and names the port its host publishes in ``INVENTORY_PUBLIC_PORT``.
 """
 
 import argparse
@@ -18,6 +19,7 @@ from .paths import storage_path
 
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 HOST = "127.0.0.1"
+CONTAINER_HOST = "0.0.0.0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,6 +30,8 @@ class Configuration:
     frontend: Path | None
     port: int
     log_level: str
+    host: str = HOST
+    public_port: int | None = None
 
 
 def _present(environment: Mapping[str, str], name: str) -> str | None:
@@ -37,6 +41,13 @@ def _present(environment: Mapping[str, str], name: str) -> str | None:
     return value
 
 
+def _port(environment: Mapping[str, str], name: str) -> int:
+    number = js_number(environment[name])
+    if not isinstance(number, (int, float)) or not float(number).is_integer() or not 1 <= number <= 65535:
+        raise ValueError(f"{name} must be an integer from 1 to 65535.")
+    return int(number)
+
+
 def load_configuration(args: argparse.Namespace, environment: Mapping[str, str]) -> Configuration:
     """Combine options and environment variables.
 
@@ -44,7 +55,7 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         args: Parsed ``data_root``, ``temp_dir``, ``frontend_dir`` and ``port``; ``None`` when absent.
 
     Raises:
-        ValueError: A variable is empty or invalid, or the host is not ``127.0.0.1``.
+        ValueError: A variable is empty or invalid, or the host is neither ``127.0.0.1`` nor ``0.0.0.0``.
     """
     data = _present(environment, "INVENTORY_DATA_DIR")
     database = _present(environment, "INVENTORY_DB_PATH")
@@ -52,14 +63,12 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
     if frontend is not None and not os.path.isabs(frontend):
         raise ValueError("Frontend directory must be absolute.")
     host = _present(environment, "INVENTORY_HOST")
-    if host is not None and host != HOST:
-        raise ValueError(f"The Local backend listens only on {HOST}.")
+    if host is not None and host not in (HOST, CONTAINER_HOST):
+        raise ValueError(f"The Local backend listens only on {HOST} or, in a container, on {CONTAINER_HOST}.")
     port = args.port
     if port is None and "INVENTORY_PORT" in environment:
-        number = js_number(environment["INVENTORY_PORT"])
-        if not isinstance(number, (int, float)) or not float(number).is_integer() or not 1 <= number <= 65535:
-            raise ValueError("INVENTORY_PORT must be an integer from 1 to 65535.")
-        port = int(number)
+        port = _port(environment, "INVENTORY_PORT")
+    public_port = _port(environment, "INVENTORY_PUBLIC_PORT") if "INVENTORY_PUBLIC_PORT" in environment else None
     log_level = environment.get("INVENTORY_LOG_LEVEL", "INFO").upper()
     if log_level not in LOG_LEVELS:
         raise ValueError(f"INVENTORY_LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}.")
@@ -74,4 +83,6 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         ),
         port=0 if port is None else port,
         log_level=log_level,
+        host=host or HOST,
+        public_port=public_port,
     )
