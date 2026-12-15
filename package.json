@@ -13,7 +13,7 @@
     "build:desktop:dir": "node scripts/build-desktop.mjs --dir",
     "typecheck": "npm --prefix frontend run typecheck && npm --prefix desktop run typecheck",
     "lint": "npm --prefix frontend run lint && npm --prefix desktop run lint",
-    "test": "npm --prefix frontend run test && npm --prefix desktop run test",
+    "test": "npm --prefix frontend run test && npm --prefix desktop run test && node scripts/check-sync-canonical.mjs",
     "build": "npm --prefix frontend run build && npm --prefix desktop run build",
     "format:check": "prettier --check .",
     "check": "npm run typecheck && npm run lint && npm run test && npm run build && npm run format:check"

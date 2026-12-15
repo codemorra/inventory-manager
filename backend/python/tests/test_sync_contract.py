@@ -1,0 +1,117 @@
+"""Reproduce the language-neutral sync contract vectors in ``contracts/sync/vectors``."""
+
+import hashlib
+import json
+import unittest
+from pathlib import Path
+
+from inventory_domain.records import Attachment, Field, Group, Inventory, Item, ItemValue, Option, Template
+from inventory_domain.sync.canonical import (
+    ContractError, canonical_bytes, canonical_text, content_hash, parse_message, values_equal,
+)
+from inventory_domain.sync.projection import (
+    attachment_document, field_document, group_document, inventory_document, item_document,
+    option_document, template_document, tombstone_document, valid_order_key,
+)
+
+
+VECTORS = Path(__file__).resolve().parents[3] / "contracts" / "sync" / "vectors"
+
+
+def vectors(name: str) -> dict:
+    content = json.loads((VECTORS / name).read_text(encoding="utf-8"))
+    assert content["format"] == "inventory-sync-vectors" and content["contract"] == 1
+    return content
+
+
+def project(case: dict) -> dict:
+    """Build the 1.1.0 record of a vector case and project it."""
+    record, kind = case["record"], case["kind"]
+    match kind:
+        case "group":
+            return group_document(Group(**record))
+        case "inventory":
+            return inventory_document(Inventory(**record))
+        case "field":
+            field = Field(**record | {"options": tuple(Option(**option) for option in record["options"])})
+            return field_document(field, case["order_key"])
+        case "option":
+            return option_document(Option(**record), case["order_key"])
+        case "template":
+            return template_document(Template(**record | {"fields": tuple(record["fields"])}))
+        case "item":
+            item = Item(**record | {
+                "values": tuple(ItemValue(**value) for value in record["values"]),
+                "attachments": tuple(Attachment(**entry) for entry in record["attachments"]),
+            })
+            return item_document(item, case["order_key"])
+        case "attachment":
+            return attachment_document(Attachment(**record))
+    raise AssertionError(f"Unknown kind {kind}")
+
+
+class CanonicalVectorsTest(unittest.TestCase):
+    def test_canonical_bytes_and_hashes(self) -> None:
+        for case in vectors("canonical.json")["canonical"]:
+            with self.subTest(case["name"]):
+                if "error" in case:
+                    with self.assertRaises(ContractError) as raised:
+                        parse_message(case["input"])
+                    self.assertEqual(raised.exception.code, case["error"])
+                    continue
+                value = parse_message(case["input"])
+                self.assertEqual(canonical_bytes(value), case["bytes"].encode("utf-8"))
+                self.assertEqual(content_hash(value), case["sha256"])
+                self.assertEqual(hashlib.sha256(case["bytes"].encode("utf-8")).hexdigest(), case["sha256"])
+
+    def test_equality(self) -> None:
+        for case in vectors("canonical.json")["equality"]:
+            with self.subTest(case["name"]):
+                left, right = parse_message(case["left"]), parse_message(case["right"])
+                self.assertIs(values_equal(left, right, case.get("field_type")), case["equal"])
+                self.assertIs(values_equal(right, left, case.get("field_type")), case["equal"])
+
+    def test_values_that_json_cannot_carry_are_rejected(self) -> None:
+        for value, code in (
+            (float("nan"), "non-finite"), (float("-inf"), "non-finite"), (10**400, "non-finite"),
+            ({1: "a"}, "unsupported-type"), ({"a": {1, 2}}, "unsupported-type"), (b"x", "unsupported-type"),
+        ):
+            with self.subTest(value=repr(value)[:20]):
+                with self.assertRaises(ContractError) as raised:
+                    canonical_text(value)
+                self.assertEqual(raised.exception.code, code)
+
+    def test_python_values_outside_the_safe_range_become_doubles(self) -> None:
+        self.assertEqual(canonical_text([2**53, -(2**60), 1e21, -0.0]), "[9007199254740992,-1152921504606847000,1e+21,0]")
+
+
+class ProjectionVectorsTest(unittest.TestCase):
+    def test_documents(self) -> None:
+        content = vectors("projection.json")
+        for case in content["documents"]:
+            with self.subTest(case["name"]):
+                document = project(case)
+                self.assertEqual(canonical_text(document), canonical_text(case["document"]))
+                self.assertEqual(canonical_bytes(document), case["bytes"].encode("utf-8"))
+                self.assertEqual(content_hash(document), case["sha256"])
+        for case in content["tombstones"]:
+            with self.subTest(case["name"]):
+                document = tombstone_document(case["kind"], case["id"])
+                self.assertEqual(canonical_bytes(document), case["bytes"].encode("utf-8"))
+                self.assertEqual(content_hash(document), case["sha256"])
+
+    def test_errors(self) -> None:
+        for case in vectors("projection.json")["errors"]:
+            with self.subTest(case["name"]):
+                with self.assertRaises(ContractError) as raised:
+                    project(case)
+                self.assertEqual(raised.exception.code, case["error"])
+
+    def test_valid_order_keys(self) -> None:
+        for key in vectors("projection.json")["valid_order_keys"]:
+            with self.subTest(key=key[:10]):
+                self.assertTrue(valid_order_key(key))
+
+
+if __name__ == "__main__":
+    unittest.main()
