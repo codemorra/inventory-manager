@@ -31,6 +31,7 @@ from .paths import LocalPaths
 from .restores import restore_fresh
 from .sqlite import SqliteStore
 from .storage import prepare_storage
+from .upgrade_backup import ensure_python_runtime
 
 logger = logging.getLogger("inventory_local")
 
@@ -179,6 +180,8 @@ def main() -> int:
                     raise ValueError("Choose a fresh copied root for backup restore.")
                 print(json_values.dumps(restore_fresh(args.restore_backup, paths.data, migrations)))
                 return 0
+            # A root last written by 1.1.0 is backed up before anything below changes it.
+            ensure_python_runtime(base)
             paths = prepare_storage(base, report)
             cleanup_backup_workspaces(paths)
             state = prepare_database(paths.database, migrations)

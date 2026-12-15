@@ -41,6 +41,12 @@ Only one backend or manual migration can use an application root at a time. Clos
 
 Data backups from **Settings > Backups** contain SQLite and managed attachments, including templates and saved table views. They do not contain settings, window state, logs or automatic-backup history. See the [user guide](usage.md#backups-and-restore) for normal backup and restore steps and the [backup specification](application-backup.md) for validation and compatibility.
 
+### First start after an upgrade from 1.1.0
+
+The Python backend uses the same files and database format as 1.1.0 and upgrades a data folder in place. Before it changes anything, the first start on a folder that 1.1.0 last wrote copies `config/` (without the runtime lock and Electron's `desktop/` folder), the data folder and the database to `upgrade-backups/python-<UTC time>-<id>/` below the application folder, checks the copy against a manifest of SHA-256 hashes and only then marks the folder with `config/.python-local-runtime`. Backup archives, logs and temporary files are not copied. The copy needs the size of your data plus 10 % (at least 64 MiB) as free space in the application folder; otherwise the start stops with a message and nothing is changed. The copy is never deleted automatically, and a start that was interrupted before the marker was written may leave a second copy.
+
+To go back to 1.1.0: close the application, then replace the contents of `config/` (keep `config/desktop/` and `config/.runtime-lock.sqlite*`) and the whole data folder with the same-named folders from the copy (`manifest.json` lists the original paths, including a separately configured database in `database/`), and start 1.1.0. Everything Python wrote after the first start (settings, inventories, attachments, backups) is not part of the copy and is lost on the way back; export what you need first. Do not go back after changing storage locations in a newer version.
+
 For a complete installation copy, close the application and copy `config/`, the selected data folder and any backup folders you want to keep. Exclude `config/.runtime-lock.sqlite` and its SQLite journal files. Logs are optional; temporary files are not backup content. Include a separately configured database path if one is used.
 
 Keep these copies together with a record of the application version. A raw installation copy retains configured paths, so check them before using it on another machine. Do not copy an active SQLite database as an ordinary file while the app is writing to it.
