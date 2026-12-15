@@ -25,6 +25,8 @@ export interface CompatibilityOptions {
   restored?: boolean;
   /** Check the HTTP export and import round trip (default true). */
   exchange?: boolean;
+  /** Check the CORS answer for the development origin; the Python backend grants none (default true). */
+  cors?: boolean;
 }
 
 /**
@@ -41,6 +43,7 @@ export async function compareCompatibility(
     headers = {},
     restored = false,
     exchange = true,
+    cors = true,
   }: CompatibilityOptions = {},
 ) {
   const base = new URL(url);
@@ -122,10 +125,11 @@ export async function compareCompatibility(
       headers: { Origin: "http://localhost:5173" },
     });
     assert.deepEqual(await readiness.json(), { status: "ok" });
-    assert.equal(
-      readiness.headers.get("access-control-allow-origin"),
-      "http://localhost:5173",
-    );
+    if (cors)
+      assert.equal(
+        readiness.headers.get("access-control-allow-origin"),
+        "http://localhost:5173",
+      );
     const generation = readiness.headers.get("x-inventory-generation");
     assert.ok(generation);
     const head = await request("/health", 200, { method: "HEAD" });

@@ -11,6 +11,8 @@ const iconFile = fileURLToPath(
   new URL("../assets/icons/app-logo.svg", import.meta.url),
 );
 
+const backendOrigin = `http://127.0.0.1:${process.env.INVENTORY_PORT ?? "8000"}`;
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
@@ -55,6 +57,21 @@ export default defineConfig({
     babel({ presets: [reactCompilerPreset()] }),
   ],
   server: {
+    // The browser talks to the development server only; the backend accepts no foreign origins.
+    proxy: {
+      "/api": {
+        target: backendOrigin,
+        changeOrigin: true,
+        configure(proxy) {
+          proxy.on("proxyReq", (proxyRequest, request) => {
+            // Present the dev server's own origin as the backend's loopback origin. Foreign origins keep
+            // their value and stay rejected.
+            if (request.headers.origin === `http://${request.headers.host}`)
+              proxyRequest.setHeader("Origin", backendOrigin);
+          });
+        },
+      },
+    },
     fs: {
       allow: [
         fileURLToPath(new URL("./", import.meta.url)),

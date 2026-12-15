@@ -1,12 +1,11 @@
 import json
-import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from asgi import BACKEND, ORIGIN, WRITE_HEADERS, local_app, request
+from asgi import BACKEND, WRITE_HEADERS, local_app, request
 from inventory_local.version import application_version
 from inventory_local.web import accepts_html, static_file
 
@@ -129,66 +128,32 @@ class UnprefixedModeTest(unittest.TestCase):
             self.assertEqual(len(json.loads(request(app, "GET", "/inventories")[2])), 2)
 
 
-class DevOriginTest(unittest.TestCase):
-    def setUp(self) -> None:
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+class ForeignOriginTest(unittest.TestCase):
+    """The development frontend uses a same-origin proxy, so no origin receives CORS or write access."""
 
-    def test_cors_is_granted_only_to_configured_origins(self) -> None:
-        app = local_app(self.root, dev_origins=frozenset({DEV}))
-        status, headers, _ = request(app, "GET", "/api/health", headers={"origin": DEV})
-        self.assertEqual(status, 200)
-        self.assertEqual(headers["access-control-allow-origin"], DEV)
-        self.assertEqual(headers["vary"], "Origin")
-        self.assertEqual(headers["access-control-expose-headers"], "X-Inventory-Generation")
-        _, headers, _ = request(app, "GET", "/api/health", headers={"origin": "http://localhost:5174"})
-        self.assertNotIn("access-control-allow-origin", headers)
-        self.assertEqual(headers["vary"], "Origin")
-        status, headers, body = request(app, "OPTIONS", "/api/inventories", headers={
-            "origin": DEV, "access-control-request-method": "POST",
-            "access-control-request-headers": "content-type,x-inventory-local",
-        })
-        self.assertEqual((status, body), (200, b""))
-        self.assertEqual(headers["access-control-allow-origin"], DEV)
-        self.assertEqual(headers["access-control-allow-methods"], "DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT")
-        self.assertEqual(headers["access-control-allow-headers"], "content-type,x-inventory-local")
-        self.assertEqual(headers["vary"], "Origin, Access-Control-Request-Headers")
-        self.assertNotIn("x-inventory-generation", headers)
-
-    def test_dev_origins_write_only_with_the_local_header(self) -> None:
-        app = local_app(self.root, dev_origins=frozenset({DEV}))
-        body = b'{"name":"Dev"}'
-        json_type = {"content-type": "application/json"}
-        status, headers, _ = request(app, "POST", "/api/inventories", headers={**json_type, "origin": DEV}, body=body)
-        self.assertEqual((status, headers["access-control-allow-origin"]), (403, DEV))
-        for origin in (DEV, ORIGIN):
-            status, _, _ = request(
-                app, "POST", "/api/inventories", headers={**json_type, "origin": origin, "x-inventory-local": "1"},
-                body=body,
+    def test_a_development_origin_gets_no_cors_headers_and_no_write_access(self) -> None:
+        with TemporaryDirectory() as directory:
+            app = local_app(Path(directory))
+            status, headers, _ = request(app, "GET", "/api/health", headers={"origin": DEV})
+            self.assertEqual(status, 200)
+            self.assertFalse([name for name in headers if name.startswith("access-control-")])
+            status, headers, _ = request(
+                app, "POST", "/api/inventories", headers={
+                    "content-type": "application/json", "origin": DEV, "x-inventory-local": "1",
+                }, body=b'{"name":"Dev"}',
             )
-            self.assertEqual(status, 201)
-        default = local_app(self.root)
-        status, headers, _ = request(
-            default, "POST", "/api/inventories", headers={**json_type, "origin": DEV, "x-inventory-local": "1"},
-            body=body,
-        )
-        self.assertEqual(status, 403)
-        self.assertNotIn("access-control-allow-origin", headers)
-        self.assertEqual(request(default, "OPTIONS", "/api/inventories", headers={"origin": DEV})[0], 404)
-        self.assertEqual(len(json.loads(request(app, "GET", "/api/inventories")[2])), 2)
+            self.assertEqual(status, 403)
+            self.assertNotIn("access-control-allow-origin", headers)
+            self.assertEqual(request(app, "OPTIONS", "/api/inventories", headers={"origin": DEV})[0], 404)
+            self.assertEqual(json.loads(request(app, "GET", "/api/inventories")[2]), [])
 
-    def test_the_option_accepts_only_loopback_http_origins(self) -> None:
-        for value in ("https://localhost:5173", "http://example.test:5173", "http://localhost:99999",
-                      "http://localhost:5173/", "http://127.0.0.1:05173"):
-            with self.subTest(origin=value):
-                failed = subprocess.run(
-                    [sys.executable, "-m", "inventory_local", "--data-root", str(self.root), "--dev-origin", value],
-                    cwd=BACKEND / "python", capture_output=True, text=True, timeout=15,
-                    env={**os.environ, "INVENTORY_PORT": "1"},
-                )
-                self.assertEqual(failed.returncode, 2)
-                self.assertIn("--dev-origin must be an http loopback origin", failed.stderr)
+    def test_the_removed_option_is_rejected(self) -> None:
+        failed = subprocess.run(
+            [sys.executable, "-m", "inventory_local", "--dev-origin", DEV], cwd=BACKEND / "python",
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(failed.returncode, 2)
+        self.assertIn("unrecognized arguments: --dev-origin", failed.stderr)
 
 
 if __name__ == "__main__":

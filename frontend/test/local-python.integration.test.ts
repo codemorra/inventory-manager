@@ -2534,7 +2534,7 @@ test.skipIf(!python)(
 );
 
 test.skipIf(!python)(
-  "the published 1.1.0 contracts hold on a fresh Python install with a development origin",
+  "the published 1.1.0 contracts hold on a fresh Python install",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-compat-"));
     const children: ChildProcess[] = [];
@@ -2546,12 +2546,12 @@ test.skipIf(!python)(
         join(work, "python"),
         tokenFile,
         children,
-        ["--dev-origin", "http://localhost:5173"],
       );
-      // HTTP restore, CORS for the development origin and the exchange round trip.
+      // HTTP restore and the exchange round trip.
       vi.stubGlobal("fetch", networkFetch);
       await compareCompatibility(`${origin}/api`, "current", {
         headers: { Authorization: `Bearer ${apiToken}` },
+        cors: false,
       });
     } finally {
       vi.unstubAllGlobals();
@@ -3770,16 +3770,12 @@ async function surface(
     status: response.status,
     // Express and Starlette spell the charset differently.
     type: type.toLowerCase(),
+    // CORS headers (and the Vary: Origin they cause) are a documented deviation: Python grants no CORS.
     headers: Object.fromEntries(
-      [
-        "cache-control",
-        "access-control-allow-origin",
-        "access-control-allow-methods",
-        "access-control-allow-headers",
-        "access-control-expose-headers",
-        "vary",
-        "content-length",
-      ].map((name) => [name, response.headers.get(name)]),
+      ["cache-control", "content-length"].map((name) => [
+        name,
+        response.headers.get(name),
+      ]),
     ),
     body: type.startsWith("application/json")
       ? bytes.toString("utf8")
@@ -3788,7 +3784,7 @@ async function surface(
 }
 
 test.skipIf(!python)(
-  "frontend serving, API modes, documentation and development CORS match TypeScript",
+  "frontend serving, API modes and documentation match TypeScript",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-serving-"));
     const children: ChildProcess[] = [];
@@ -3806,12 +3802,10 @@ test.skipIf(!python)(
       await writeFile(join(ui, "logo.png"), "png");
       await writeFile(join(ui, ".secret"), "hidden");
       const html = { Accept: "text/html" };
-      const dev = { Origin: "http://localhost:5173" };
       // Express has no write protection; rejected writes are checked by the Python tests.
       const token = { Authorization: `Bearer ${apiToken}` };
       const common: [string, string, Record<string, string>?][] = [
-        ["GET", "/api/health", dev],
-        ["GET", "/api/health", { Origin: "http://localhost:5174" }],
+        ["GET", "/api/health"],
         ["HEAD", "/api/health"],
         ["GET", "/api/openapi.json"],
         ["GET", "/api/docs"],
@@ -3822,17 +3816,6 @@ test.skipIf(!python)(
         ["GET", "/api/docs-assets/"],
         ["GET", "/api/unknown", html],
         ["GET", "/api/inventories/"],
-        ["POST", "/api/inventories", { ...dev, "X-Inventory-Local": "1" }],
-        [
-          "OPTIONS",
-          "/api/inventories",
-          {
-            ...dev,
-            "Access-Control-Request-Method": "POST",
-            "Access-Control-Request-Headers": "content-type,x-inventory-local",
-          },
-        ],
-        ["OPTIONS", "/settings", { Origin: "http://127.0.0.1:5173" }],
       ];
       const served: typeof common = [
         ...common,
@@ -3872,12 +3855,6 @@ test.skipIf(!python)(
         ["GET", "/backups"],
         ["GET", "/settings", html],
       ];
-      const devOrigins = [
-        "--dev-origin",
-        "http://localhost:5173",
-        "--dev-origin",
-        "http://127.0.0.1:5173",
-      ];
       for (const [mode, requests, frontend] of [
         ["served", served, ui],
         ["unprefixed", unprefixed, undefined],
@@ -3888,7 +3865,7 @@ test.skipIf(!python)(
             join(work, `python-${mode}`),
             tokenFile,
             children,
-            [...devOrigins, ...(frontend ? ["--frontend-dir", frontend] : [])],
+            frontend ? ["--frontend-dir", frontend] : [],
           ),
         ]);
         const [ts, py] = await Promise.all(
