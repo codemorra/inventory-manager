@@ -41,8 +41,10 @@ class SqliteTransaction:
 class SqliteStore:
     """Open SQLAlchemy Core connections against a prepared SQLite database."""
 
-    def __init__(self, path: Path):
-        self.engine = create_engine("sqlite://", creator=lambda: connect(path), poolclass=NullPool)
+    def __init__(self, path: Path, *, read_only: bool = False):
+        self.engine = create_engine(
+            "sqlite://", creator=lambda: connect(path, read_only=read_only), poolclass=NullPool
+        )
 
     @contextmanager
     def transaction(self, *, write: bool = False) -> Iterator[SqliteTransaction]:

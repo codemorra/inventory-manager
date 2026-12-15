@@ -1,8 +1,6 @@
-"""Read and write the v1 ZIP formats: inventory archives and full backups.
+"""Read and write v1 inventory archives and share the ZIP primitives with backups.
 
-The inventory archive part ports ``exchange/archive-reader.ts`` and the ZIP
-writing of ``export-service.ts``; the backup restore serves the qualification
-command line.
+Ports ``exchange/archive-reader.ts`` and the ZIP writing of ``export-service.ts``.
 """
 
 import errno
@@ -16,140 +14,20 @@ import struct
 import time
 import zlib
 from collections.abc import Callable, Iterable
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, BinaryIO, Literal
+from typing import BinaryIO
 from zipfile import ZIP_DEFLATED, ZIP_STORED, BadZipFile, ZipFile, ZipInfo
-
-from pydantic import BaseModel, ConfigDict, Field
 
 from inventory_domain import json_values
 from inventory_domain.errors import DomainError
 from inventory_domain.exchange import Manifest, invalid_archive, parse_manifest
-
-from .attachments import UUID
-from .database import Migration, connect, validate_schema
 
 
 # Metadata processing bounds; attachment bodies and the ZIP itself are not limited.
 MANIFEST_LIMIT = 64 * 1024 * 1024
 ENTRY_LIMIT = 524_290
 MAX_SAFE_INTEGER = 2**53 - 1
-Size = Annotated[int, Field(ge=0, le=MAX_SAFE_INTEGER)]
-Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-
-
-class ArchiveRecord(BaseModel):
-    """Reject unexpected keys in the versioned exchange documents."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class Content(ArchiveRecord):
-    byte_size: Size
-    sha256: Digest
-
-
-class BackupContent(Content):
-    path: Annotated[str, Field(pattern=rf"^(inventory\.db|attachments/{UUID}\.blob)$")]
-
-
-class BackupManifest(ArchiveRecord):
-    format: Literal["inventory-manager-backup"]
-    version: Literal[1]
-    id: Annotated[str, Field(pattern=rf"^{UUID}$")]
-    created_at: str
-    kind: Literal["manual", "automatic", "pre-restore"]
-    files: list[BackupContent]
-
-
-def zip_entries(archive: ZipFile) -> dict[str, ZipInfo]:
-    """Index unique, unencrypted, regular ZIP entries without extracting user paths."""
-    entries = archive.infolist()
-    if len(entries) > ENTRY_LIMIT:
-        raise ValueError("The archive contains too many entries.")
-    by_name = {}
-    for info in entries:
-        mode = stat.S_IFMT(info.external_attr >> 16)
-        if (
-            info.filename in by_name or info.orig_filename != info.filename or info.is_dir()
-            or mode not in {0, stat.S_IFREG} or info.flag_bits & 1
-            or info.compress_type not in {ZIP_STORED, ZIP_DEFLATED}
-        ):
-            raise ValueError("Invalid or duplicate ZIP entry.")
-        by_name[info.filename] = info
-    return by_name
-
-
-def read_manifest(archive: ZipFile, entries: dict[str, ZipInfo], name: str) -> bytes:
-    """Read the ZIP manifest within the established metadata bound."""
-    entry = entries.get(name)
-    if entry is None or entry.file_size > MANIFEST_LIMIT:
-        raise ValueError(f"Missing or oversized {name}.")
-    return archive.read(entry)
-
-
-def verify_content(source: BinaryIO, expected: Content, destination: BinaryIO | None = None) -> None:
-    """Stream and check the entire original, optionally copying it to private staging."""
-    digest, size = hashlib.sha256(), 0
-    for block in iter(lambda: source.read(64 * 1024), b""):
-        size += len(block)
-        if size > expected.byte_size:
-            raise ValueError("Archive content exceeds its declared size.")
-        digest.update(block)
-        if destination is not None:
-            destination.write(block)
-    if size != expected.byte_size or digest.hexdigest() != expected.sha256:
-        raise ValueError("Archive content size or SHA-256 does not match its manifest.")
-
-
-def require_entries(entries: dict[str, ZipInfo], manifest: str, expected: dict[str, Content]) -> None:
-    """Require the ZIP directory to correspond exactly to the declared payloads."""
-    if entries.keys() != {manifest, *expected} or any(
-        entries[name].file_size != record.byte_size for name, record in expected.items()
-    ):
-        raise ValueError("ZIP contents do not match the manifest.")
-
-
-def restore_backup(path: Path, root: Path, migrations: tuple[Migration, ...]) -> BackupManifest:
-    """Restore a verified v1 backup into a new data directory under the caller's root lock."""
-    destination = root / "data"
-    if destination.exists() or destination.is_symlink():
-        raise ValueError("Backup qualification requires a new data directory.")
-    with TemporaryDirectory(prefix=".restore-", dir=root) as temporary:
-        staged = Path(temporary) / "data"
-        staged.mkdir(mode=0o700)
-        with ZipFile(path) as archive:
-            entries = zip_entries(archive)
-            manifest = BackupManifest.model_validate_json(read_manifest(archive, entries, "backup.json"))
-            expected = {file.path: file for file in manifest.files}
-            if len(expected) != len(manifest.files) or "inventory.db" not in expected:
-                raise ValueError("Backup files must be unique and include inventory.db.")
-            require_entries(entries, "backup.json", expected)
-            for name, file in expected.items():
-                target = staged / name
-                target.parent.mkdir(exist_ok=True, mode=0o700)
-                with archive.open(entries[name]) as source, target.open("xb") as output:
-                    verify_content(source, file, output)
-        with closing(connect(staged / "inventory.db")) as db:
-            validate_schema(db, migrations)
-            active_files = {
-                f"attachments/{file_id}.blob": (size, digest)
-                for file_id, size, digest in db.execute(
-                    "SELECT id, byte_size, sha256 FROM inventory_attachments WHERE deleted_at IS NULL"
-                )
-            }
-        if active_files != {
-            name: (file.byte_size, file.sha256) for name, file in expected.items()
-            if name != "inventory.db"
-        }:
-            raise ValueError("Backup database and managed originals disagree.")
-        staged.rename(destination)
-        return manifest
-
-
-# Inventory archives.
 MANIFEST_NAME = "inventory.json"
 ENTRY_NAME = re.compile(r"attachments/[a-zA-Z0-9_-]{1,128}")
 DAMAGED = "The ZIP archive is damaged or uses an unsupported layout or compression method."
@@ -210,7 +88,7 @@ def _entry_checks(info: ZipInfo, names: dict[str, ZipInfo]) -> None:
         raise invalid_archive("Only unencrypted regular files using ZIP Store or Deflate are supported.")
 
 
-def _read_entry(
+def read_entry(
     archive: BinaryIO, info: ZipInfo, sink: Callable[[bytes], None], expected: tuple[int, str] | None = None,
 ) -> None:
     """Stream one entry from its local header with size, CRC and optional SHA-256 checks.
@@ -284,7 +162,7 @@ def _validate_open_archive(archive: BinaryIO, workspace: Path) -> tuple[Manifest
     if manifest_entry is None or manifest_entry.file_size > MANIFEST_LIMIT:
         raise invalid_archive("The archive needs one inventory.json within the 64 MiB metadata processing bound.")
     content = bytearray()
-    _read_entry(archive, manifest_entry, content.extend)
+    read_entry(archive, manifest_entry, content.extend)
     parsed = _decode_manifest(bytes(content))
     if isinstance(parsed, dict) and parsed.get("format") == "inventory-manager" and "version" in parsed and (
         parsed["version"] != 1 or isinstance(parsed["version"], bool)
@@ -303,7 +181,7 @@ def _validate_open_archive(archive: BinaryIO, workspace: Path) -> tuple[Manifest
             raise invalid_archive("An attachment size does not match the manifest.")
         staged = workspace / f"file-{index}"
         with create_private(staged) as output:
-            _read_entry(archive, entry, output.write, (file["byte_size"], file["sha256"]))
+            read_entry(archive, entry, output.write, (file["byte_size"], file["sha256"]))
             finish(output)
         files[file["key"]] = staged
     return manifest, files

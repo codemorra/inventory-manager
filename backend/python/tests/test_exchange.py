@@ -10,7 +10,9 @@ from zipfile import ZipFile
 
 from inventory_local.database import connect
 from inventory_local.attachments import ManagedOriginals
-from inventory_local.exchange import inspect_archive, restore_backup
+from inventory_local.exchange import inspect_archive
+from inventory_local.restores import restore_fresh
+from inventory_domain.errors import DomainError
 from inventory_local.exports import write_inventory_archive
 from inventory_local.sqlite import SqliteStore
 from test_startup import FIXTURE, MIGRATIONS, fingerprint
@@ -22,7 +24,7 @@ class ExchangeTest(unittest.TestCase):
         self.fixture = FIXTURE.parent
 
     def test_backup_schema_and_original_survive_archive_round_trip(self) -> None:
-        backup = restore_backup(self.fixture / "backup.zip", self.root, MIGRATIONS)
+        backup = restore_fresh(self.fixture / "backup.zip", self.root / "data", MIGRATIONS)
         database = self.root / "data" / "inventory.db"
         baseline = self.root / "reference.db"
         shutil.copyfile(FIXTURE, baseline)
@@ -31,7 +33,7 @@ class ExchangeTest(unittest.TestCase):
             inventory_id = db.execute("SELECT id FROM inventories").fetchone()[0]
             label_id = db.execute("SELECT id FROM inventory_fields WHERE name = 'Label'").fetchone()[0]
         digest = hashlib.sha256((self.fixture / "attachment.txt").read_bytes()).hexdigest()
-        self.assertIn(digest, {file.sha256 for file in backup.files})
+        self.assertIn(digest, {file["sha256"] for file in backup["files"]})
 
         reference = inspect_archive(self.fixture / "inventory.zip")
         output = self.root / "export.zip"
@@ -63,6 +65,7 @@ class ExchangeTest(unittest.TestCase):
                 if name.startswith("attachments/"):
                     contents = bytes(len(contents))
                 archive.writestr(name, contents)
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
-            restore_backup(damaged, self.root, MIGRATIONS)
+        with self.assertRaises(DomainError) as raised:
+            restore_fresh(damaged, self.root / "data", MIGRATIONS)
+        self.assertEqual(raised.exception.code, "invalid_backup_archive")
         self.assertFalse((self.root / "data").exists())

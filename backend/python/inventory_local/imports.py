@@ -256,6 +256,18 @@ class Imports:
             self._sessions.pop(import_id, None)
         self._dispose(entry.workspace)
 
+    def reset(self) -> None:
+        """Invalidate all previews and receipts after the application data was replaced.
+
+        Raises:
+            OSError: A workspace could not be removed; the maintenance pass retries it.
+        """
+        with self._lock:
+            entries = list(self._sessions.values())
+            self._sessions.clear()
+        for entry in entries:
+            self._dispose(entry.workspace)
+
     def cleanup(self, now: float | None = None) -> None:
         """Expire previews and receipts, retry staging removal and remove stale workspaces.
 

@@ -35,6 +35,12 @@ ErrorCode = Literal[
     "invalid_csv",
     "invalid_markdown_table",
     "inconsistent_table_columns",
+    "invalid_backup_archive",
+    "backup_not_found",
+    "backup_conflict",
+    "backup_restore_not_found",
+    "application_data_changed",
+    "application_settings_unavailable",
 ]
 
 

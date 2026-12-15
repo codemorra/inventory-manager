@@ -203,6 +203,18 @@ class Exports:
         """Remove a taken artifact's workspace."""
         self._dispose(artifact.workspace)
 
+    def reset(self) -> None:
+        """Invalidate all prepared exports after the application data was replaced.
+
+        Raises:
+            OSError: A workspace could not be removed; the maintenance pass retries it.
+        """
+        with self._lock:
+            artifacts = [entry.artifact for entry in self._prepared.values()]
+            self._prepared.clear()
+        for artifact in artifacts:
+            self.dispose(artifact)
+
     def cleanup(self, now: float | None = None) -> None:
         """Expire prepared exports and remove stale workspaces, also of an earlier process.
 

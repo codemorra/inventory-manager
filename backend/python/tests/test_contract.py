@@ -10,7 +10,7 @@ from asgi import MIGRATIONS, WRITE_HEADERS, local_app, request
 from inventory_domain.errors import DomainError
 from inventory_domain.items import parse_batch, save_table
 from inventory_local.database import connect
-from inventory_local.exchange import restore_backup
+from inventory_local.restores import restore_fresh
 from inventory_local.sqlite import SqliteStore
 from test_startup import FIXTURE
 
@@ -21,7 +21,7 @@ JSON_WRITE = {**WRITE_HEADERS, "content-type": "application/json"}
 class ContractTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory()))
-        restore_backup(FIXTURE.parent / "backup.zip", self.root, MIGRATIONS)
+        restore_fresh(FIXTURE.parent / "backup.zip", self.root / "data", MIGRATIONS)
         self.app = local_app(self.root)
         status, _, body = request(self.app, "GET", "/api/inventories")
         self.assertEqual(status, 200)
