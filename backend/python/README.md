@@ -121,6 +121,20 @@ names each difference, and nothing is written), assigns new object revisions and
 positions in commit order, and commits or rolls back everything together; the block's own
 `connection` is available for the domain rows that branch 06a writes in the same transaction.
 
+## Server persistence of the domain
+
+`inventory_server.persistence.ServerStore(engine, account_id, generation)` implements the
+`Store` port of `inventory_domain` on the account schema, so the domain rules run unchanged
+on both server dialects. Every query and write is bound to the account; a missing account or
+another generation is refused before anything is read. Migration 0002 holds Local's tables and
+columns plus `account_id` in every key, with composite foreign keys so no row can reference another
+account's row. Differences to Local: ordering of text is by UTF-8 bytes on both dialects (PostgreSQL
+`COLLATE "C"`), the cell and file insertion order Local reads from `rowid` is an explicit `ordinal`,
+and configuration revisions that Local's triggers advance are advanced by the adapter, stamped with
+the operation's time instead of the database clock. Domain writes touch no sync `objects` or feed.
+Tests compare the adapters on identical operations with fixed IDs and times
+(`tests/parity.py`).
+
 The PostgreSQL tests run when `INVENTORY_TEST_POSTGRES_URL` names a database they may create
 schemas in, for example with a throwaway container:
 
