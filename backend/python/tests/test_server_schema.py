@@ -10,14 +10,18 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 
+from alembic import command
 from alembic.autogenerate import compare_metadata
+from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from inventory_local.database import IncompatibleDatabase as LocalIncompatibleDatabase
 from inventory_local.database import load_migrations, prepare_database as prepare_local_database
-from inventory_server.database import IncompatibleDatabase, create_database_engine, prepare_database, schema_status
+from inventory_server.database import (
+    SCRIPTS, IncompatibleDatabase, create_database_engine, prepare_database, schema_status, write_connection,
+)
 from inventory_server.root import ServerPaths, create_directories
 from inventory_server.schema import OBJECT_KINDS, SCHEMA_FAMILY, SQLITE_SINGLE_ACCOUNT_INDEX, metadata
 
@@ -29,6 +33,15 @@ from server_dialects import (
 BACKEND = Path(__file__).resolve().parents[2]
 FIXTURE = BACKEND / "test" / "fixtures" / "compatibility-1.1.0" / "inventory.db"
 TABLES = {"alembic_version", "server_identity", "accounts", "account_data", "objects", "feed_entries"}
+DOMAIN_TABLES = {
+    "inventory_groups", "inventories", "inventory_fields", "inventory_field_options", "inventory_items",
+    "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
+}
+
+
+def revision_of(engine: Engine) -> str:
+    with engine.connect() as connection:
+        return connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
 
 
 class SchemaTests:
@@ -48,7 +61,7 @@ class SchemaTests:
         self.assertEqual(prepare_database(engine), "initialized")
         self.assertEqual(schema_status(engine), "ok")
         with engine.connect() as connection:
-            self.assertEqual(set(inspect(connection).get_table_names()), TABLES)
+            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES)
             identity = connection.execute(text("SELECT * FROM server_identity")).all()
         self.assertEqual(len(identity), 1)
         self.assertEqual((identity[0].singleton, identity[0].schema_family), (1, SCHEMA_FAMILY))
@@ -56,6 +69,28 @@ class SchemaTests:
         restarted = self.engine()
         self.assertEqual(prepare_database(restarted), "existing")
         self.assertEqual(snapshot(restarted), before)
+
+    def test_a_database_at_the_first_revision_is_upgraded_and_keeps_its_data(self) -> None:
+        engine = self.engine()
+        config = Config()
+        config.set_main_option("script_location", str(SCRIPTS))
+        with write_connection(engine) as connection, connection.begin():
+            config.attributes["connection"] = connection
+            command.upgrade(config, "0001")
+        account = add_account(engine)
+        item = add_object(engine, account, "item")
+        self.assertEqual(schema_status(engine), "unsupported")
+        before = snapshot(engine)
+        self.assertEqual(prepare_database(self.engine()), "upgraded")
+        self.assertEqual(schema_status(engine), "ok")
+        after = snapshot(engine)
+        for table, rows in before["rows"].items():
+            if table != "alembic_version":
+                self.assertEqual(after["rows"][table], rows, table)
+        self.assertEqual(set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES)
+        self.assertEqual(revision_of(engine), "0002")
+        self.assertEqual(prepare_database(self.engine()), "existing")
+        self.assertIsNotNone(item)
 
     def test_the_migration_creates_what_the_metadata_describes(self) -> None:
         engine = self.prepared()
@@ -161,7 +196,57 @@ class SchemaTests:
             run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 2)", a=account, i=item)
 
 
-class SqliteSchemaTests(SchemaTests, SqliteDatabase, unittest.TestCase):
+def insert_domain(engine: Engine, table: str, account: str, **values) -> None:
+    columns = {"id": new_id(), "created_at": STAMP, "updated_at": STAMP, **values}
+    names = ", ".join(["account_id", *columns])
+    marks = ", ".join(f":{name}" for name in ["account_id", *columns])
+    run(engine, f"INSERT INTO {table} ({names}) VALUES ({marks})", account_id=account, **columns)
+
+
+class DomainSchemaTests:
+    """Constraints of the domain tables, hit with direct writes that bypass the adapter."""
+
+    def test_domain_rows_need_their_parents_in_the_same_account_and_valid_flags(self) -> None:
+        engine = self.prepared()
+        account = add_account(engine)
+        group, inventory, field, item = new_id(), new_id(), new_id(), new_id()
+        insert_domain(engine, "inventory_groups", account, id=group, name="g")
+        insert_domain(engine, "inventories", account, id=inventory, name="i", group_id=group)
+        insert_domain(engine, "inventory_fields", account, id=field, inventory_id=inventory, name="f", field_type="text", position=0)
+        insert_domain(engine, "inventory_items", account, id=item, inventory_id=inventory)
+        for name, table, values in (
+            ("unknown account", "inventory_groups", {"name": "x", "_account": new_id()}),
+            ("missing group", "inventories", {"name": "x", "group_id": new_id()}),
+            ("missing inventory", "inventory_fields", {"inventory_id": new_id(), "name": "x", "field_type": "text", "position": 0}),
+            ("bad flag", "inventory_fields", {"inventory_id": inventory, "name": "x", "field_type": "text", "position": 0, "is_required": 2}),
+            ("missing item", "inventory_item_values", {"item_id": new_id(), "field_id": field, "ordinal": 1}),
+            ("missing field", "inventory_item_values", {"item_id": item, "field_id": new_id(), "ordinal": 1}),
+            ("revision 0", "inventory_items", {"inventory_id": inventory, "revision": 0}),
+            ("template revision 0", "inventory_templates", {"name": "x", "fields": "[]", "revision": 0}),
+            ("bad purged flag", "inventory_attachments", {"inventory_id": inventory, "field_id": field, "filename": "f", "media_type": "m", "byte_size": 1, "ordinal": 1, "storage_purged": 3}),
+        ):
+            with self.subTest(name), self.assertRaises(IntegrityError):
+                values = dict(values)
+                insert_domain(engine, table, values.pop("_account", account), **values)
+        insert_domain(engine, "inventory_item_values", account, item_id=item, field_id=field, ordinal=1)
+        with self.assertRaises(IntegrityError):
+            insert_domain(engine, "inventory_item_values", account, item_id=item, field_id=field, ordinal=1)
+        insert_domain(engine, "inventory_attachments", account, inventory_id=inventory, field_id=field, filename="f", media_type="m", byte_size=2**40, ordinal=1)
+        with self.assertRaises(IntegrityError):
+            insert_domain(engine, "inventory_attachments", account, inventory_id=inventory, field_id=field, filename="g", media_type="m", byte_size=1, ordinal=1)
+
+    def test_deleting_an_inventory_removes_its_saved_view(self) -> None:
+        engine = self.prepared()
+        account = add_account(engine)
+        inventory = new_id()
+        insert_domain(engine, "inventories", account, id=inventory, name="i")
+        run(engine, "INSERT INTO inventory_views (account_id, inventory_id, preferences) VALUES (:a, :i, '{}')", a=account, i=inventory)
+        run(engine, "DELETE FROM inventories WHERE id = :i", i=inventory)
+        with engine.connect() as connection:
+            self.assertEqual(connection.execute(text("SELECT count(*) FROM inventory_views")).scalar_one(), 0)
+
+
+class SqliteSchemaTests(DomainSchemaTests, SchemaTests, SqliteDatabase, unittest.TestCase):
     def test_every_connection_enforces_foreign_keys_and_waits_for_locks(self) -> None:
         engine = self.prepared()
         with engine.connect() as connection:
@@ -207,7 +292,7 @@ class SqliteSchemaTests(SchemaTests, SqliteDatabase, unittest.TestCase):
 
 
 @requires_postgresql
-class PostgresSchemaTests(SchemaTests, PostgresDatabase, unittest.TestCase):
+class PostgresSchemaTests(DomainSchemaTests, SchemaTests, PostgresDatabase, unittest.TestCase):
     def test_the_structure_equals_the_sqlite_structure(self) -> None:
         postgres = self.prepared()
         folder = Path(self.enterContext(TemporaryDirectory()))
@@ -232,6 +317,23 @@ class PostgresSchemaTests(SchemaTests, PostgresDatabase, unittest.TestCase):
         with engine.connect() as connection:
             rows = connection.execute(text("SELECT account_id, object_id FROM feed_entries ORDER BY account_id")).all()
         self.assertEqual(sorted((row.account_id, row.object_id) for row in rows), sorted([(first, shared), (second, shared)]))
+
+    def test_a_domain_row_cannot_reference_a_parent_of_another_account(self) -> None:
+        engine = self.prepared()
+        first, second = add_account(engine), add_account(engine)
+        group, inventory = new_id(), new_id()
+        insert_domain(engine, "inventory_groups", first, id=group, name="g")
+        insert_domain(engine, "inventories", first, id=inventory, name="i", group_id=group)
+        # The same IDs are fine in another account, but only with their own parents.
+        insert_domain(engine, "inventory_groups", second, id=group, name="g")
+        insert_domain(engine, "inventories", second, id=inventory, name="i", group_id=group)
+        other_group = new_id()
+        insert_domain(engine, "inventory_groups", first, id=other_group, name="h")
+        with self.assertRaises(IntegrityError):
+            insert_domain(engine, "inventories", second, name="x", group_id=other_group)
+        insert_domain(engine, "inventory_items", second, inventory_id=inventory)
+        with self.assertRaises(IntegrityError):
+            run(engine, "UPDATE inventories SET group_id = :g WHERE account_id = :a AND id = :i", g=other_group, a=second, i=inventory)
 
     def test_account_data_of_another_account_cannot_be_hijacked(self) -> None:
         engine = self.prepared()
