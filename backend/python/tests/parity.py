@@ -9,11 +9,12 @@ from unittest.mock import patch
 
 from sqlalchemy import text
 
-from inventory_domain.errors import DomainError
+from inventory_domain.errors import DomainError, InputError
 from inventory_local.database import load_migrations, prepare_database
 from inventory_local.sqlite import SqliteStore
 
 BACKEND = Path(__file__).resolve().parents[2]
+FIXTURE_DATABASE = BACKEND / "test" / "fixtures" / "compatibility-1.1.0" / "inventory.db"
 MIGRATIONS = load_migrations(BACKEND / "drizzle")
 # Modules that import ``new_id`` and ``timestamp`` by name (the adapters import only ``new_id``).
 IDENTIFIED = (
@@ -64,6 +65,8 @@ def plain(value):
         return {name: plain(item) for name, item in asdict(value).items()}
     if isinstance(value, DomainError):
         return {"error": value.code}
+    if isinstance(value, InputError):
+        return {"input_error": [[list(issue.loc), issue.type, issue.msg] for issue in value.issues]}
     if isinstance(value, dict):
         return {key: plain(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -82,14 +85,26 @@ def observe(store, operations: list[Callable]) -> list:
             try:
                 with store.transaction(write=True) as tx:
                     results.append(plain(operation(tx)))
-            except DomainError as error:
+            except (DomainError, InputError) as error:
                 results.append(plain(error))
     return results
 
 
+def scope(tx) -> str:
+    """The server schema holds several accounts: limit raw reads to the transaction's account."""
+    return " WHERE account_id = :account" if hasattr(tx, "account_id") else ""
+
+
+def account_parameters(tx) -> dict:
+    return {"account": tx.account_id} if hasattr(tx, "account_id") else {}
+
+
 def revisions(tx) -> list[tuple]:
     """Configuration revisions of every inventory row, deleted ones included (Local's triggers count there too)."""
-    return [tuple(row) for row in tx.connection.execute(text("SELECT id, configuration_revision FROM inventories ORDER BY id"))]
+    rows = tx.connection.execute(
+        text(f"SELECT id, configuration_revision FROM inventories{scope(tx)} ORDER BY id"), account_parameters(tx),
+    )
+    return [tuple(row) for row in rows]
 
 
 # Columns that both schemas have; ``inventories.updated_at`` is left out because Local's triggers stamp it with SQLite's clock.
@@ -119,6 +134,58 @@ def dump(tx) -> dict[str, list[tuple]]:
     from ``rowid`` and the server from ``ordinal``.
     """
     return {
-        table: sorted(tuple(row) for row in tx.connection.execute(text(f"SELECT {columns} FROM {table}")))
+        table: sorted(
+            (
+                tuple(row)
+                for row in tx.connection.execute(text(f"SELECT {columns} FROM {table}{scope(tx)}"), account_parameters(tx))
+            ),
+            key=lambda row: str(row[0]),
+        )
         for table, columns in DUMPED.items()
+    }
+
+
+TABLE_ORDER = (
+    "inventory_groups", "inventories", "inventory_fields", "inventory_field_options", "inventory_items",
+    "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
+)
+
+
+def copy_into_server(local_database: Path, engine, account_id: str) -> None:
+    """Copy every row of a Local database into the server tables of one account, as a later migration would.
+
+    Cells and files keep their ``rowid`` order as ``ordinal``.
+    """
+    import sqlite3
+    from contextlib import closing
+
+    from inventory_server.database import write_connection
+
+    with closing(sqlite3.connect(local_database)) as source, write_connection(engine) as target, target.begin():
+        for table in TABLE_ORDER:
+            columns = [row[1] for row in source.execute(f"PRAGMA table_info({table})")]
+            ordered = table in ("inventory_item_values", "inventory_attachments")
+            rows = source.execute(f"SELECT {', '.join(columns)} FROM {table} ORDER BY rowid").fetchall()
+            names = ["account_id", *columns, *(["ordinal"] if ordered else [])]
+            statement = text(f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join(':' + name for name in names)})")
+            for ordinal, row in enumerate(rows, start=1):
+                values = {"account_id": account_id, **dict(zip(columns, row, strict=True))}
+                if ordered:
+                    values["ordinal"] = ordinal
+                target.execute(statement, values)
+
+
+def read_everything(tx) -> dict:
+    """Read every record of an account through the ports, active and raw."""
+    inventories = tx.inventories.list()
+    return {
+        "groups": tx.groups.list(), "templates": tx.templates.list(), "inventories": inventories,
+        "per_inventory": {
+            inventory.id: {
+                "fields": tx.fields.list(inventory.id), "options": tx.options.history(inventory.id),
+                "items": tx.items.list(inventory.id), "revisions": tx.items.revisions(inventory.id),
+                "attachments": tx.attachments.for_inventory(inventory.id), "view": tx.views.get(inventory.id),
+            } for inventory in inventories
+        },
+        "views": tx.views.saved_inventory_ids(), "unpurged": tx.attachments.unpurged_deleted(), "dump": dump(tx),
     }
