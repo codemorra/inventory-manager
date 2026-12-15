@@ -216,7 +216,9 @@ class ProcessTest(unittest.TestCase):
                 try:
                     with ThreadPoolExecutor(max_workers=1) as threads:
                         readiness = json.loads(threads.submit(process.stdout.readline).result(timeout=15))
-                    self.assertEqual((readiness["event"], readiness["profile"]), ("ready", profile))
+                    self.assertEqual(
+                        (readiness["event"], readiness["profile"], readiness["database"]), ("ready", profile, "initialized")
+                    )
                     with closing(http.client.HTTPConnection("127.0.0.1", readiness["port"], timeout=5)) as client:
                         client.request("GET", "/health/live")
                         live = client.getresponse()
@@ -224,8 +226,10 @@ class ProcessTest(unittest.TestCase):
                         self.assertEqual(live.status, 200)
                         client.request("GET", "/health/ready")
                         response = client.getresponse()
-                        self.assertEqual(response.status, 503)
-                        self.assertEqual(json.load(response)["checks"]["schema"], "missing")
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(
+                            json.load(response)["checks"], {"database": "ok", "schema": "ok", "storage": "ok", "recovery": "ok"}
+                        )
                     second = subprocess.run(
                         [sys.executable, "-m", f"inventory_server.{profile}", "--data-root", directory, "--port", "0"],
                         cwd=PYTHON, capture_output=True, text=True, timeout=15,
@@ -241,7 +245,9 @@ class ProcessTest(unittest.TestCase):
                     json.loads(line)["message"] for line in (Path(directory) / "logs" / LOG_FILE).read_text().splitlines()
                 ]
                 # The refused second server logs its failure into the same file.
-                self.assertEqual(messages, ["Application started", "Application startup failed", "Application stopped"])
+                self.assertEqual(
+                    messages, ["Database prepared", "Application started", "Application startup failed", "Application stopped"]
+                )
 
     def test_startup_fails_closed_without_touching_the_root(self) -> None:
         with TemporaryDirectory() as directory:
@@ -256,6 +262,37 @@ class ProcessTest(unittest.TestCase):
             self.assertIn("Local profile", result.stderr)
             self.assertEqual(sorted(path.name for path in root.iterdir()), ["config"])
             self.assertEqual(sorted(path.name for path in (root / "config").iterdir()), [".python-local-runtime"])
+
+    def test_local_refuses_a_server_root_without_touching_it(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            create_directories(ServerPaths(root))
+            with hold_root_lock(ServerPaths(root)):
+                pass
+            before = sorted(str(path.relative_to(root)) for path in root.rglob("*"))
+            result = subprocess.run(
+                [sys.executable, "-m", "inventory_local", "--data-root", directory],
+                cwd=PYTHON, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("server profile", result.stderr)
+            self.assertEqual(sorted(str(path.relative_to(root)) for path in root.rglob("*")), before)
+
+    def test_an_unreachable_database_stops_startup_with_a_diagnosis_but_no_secret(self) -> None:
+        with TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, "-m", "inventory_server.sync", "--data-root", directory],
+                cwd=PYTHON, capture_output=True, text=True, timeout=30,
+                env={
+                    "INVENTORY_DATABASE_URL": f"postgresql://inventory:{PASSWORD}@127.0.0.1:1/inventory?connect_timeout=2",
+                    "PATH": "/usr/bin",
+                },
+            )
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("The database cannot be used (OperationalError", result.stderr)
+            log = (Path(directory) / "logs" / LOG_FILE).read_text()
+            self.assertIn("Application startup failed", log)
+            self.assertNotIn(PASSWORD, result.stderr + log)
 
     def test_invalid_configuration_stops_without_leaking_the_url(self) -> None:
         with TemporaryDirectory() as directory:

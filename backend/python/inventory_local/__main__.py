@@ -139,6 +139,8 @@ def main() -> int:
         config_directory = root / "config"
         if config_directory.is_symlink() or config_directory.is_junction():
             raise ValueError("The copied data root must use a regular config directory.")
+        if (config_directory / ".server-lock.sqlite").exists():
+            raise ValueError("The data root belongs to a server profile; use a separate root for Local.")
         if serving:
             # Like Express, the server logs to its file from before the storage lock on.
             configure_logging(LocalPaths.for_root(root).logs, configuration.log_level)
