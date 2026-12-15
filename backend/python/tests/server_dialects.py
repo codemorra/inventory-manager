@@ -7,6 +7,7 @@ Each test works in its own schema, which is dropped afterwards.
 
 import json
 import os
+import warnings
 import signal
 import subprocess
 import sys
@@ -18,11 +19,11 @@ from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, Integer, create_engine, inspect, text
 from sqlalchemy.engine import URL
 
 from inventory_server.configuration import parse_database_url
-from inventory_server.database import create_database_engine
+from inventory_server.database import create_database_engine, write_connection
 from inventory_server.root import ServerPaths, create_directories
 
 POSTGRES_URL = os.environ.get("INVENTORY_TEST_POSTGRES_URL")
@@ -110,3 +111,76 @@ def serving(profile: str, root: Path, environment: dict[str, str] | None = None)
         process.stderr.close()
     if process.returncode != -signal.SIGTERM:
         raise AssertionError(f"The server did not stop orderly: {process.returncode}")
+
+
+STAMP = "2026-12-15T00:00:00.000Z"
+
+
+def new_id() -> str:
+    return str(uuid.uuid4())
+
+
+def run(engine: Engine, statement: str, **parameters) -> None:
+    """Execute one write statement in its own committed transaction."""
+    with write_connection(engine) as connection, connection.begin():
+        connection.execute(text(statement), parameters)
+
+
+def add_account(engine: Engine, account: str | None = None) -> str:
+    """Create an account with its data row (generation 1, empty feed)."""
+    account = account or new_id()
+    with write_connection(engine) as connection, connection.begin():
+        connection.execute(text("INSERT INTO accounts (id, created_at) VALUES (:id, :now)"), {"id": account, "now": STAMP})
+        connection.execute(
+            text(
+                "INSERT INTO account_data (account_id, data_id, generation, feed_head, retained_after) "
+                "VALUES (:id, :data, 1, 0, 0)"
+            ),
+            {"id": account, "data": new_id()},
+        )
+    return account
+
+
+def add_object(engine: Engine, account: str, kind: str = "item", object_id: str | None = None) -> str:
+    object_id = object_id or new_id()
+    run(engine, "INSERT INTO objects (account_id, kind, id, revision) VALUES (:a, :k, :i, 1)", a=account, k=kind, i=object_id)
+    return object_id
+
+
+@contextmanager
+def reflection() -> Iterator[None]:
+    """Reflect the SQLite-only expression index without its warning; the tests check that index by behaviour."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="Skipped unsupported reflection of expression-based index")
+        yield
+
+
+def structure(engine: Engine) -> dict:
+    """Dialect-neutral description of tables, columns, keys and indexes."""
+    with reflection(), engine.connect() as connection:
+        inspector = inspect(connection)
+        result = {}
+        for table in sorted(inspector.get_table_names()):
+            result[table] = {
+                "columns": sorted(
+                    (column["name"], column["nullable"], isinstance(column["type"], Integer))
+                    for column in inspector.get_columns(table)
+                ),
+                "primary_key": inspector.get_pk_constraint(table)["constrained_columns"],
+                "foreign_keys": sorted(
+                    (key["name"], tuple(key["constrained_columns"]), key["referred_table"], tuple(key["referred_columns"]))
+                    for key in inspector.get_foreign_keys(table)
+                ),
+                "unique": sorted(
+                    (item["name"], tuple(item["column_names"])) for item in inspector.get_unique_constraints(table)
+                ),
+            }
+        return result
+
+
+def snapshot(engine: Engine) -> dict:
+    """Table names, structure and every row of every table, to prove that a refused start changed nothing."""
+    with engine.connect() as connection:
+        tables = sorted(inspect(connection).get_table_names())
+        rows = {table: sorted(map(tuple, connection.execute(text(f'SELECT * FROM "{table}"')))) for table in tables}
+    return {"structure": structure(engine), "rows": rows}
