@@ -9,13 +9,14 @@ from pathlib import Path
 from secrets import compare_digest
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, Response
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import Response
+from starlette.datastructures import Headers, MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .attachments import ManagedOriginals
 from .automatic import AutomaticBackups
 from .backups import BackupCatalog, create_backup
-from .contract import ApiResponse, error_response, install_error_handlers
+from .contract import ApiResponse, ApiRouter, error_response, install_error_handlers
 from .database import Migration
 from .exports import Exports
 from .imports import Imports
@@ -29,21 +30,72 @@ from .sqlite import SqliteStore
 from .table_imports import TableImports
 from .updates import UpdateChecker
 from .version import application_version
+from .web import docs_directory, docs_routes, documentation, serve_frontend
 
-# Storage relocation coordinates its own cleanup.
-CLEANUP_EXEMPT = re.compile(r"/api/storage-locations(?:/|\Z)", re.I)
+# Paths below an API mount. Storage relocation coordinates its own cleanup.
+CLEANUP_EXEMPT = re.compile(r"/storage-locations(?:/|\Z)", re.I)
 MAINTENANCE_INTERVAL = 60
 logger = logging.getLogger(__name__)
 NO_STORE_PATHS = re.compile(
-    r"/api/(?:inventory-view-preferences|inventories/[^/]+/view-preferences|inventory-table-imports"
+    r"/(?:inventory-view-preferences|inventories/[^/]+/view-preferences|inventory-table-imports"
     r"|backups|backup-restores|application-settings|storage-locations)(?:/|\Z)",
     re.I,
 )
+# With a frontend, these API paths also answer outside the prefix, as in ``app.ts``.
+OPERATIONAL_PATHS = re.compile(r"/(?:health|docs|redoc|openapi\.json)/?")
+CORS_METHODS = b"DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT"
+EXPOSED_HEADERS = b"X-Inventory-Generation"
+
+
+class DevOrigins:
+    """CORS for explicitly configured development origins, like the ``cors`` middleware of ``app.ts``.
+
+    Placed inside the request barrier and before the Host and write checks, so it
+    also answers preflight requests to any path. Writes still need the local checks.
+    """
+
+    def __init__(self, app: ASGIApp, origins: frozenset[str]):
+        self.app = app
+        self.origins = origins
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        # Node joins repeated Origin headers, which then match no allowed origin.
+        origin = ", ".join(headers.getlist("origin"))
+        allowed = origin in self.origins
+        if scope["method"] == "OPTIONS":
+            reply = [(b"vary", b"Origin, Access-Control-Request-Headers"), (b"access-control-allow-methods", CORS_METHODS)]
+            if allowed:
+                reply.insert(0, (b"access-control-allow-origin", origin.encode("latin-1")))
+            requested = ", ".join(headers.getlist("access-control-request-headers"))
+            if requested:
+                reply.append((b"access-control-allow-headers", requested.encode("latin-1")))
+            reply += [(b"access-control-expose-headers", EXPOSED_HEADERS), (b"content-length", b"0")]
+            await send({"type": "http.response.start", "status": 200, "headers": reply})
+            await send({"type": "http.response.body", "body": b""})
+            return
+
+        async def send_with_cors(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                response = MutableHeaders(scope=message)
+                varied = [value.strip() for value in response.get("vary", "").split(",") if value.strip()]
+                if "*" not in varied:
+                    response["vary"] = ", ".join(["Origin", *(value for value in varied if value.lower() != "origin")])
+                if allowed:
+                    response["access-control-allow-origin"] = origin
+                response["access-control-expose-headers"] = EXPOSED_HEADERS.decode()
+            await send(message)
+
+        await self.app(scope, receive, send_with_cors)
 
 
 def create_app(
-    port: int, state: str, api_token: str | None, paths: LocalPaths, base: LocalPaths,
+    port: int, api_token: str | None, paths: LocalPaths, base: LocalPaths,
     migrations: tuple[Migration, ...], frontend: Path | None = None, updates: UpdateChecker | None = None,
+    dev_origins: frozenset[str] = frozenset(), docs: Path | None = None,
 ) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database.
 
@@ -53,15 +105,25 @@ def create_app(
     Args:
         paths: The prepared active locations, shared by every service and switched by a relocation.
         base: The configured locations without stored directories.
+        frontend: The built frontend. Without it the API also answers without the
+            ``/api`` prefix, for development clients.
         updates: The update checker; by default for the application version against GitHub.
+        dev_origins: Development origins granted CORS and allowed to write with the local header.
+        docs: The directory with ``openapi.json`` and ``docs-assets``.
 
     Raises:
-        OSError, ValueError: The application version or the packaged frontend is unavailable.
+        OSError, ValueError: The application version, API documentation or frontend is unavailable.
     """
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
+    write_origins = {origin, *dev_origins}
     runtime = Runtime()
-    updates = updates or UpdateChecker(application_version())
+    version = application_version()
+    updates = updates or UpdateChecker(version)
+    docs = docs or docs_directory()
+    document = documentation(docs / "openapi.json", version)
+    if not (docs / "docs-assets").is_dir():
+        raise ValueError("The API documentation assets are missing.")
     settings = Settings(paths.settings)
     locations = StorageLocations(paths, settings)
     store = SqliteStore(paths.database)
@@ -160,11 +222,35 @@ def create_app(
         docs_url=None, redoc_url=None, openapi_url=None,
         default_response_class=ApiResponse, redirect_slashes=False, lifespan=lifespan,
     )
-    app.include_router(local_routes(
+    api = local_routes(
         store, originals, exports, imports, tables, catalog, restores, operations, automatic, settings, locations,
         updates,
-    ))
+    )
+
+    def operational_routes(assets: Path | None) -> ApiRouter:
+        router = ApiRouter()
+
+        @router.get("/health")
+        def health() -> dict[str, str]:
+            return {"status": "ok"}
+
+        router.include_router(docs_routes(document, assets))
+        return router
+
+    # Development clients without a frontend keep their unprefixed API addresses.
+    for prefix in ("/api",) if frontend is not None else ("/api", ""):
+        app.include_router(operational_routes(docs / "docs-assets"), prefix=prefix)
+        app.include_router(api, prefix=prefix)
+    if frontend is not None:
+        # Operational endpoints stay available outside the API prefix; the assets do not.
+        app.include_router(operational_routes(None))
     app.state.stop = stop
+
+    def api_path(path: str) -> str | None:
+        """Return the path below the API mount, or ``None`` outside the API."""
+        if path == "/api" or path.startswith("/api/"):
+            return path[len("/api"):] or "/"
+        return path if frontend is None else None
     install_error_handlers(app)
 
     @app.middleware("http")
@@ -172,11 +258,15 @@ def create_app(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
         path = request.scope["path"]
-        if path.startswith("/api/") and len(path) > len("/api/") and path.endswith("/"):
+        below = api_path(path)
+        if (
+            path.endswith("/") and len(path) > 1 and path != "/api/"
+            and (below is not None or OPERATIONAL_PATHS.fullmatch(path))
+        ):
             # Express routes ignore one trailing slash instead of redirecting.
             request.scope["path"] = path[:-1]
         # Treat duplicate authority or Origin headers as ambiguous. The custom header
-        # prevents browser forms from issuing a write, and we never grant CORS.
+        # prevents browser forms from issuing a write; CORS alone grants no write.
         if request.headers.getlist("host") != [authority]:
             return error_response(400, "Invalid local Host.")
         # Like Express, a response reports the generation its request was dispatched with.
@@ -184,7 +274,7 @@ def create_app(
         if request.method not in {"GET", "HEAD", "OPTIONS"}:
             origins = request.headers.getlist("origin")
             if origins:
-                allowed = origins == [origin] and request.headers.getlist(
+                allowed = len(origins) == 1 and origins[0] in write_origins and request.headers.getlist(
                     "x-inventory-local"
                 ) == ["1"]
             else:
@@ -208,44 +298,23 @@ def create_app(
                 )
         response = await call_next(request)
         response.headers["X-Inventory-Generation"] = generation
-        if (
-            request.method not in {"GET", "HEAD", "OPTIONS"} and request.scope["path"].startswith("/api/")
-            and not CLEANUP_EXEMPT.match(request.scope["path"])
-        ):
+        below = api_path(request.scope["path"])
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and below is not None and not CLEANUP_EXEMPT.match(below):
             # Deletions, cascades and row saves may have released originals; the
             # pass also runs after failures, as Express does on every finished response.
             schedule_cleanup()
-        if NO_STORE_PATHS.match(request.scope["path"]) and not getattr(request.state, "body_rejected", False):
+        if below is not None and NO_STORE_PATHS.match(below) and not getattr(request.state, "body_rejected", False):
             # Express sets this before routing, so every API response on these paths
             # carries it, except body parser failures that occur earlier.
             response.headers["Cache-Control"] = "no-store"
         return response
 
+    if dev_origins:
+        app.add_middleware(DevOrigins, origins=frozenset(dev_origins))
     # Added last, so it wraps the request checks above.
     app.add_middleware(RequestBarrier, runtime=runtime)
 
-    @app.get("/api/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "profile": "local", "database": state}
-
     if frontend is not None:
-        index = frontend / "index.html"
-        if not index.is_file():
-            raise ValueError("The packaged frontend index is missing.")
-        app.mount("/assets", StaticFiles(directory=frontend / "assets"), name="assets")
-
-        @app.api_route("/", methods=["GET", "HEAD"])
-        @app.api_route("/settings", methods=["GET", "HEAD"])
-        @app.api_route("/inventories/{inventory_id}/items", methods=["GET", "HEAD"])
-        @app.api_route("/inventories/{inventory_id}/fields", methods=["GET", "HEAD"])
-        def frontend_page() -> FileResponse:
-            return FileResponse(index, headers={
-                "Cache-Control": "no-cache",
-                "Content-Security-Policy": (
-                    "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                    "frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
-                ),
-                "X-Content-Type-Options": "nosniff",
-            })
-
+        # After all API routes, so they keep precedence.
+        serve_frontend(app, frontend, lambda path: path == "/api" or path.startswith("/api/"))
     return app

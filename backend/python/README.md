@@ -15,8 +15,10 @@ uv audit --locked --python-platform x86_64-pc-windows-msvc
 ```
 
 The backend binds to `127.0.0.1` and reports the bound port as a JSON readiness
-event on standard output. `GET /api/health` reports whether SQLite was
-initialized, upgraded from a verified Drizzle prefix, or already current.
+event on standard output, together with whether SQLite was initialized,
+upgraded from a verified Drizzle prefix, or already current
+(`{"event": "ready", "port": 47913, "database": "existing"}`). `GET /api/health`
+answers `{"status":"ok"}` like the TypeScript backend.
 The installed migration directory contains the original Drizzle SQL and
 journal. Unexpected schemas and histories stop startup.
 
@@ -37,6 +39,7 @@ command-line option wins over its variable:
 | —                | `INVENTORY_HOST`         | Only `127.0.0.1` is accepted                                           |
 | —                | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                      |
 | `--temp-dir`     | —                        | Temporary working directory, as the desktop passes it (default `temp`) |
+| `--dev-origin`   | —                        | Development origin granted CORS (repeatable, source runs only)         |
 
 ## Code layout
 
@@ -76,8 +79,43 @@ All 71 operations in `backend/src/openapi.json` are served:
 | Storage locations  | `GET`, `PUT`, `DELETE /storage-locations`                                                                                                                                           |
 | Updates            | `GET /application-update`                                                                                                                                                           |
 
-Cross-origin access (CORS), which the TypeScript backend grants to the
-development frontend, is intentionally not granted by the Local protection.
+## API modes and documentation
+
+With a frontend directory the API is served below `/api`, and `/health`,
+`/docs`, `/redoc` and `/openapi.json` also answer at the root. The frontend
+serves its built files (without index files, redirects or hidden files) and
+returns `index.html` with `Cache-Control: no-cache` for `/`, `/settings` and
+the inventory item and field pages, but only to clients that accept HTML.
+Without a frontend directory the API answers both below `/api` and at the
+root, for development clients. `/api/docs` and `/api/redoc` show the
+unchanged `backend/src/openapi.json` with the bundled Swagger UI and ReDoc
+files; the document carries the application version.
+
+The TypeScript backend grants CORS to `http://localhost:5173` and
+`http://127.0.0.1:5173` for the Vite development server. The Local backend
+grants it only to origins passed with `--dev-origin`, which accepts `http`
+loopback origins and is refused by packaged builds:
+
+```sh
+uv run --locked --extra local python -m inventory_local --data-root "$DATA_ROOT" \
+  --port 8000 --dev-origin http://127.0.0.1:5173
+```
+
+CORS alone grants no write: a write from a development origin also needs
+`X-Inventory-Local: 1`, which the qualification frontend sends.
+
+Remaining deviations from the TypeScript backend:
+
+- Writes need the exact origin and `X-Inventory-Local: 1`, or the API token;
+  the TypeScript backend accepts any write.
+- `OPTIONS` requests answer like unknown routes unless `--dev-origin` is set.
+- `index.html` additionally carries `Content-Security-Policy` and
+  `X-Content-Type-Options: nosniff`.
+- The readiness event carries the database state instead of `GET /health`.
+- The update check needs the system CA certificates (for example the
+  `ca-certificates` package); Node.js ships its own.
+- Name comparisons, internationalized URLs and ZIP encodings differ as
+  described in their sections.
 
 ## Ported configuration API
 
@@ -270,8 +308,12 @@ INVENTORY_QUALIFICATION_PYTHON="$PWD/backend/python/.venv/bin/python" \
 ```
 
 The comparison also runs the published 1.1.0 contract checks
-(`backend/test/fixtures/compatibility-1.1.0/compare.ts`) against a copy
-restored through the command line, without the HTTP restore and CORS parts.
+(`backend/test/fixtures/compatibility-1.1.0/compare.ts`) completely against a
+fresh install with a development origin, including the HTTP restore, CORS and
+the exchange round trip. It compares fresh installs and every older Drizzle
+prefix with the TypeScript migration, frontend serving, both API modes, the
+documentation and development CORS, and checks that every operation of
+`backend/src/openapi.json` except the live update check reached both backends.
 Backups and restores are compared separately, including restores of each
 backend's backups by the other and recovery of a restore the other backend
 interrupted, as are backup schedules, including each backend continuing the

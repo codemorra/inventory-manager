@@ -33,6 +33,7 @@ from .sqlite import SqliteStore
 from .storage import prepare_storage
 
 logger = logging.getLogger("inventory_local")
+DEV_ORIGIN = re.compile(r"http://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?P<port>[1-9][0-9]{0,4}))?")
 
 
 class LocalServer(uvicorn.Server):
@@ -40,10 +41,16 @@ class LocalServer(uvicorn.Server):
 
     def __init__(
         self, config: uvicorn.Config, parent_closed: Event | None, stop_application: Callable[[], Awaitable[None]],
+        database: str,
     ):
+        """
+        Args:
+            database: How SQLite was prepared (``initialized``, ``upgraded`` or ``existing``), for the readiness event.
+        """
         super().__init__(config)
         self.parent_closed = parent_closed
         self.stop_application = stop_application
+        self.database = database
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         """Publish readiness only after application and listener initialization."""
@@ -52,7 +59,7 @@ class LocalServer(uvicorn.Server):
             return
         await super().startup(sockets)
         if self.started:
-            print(json.dumps({"event": "ready", "port": self.config.port}), flush=True)
+            print(json.dumps({"event": "ready", "port": self.config.port, "database": self.database}), flush=True)
             logger.info("Application started")
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
@@ -92,6 +99,10 @@ def main() -> int:
         "--frontend-dir", type=Path, help="Directory containing the built qualification UI (default: INVENTORY_FRONTEND_DIR)"
     )
     parser.add_argument("--temp-dir", type=Path, help="Temporary working directory (default: <root>/temp)")
+    parser.add_argument(
+        "--dev-origin", action="append", default=[], metavar="ORIGIN",
+        help="Grant CORS to a loopback development origin such as http://127.0.0.1:5173 (repeatable; not in packages)",
+    )
     parser.add_argument("--desktop-control", action="store_true", help=argparse.SUPPRESS)
     exchange = parser.add_mutually_exclusive_group()
     exchange.add_argument("--restore-backup", type=Path, metavar="ARCHIVE")
@@ -103,6 +114,12 @@ def main() -> int:
         parser.error("--port must be between 0 and 65535")
     if args.data_root is None and "INVENTORY_DATA_DIR" not in os.environ and args.inspect_archive is None:
         parser.error("--data-root or INVENTORY_DATA_DIR is required for this operation")
+    if args.dev_origin and getattr(sys, "frozen", False):
+        parser.error("--dev-origin is only available when running from source")
+    for dev_origin in args.dev_origin:
+        allowed = DEV_ORIGIN.fullmatch(dev_origin)
+        if allowed is None or int(allowed["port"] or 80) > 65535:
+            parser.error(f"--dev-origin must be an http loopback origin, not {dev_origin!r}")
 
     serving = not (args.prepare_example or args.restore_backup is not None or args.export_archive is not None)
     logged = False
@@ -167,7 +184,10 @@ def main() -> int:
             paths = prepare_storage(base, report)
             cleanup_backup_workspaces(paths)
             state = prepare_database(paths.database, migrations)
-            serve(paths, base, configuration.port, state, token, migrations, frontend, parent_closed)
+            serve(
+                paths, base, configuration.port, state, token, migrations, frontend, parent_closed,
+                frozenset(args.dev_origin),
+            )
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError) as error:
         if logged:
             logger.error("Application startup failed", exc_info=error)
@@ -189,12 +209,13 @@ def main() -> int:
 def serve(
     paths: LocalPaths, base: LocalPaths, requested_port: int, state: str, api_token: str | None,
     migrations: tuple[Migration, ...], frontend: Path | None, parent_closed: Event | None,
+    dev_origins: frozenset[str],
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", requested_port))
         port = listener.getsockname()[1]
-        app = create_app(port, state, api_token, paths, base, migrations, frontend)
+        app = create_app(port, api_token, paths, base, migrations, frontend, dev_origins=dev_origins)
         config = uvicorn.Config(
             app,
             host="127.0.0.1",
@@ -205,7 +226,7 @@ def serve(
             http="h11",
             ws="none",
         )
-        LocalServer(config, parent_closed, app.state.stop).run(sockets=[listener])
+        LocalServer(config, parent_closed, app.state.stop, state).run(sockets=[listener])
 
 
 if __name__ == "__main__":

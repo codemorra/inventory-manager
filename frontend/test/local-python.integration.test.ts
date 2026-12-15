@@ -23,12 +23,29 @@ const pythonDirectory = join(backend, "python");
 const fixture = join(backend, "test/fixtures/compatibility-1.1.0");
 const python = process.env.INVENTORY_QUALIFICATION_PYTHON;
 const run = promisify(execFile);
-const networkFetch = globalThis.fetch;
+const globalFetch = globalThis.fetch;
+/** The backend behind each started origin, for the operation coverage check. */
+const backends = new Map<string, "ts" | "python">();
+/** Requests sent to each backend, as `METHOD /path`. */
+const exercised = { ts: new Set<string>(), python: new Set<string>() };
+/** Send a request over the network and record which backend operation it exercised. */
+const networkFetch: typeof fetch = (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : input);
+  const backend = backends.get(url.origin);
+  const method =
+    init?.method ?? (input instanceof Request ? input.method : "GET");
+  if (backend)
+    exercised[backend].add(`${method.toUpperCase()} ${url.pathname}`);
+  return globalFetch(input, init);
+};
 const tsEntry = `
 import { loadConfig } from "./src/config.ts";
 import { startServer } from "./src/server.ts";
 const runtime = await startServer({
-  ...loadConfig({ INVENTORY_DATA_DIR: process.env.INVENTORY_DATA_DIR }), port: 0,
+  ...loadConfig({
+    INVENTORY_DATA_DIR: process.env.INVENTORY_DATA_DIR,
+    INVENTORY_FRONTEND_DIR: process.env.INVENTORY_FRONTEND_DIR,
+  }), port: 0,
 });
 console.log(JSON.stringify({ event: "ready", port: runtime.server.address().port }));
 process.once("SIGTERM", () => void runtime.stop());
@@ -146,19 +163,34 @@ async function sendWithForeignHost(
   });
 }
 
+/** Remember which backend serves an origin. */
+async function registered(backend: "ts" | "python", started: Promise<string>) {
+  const origin = await started;
+  backends.set(origin, backend);
+  return origin;
+}
+
 /** Start the TypeScript backend on a data root and return its origin. */
-function startTsBackend(root: string, children: ChildProcess[]) {
+function startTsBackend(
+  root: string,
+  children: ChildProcess[],
+  frontendDirectory?: string,
+) {
   const child = spawn(
     process.execPath,
     ["--import", "tsx", "--input-type=module", "-e", tsEntry],
     {
       cwd: backend,
-      env: { ...process.env, INVENTORY_DATA_DIR: root },
+      env: {
+        ...process.env,
+        INVENTORY_DATA_DIR: root,
+        INVENTORY_FRONTEND_DIR: frontendDirectory,
+      },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
   children.push(child);
-  return endpoint(child);
+  return registered("ts", endpoint(child));
 }
 
 /** Start the Python backend with a bearer token file and return its origin. */
@@ -166,6 +198,7 @@ function startPythonBackend(
   root: string,
   tokenFile: string,
   children: ChildProcess[],
+  options: string[] = [],
 ) {
   const child = spawn(
     python!,
@@ -176,11 +209,12 @@ function startPythonBackend(
       root,
       "--api-token-file",
       tokenFile,
+      ...options,
     ],
     { cwd: pythonDirectory, stdio: ["ignore", "pipe", "pipe"] },
   );
   children.push(child);
-  return endpoint(child);
+  return registered("python", endpoint(child));
 }
 
 /**
@@ -2500,34 +2534,27 @@ test.skipIf(!python)(
 );
 
 test.skipIf(!python)(
-  "the published 1.1.0 contracts hold on a restored Python copy",
+  "the published 1.1.0 contracts hold on a fresh Python install with a development origin",
   async () => {
     const work = await mkdtemp(join(tmpdir(), "inventory-local-compat-"));
     const children: ChildProcess[] = [];
     try {
-      const root = join(work, "python");
-      // The HTTP restore part also checks CORS, which follows with the API modes; restore by CLI.
-      await run(
-        python!,
-        [
-          "-m",
-          "inventory_local",
-          "--data-root",
-          root,
-          "--restore-backup",
-          join(fixture, "backup.zip"),
-        ],
-        { cwd: pythonDirectory },
-      );
       const apiToken = randomBytes(32).toString("base64url");
       const tokenFile = join(work, "token");
       await writeFile(tokenFile, apiToken, { mode: 0o600 });
-      const origin = await startPythonBackend(root, tokenFile, children);
+      const origin = await startPythonBackend(
+        join(work, "python"),
+        tokenFile,
+        children,
+        ["--dev-origin", "http://localhost:5173"],
+      );
+      // HTTP restore, CORS for the development origin and the exchange round trip.
+      vi.stubGlobal("fetch", networkFetch);
       await compareCompatibility(`${origin}/api`, "current", {
         headers: { Authorization: `Bearer ${apiToken}` },
-        restored: true,
       });
     } finally {
+      vi.unstubAllGlobals();
       await Promise.all(children.map(stopChild));
       await rm(work, { recursive: true, force: true });
     }
@@ -3627,4 +3654,297 @@ test.skipIf(!python)(
     }
   },
   30_000,
+);
+
+const prefixDatabase = `
+import sys
+from contextlib import closing
+from pathlib import Path
+from inventory_local.database import apply_migrations, connect, load_migrations
+path, count = Path(sys.argv[1]), int(sys.argv[2])
+path.parent.mkdir(parents=True)
+with closing(connect(path)) as db:
+    apply_migrations(db, load_migrations(Path("../drizzle"))[:count])
+    db.execute(
+        "INSERT INTO inventories (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
+        ("legacy-inventory", "Legacy", "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z"),
+    )
+`;
+
+/** Read the schema, migration ledger and every table row of a closed database. */
+function databaseContents(root: string) {
+  const database = new DatabaseSync(join(root, "data", "inventory.db"), {
+    readOnly: true,
+  });
+  try {
+    const schema = database
+      .prepare(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+      )
+      .all() as { type: string; name: string }[];
+    return {
+      schema,
+      rows: schema
+        .filter((entry) => entry.type === "table")
+        .map((entry) => [
+          entry.name,
+          database
+            .prepare(`SELECT * FROM "${entry.name}" ORDER BY rowid`)
+            .all(),
+        ]),
+    };
+  } finally {
+    database.close();
+  }
+}
+
+test.skipIf(!python)(
+  "fresh installs and older migration prefixes start like TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-prefixes-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const migrations = JSON.parse(
+        await readFile(join(backend, "drizzle/meta/_journal.json"), "utf8"),
+      ) as { entries: unknown[] };
+      // Zero applied migrations is a fresh install; the complete history is the 1.1.0 corpus.
+      for (let count = 0; count < migrations.entries.length; count++) {
+        const roots = [
+          join(work, `ts-${count}`),
+          join(work, `python-${count}`),
+        ] as const;
+        if (count > 0) {
+          const source = join(work, `prefix-${count}`, "inventory.db");
+          await run(python!, ["-c", prefixDatabase, source, String(count)], {
+            cwd: pythonDirectory,
+          });
+          for (const root of roots) {
+            await mkdir(join(root, "data"), { recursive: true });
+            await cp(source, join(root, "data", "inventory.db"));
+          }
+        }
+        const origins = await Promise.all([
+          startTsBackend(roots[0], children),
+          startPythonBackend(roots[1], tokenFile, children),
+        ]);
+        const answers = await Promise.all(
+          origins.map(async (origin) =>
+            (await networkFetch(`${origin}/api/inventories`)).text(),
+          ),
+        );
+        expect([count, answers[1]]).toEqual([count, answers[0]]);
+        await Promise.all(children.splice(0).map(stopChild));
+        expect([count, databaseContents(roots[1])]).toEqual([
+          count,
+          databaseContents(roots[0]),
+        ]);
+        const settings = async (root: string) =>
+          (
+            await readFile(join(root, "config", "settings.json"), "utf8")
+          ).replaceAll(root, "<root>");
+        expect(await settings(roots[1])).toBe(await settings(roots[0]));
+      }
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  120_000,
+);
+
+/** Request a path like a browser or client and keep the observable response contract. */
+async function surface(
+  origin: string,
+  method: string,
+  path: string,
+  headers: Record<string, string> = {},
+) {
+  const response = await networkFetch(origin + path, { method, headers });
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const type = response.headers.get("content-type") ?? "";
+  return {
+    request: `${method} ${path} ${JSON.stringify(headers)}`,
+    status: response.status,
+    // Express and Starlette spell the charset differently.
+    type: type.toLowerCase(),
+    headers: Object.fromEntries(
+      [
+        "cache-control",
+        "access-control-allow-origin",
+        "access-control-allow-methods",
+        "access-control-allow-headers",
+        "access-control-expose-headers",
+        "vary",
+        "content-length",
+      ].map((name) => [name, response.headers.get(name)]),
+    ),
+    body: type.startsWith("application/json")
+      ? bytes.toString("utf8")
+      : createHash("sha256").update(bytes).digest("hex"),
+  };
+}
+
+test.skipIf(!python)(
+  "frontend serving, API modes, documentation and development CORS match TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-serving-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const ui = join(work, "ui");
+      await mkdir(join(ui, "assets"), { recursive: true });
+      await writeFile(
+        join(ui, "index.html"),
+        "<!doctype html><title>UI</title>",
+      );
+      await writeFile(join(ui, "assets", "app.js"), "console.log(1);");
+      await writeFile(join(ui, "logo.png"), "png");
+      await writeFile(join(ui, ".secret"), "hidden");
+      const html = { Accept: "text/html" };
+      const dev = { Origin: "http://localhost:5173" };
+      // Express has no write protection; rejected writes are checked by the Python tests.
+      const token = { Authorization: `Bearer ${apiToken}` };
+      const common: [string, string, Record<string, string>?][] = [
+        ["GET", "/api/health", dev],
+        ["GET", "/api/health", { Origin: "http://localhost:5174" }],
+        ["HEAD", "/api/health"],
+        ["GET", "/api/openapi.json"],
+        ["GET", "/api/docs"],
+        ["GET", "/api/redoc"],
+        ["GET", "/api/docs-assets/swagger-init.js"],
+        ["GET", "/api/docs-assets/redoc/redoc.standalone.js"],
+        ["GET", "/api/docs-assets/missing.js"],
+        ["GET", "/api/docs-assets/"],
+        ["GET", "/api/unknown", html],
+        ["GET", "/api/inventories/"],
+        ["POST", "/api/inventories", { ...dev, "X-Inventory-Local": "1" }],
+        [
+          "OPTIONS",
+          "/api/inventories",
+          {
+            ...dev,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type,x-inventory-local",
+          },
+        ],
+        ["OPTIONS", "/settings", { Origin: "http://127.0.0.1:5173" }],
+      ];
+      const served: typeof common = [
+        ...common,
+        ["GET", "/", html],
+        ["HEAD", "/", html],
+        ["GET", "/", { Accept: "application/json" }],
+        ["GET", "/", { Accept: "text/html;q=0, */*" }],
+        ["GET", "/settings", html],
+        ["GET", "/settings//", html],
+        ["GET", "/inventories/x/items", html],
+        ["GET", "/inventories/x/fields/", html],
+        ["GET", "/inventories/x", html],
+        ["GET", "/inventories", html],
+        ["POST", "/", { ...html, ...token }],
+        ["GET", "/assets/app.js"],
+        ["HEAD", "/assets/app.js"],
+        ["GET", "/logo.png"],
+        ["GET", "/.secret"],
+        ["GET", "/assets/"],
+        ["GET", "/assets/app.js/"],
+        ["GET", "/health"],
+        ["GET", "/health/"],
+        ["POST", "/health", token],
+        ["GET", "/docs"],
+        ["GET", "/redoc/"],
+        ["GET", "/openapi.json"],
+        ["GET", "/docs-assets/swagger-init.js"],
+      ];
+      const unprefixed: typeof common = [
+        ...common,
+        ["GET", "/"],
+        ["GET", "/inventories"],
+        ["GET", "/inventories/"],
+        ["GET", "/health"],
+        ["GET", "/docs"],
+        ["GET", "/openapi.json"],
+        ["GET", "/backups"],
+        ["GET", "/settings", html],
+      ];
+      const devOrigins = [
+        "--dev-origin",
+        "http://localhost:5173",
+        "--dev-origin",
+        "http://127.0.0.1:5173",
+      ];
+      for (const [mode, requests, frontend] of [
+        ["served", served, ui],
+        ["unprefixed", unprefixed, undefined],
+      ] as const) {
+        const origins = await Promise.all([
+          startTsBackend(join(work, `ts-${mode}`), children, frontend),
+          startPythonBackend(
+            join(work, `python-${mode}`),
+            tokenFile,
+            children,
+            [...devOrigins, ...(frontend ? ["--frontend-dir", frontend] : [])],
+          ),
+        ]);
+        const [ts, py] = await Promise.all(
+          origins.map(async (origin) => {
+            const results = [];
+            for (const [method, path, headers] of requests)
+              results.push(await surface(origin, method, path, headers));
+            return results;
+          }),
+        );
+        expect(py).toEqual(ts);
+        await Promise.all(children.splice(0).map(stopChild));
+      }
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  60_000,
+);
+
+// Runs last: the tests above record the requests each backend received.
+test.skipIf(!python)(
+  "the comparison exercises all 71 operations on both backends except the live update check",
+  async () => {
+    const specification = JSON.parse(
+      await readFile(join(backend, "src/openapi.json"), "utf8"),
+    ) as { paths: Record<string, Record<string, unknown>> };
+    const methods = ["get", "head", "post", "put", "patch", "delete"];
+    const operations = Object.entries(specification.paths).flatMap(
+      ([path, item]) =>
+        Object.keys(item)
+          .filter((method) => methods.includes(method))
+          .map((method) => {
+            const pattern = path
+              .replace(/[.*+?^$()|[\]\\]/g, "\\$&")
+              .replace(/\{[^}]+\}/g, "[^/]+");
+            return {
+              operation: `${method.toUpperCase()} ${path}`,
+              matches: new RegExp(`^${method.toUpperCase()} /api${pattern}/?$`),
+            };
+          }),
+    );
+    expect(operations).toHaveLength(71);
+    const missing = (requests: Set<string>) =>
+      operations
+        .filter(
+          ({ matches }) => ![...requests].some((key) => matches.test(key)),
+        )
+        .map(({ operation }) => operation);
+    // The update check queries GitHub, so only its routing is compared here; the
+    // Python unit tests check its results against the TypeScript service.
+    const live = ["GET /application-update"];
+    expect({
+      ts: missing(exercised.ts),
+      python: missing(exercised.python),
+    }).toEqual({ ts: live, python: live });
+  },
 );

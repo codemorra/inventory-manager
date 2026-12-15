@@ -32,8 +32,8 @@ def local_routes(
     tables: TableImports, catalog: BackupCatalog, restores: Restores, operations: StorageOperations,
     automatic: AutomaticBackups, settings: Settings, locations: StorageLocations, updates: UpdateChecker,
 ) -> ApiRouter:
-    """Mount the ported API under ``/api``."""
-    router = ApiRouter(prefix="/api")
+    """Collect the ported API routes; the app mounts them under ``/api`` and, without a frontend, at the root."""
+    router = ApiRouter()
     router.include_router(group_routes(store))
     router.include_router(inventory_routes(store))
     router.include_router(template_routes(store))

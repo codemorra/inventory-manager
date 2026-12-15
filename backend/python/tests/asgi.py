@@ -29,7 +29,7 @@ def local_app(root: Path, database: Path | None = None, **options):
     ))
     cleanup_backup_workspaces(paths)
     prepare_database(paths.database, MIGRATIONS)
-    return create_app(PORT, "existing", None, paths, base, MIGRATIONS, **options)
+    return create_app(PORT, options.pop("api_token", None), paths, base, MIGRATIONS, **options)
 
 
 def run_app(application, sent: list[dict]) -> None:
