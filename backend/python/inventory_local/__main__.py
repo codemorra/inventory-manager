@@ -8,6 +8,7 @@ import re
 import socket
 import sqlite3
 import sys
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from threading import Event, Thread
 from zipfile import BadZipFile
@@ -25,6 +26,7 @@ from .example import prepare_example
 from .exchange import inspect_archive
 from .exports import write_inventory_archive
 from .http import create_app
+from .logs import configure_logging
 from .paths import LocalPaths
 from .restores import restore_fresh
 from .sqlite import SqliteStore
@@ -34,11 +36,14 @@ logger = logging.getLogger("inventory_local")
 
 
 class LocalServer(uvicorn.Server):
-    """Report the bound port after Uvicorn has started accepting connections."""
+    """Report readiness after Uvicorn has started accepting connections, and shut down in order."""
 
-    def __init__(self, config: uvicorn.Config, parent_closed: Event | None):
+    def __init__(
+        self, config: uvicorn.Config, parent_closed: Event | None, stop_application: Callable[[], Awaitable[None]],
+    ):
         super().__init__(config)
         self.parent_closed = parent_closed
+        self.stop_application = stop_application
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         """Publish readiness only after application and listener initialization."""
@@ -48,6 +53,18 @@ class LocalServer(uvicorn.Server):
         await super().startup(sockets)
         if self.started:
             print(json.dumps({"event": "ready", "port": self.config.port}), flush=True)
+            logger.info("Application started")
+
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        """Refuse new work and finish storage operations before draining connections.
+
+        Used on signals and on parent loss alike. Running requests and streams are
+        awaited without a time limit, as Express does. Logged here, because Uvicorn
+        re-raises a received signal once serving has ended.
+        """
+        await self.stop_application()
+        await super().shutdown(sockets)
+        logger.info("Application stopped")
 
     async def on_tick(self, counter: int) -> bool:
         """Stop serving when the desktop parent closes its control stream."""
@@ -87,6 +104,8 @@ def main() -> int:
     if args.data_root is None and "INVENTORY_DATA_DIR" not in os.environ and args.inspect_archive is None:
         parser.error("--data-root or INVENTORY_DATA_DIR is required for this operation")
 
+    serving = not (args.prepare_example or args.restore_backup is not None or args.export_archive is not None)
+    logged = False
     try:
         if args.inspect_archive is not None:
             print(json_values.dumps(inspect_archive(args.inspect_archive)))
@@ -102,6 +121,10 @@ def main() -> int:
         config_directory = root / "config"
         if config_directory.is_symlink() or config_directory.is_junction():
             raise ValueError("The copied data root must use a regular config directory.")
+        if serving:
+            # Like Express, the server logs to its file from before the storage lock on.
+            configure_logging(LocalPaths.for_root(root).logs, configuration.log_level)
+            logged = True
         source_root = Path(__file__).resolve().parents[2]
         bundle = Path(__file__).resolve().parent
         frozen = getattr(sys, "frozen", False)
@@ -146,6 +169,8 @@ def main() -> int:
             state = prepare_database(paths.database, migrations)
             serve(paths, base, configuration.port, state, token, migrations, frontend, parent_closed)
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError) as error:
+        if logged:
+            logger.error("Application startup failed", exc_info=error)
         print(f"Local backend startup failed: {error}", file=sys.stderr)
         if args.desktop_control:
             try:
@@ -154,6 +179,10 @@ def main() -> int:
                 # The parent has already closed the control pipe.
                 pass
         return 1
+    except Exception as error:
+        if logged:
+            logger.error("Application startup failed", exc_info=error)
+        raise
     return 0
 
 
@@ -165,8 +194,9 @@ def serve(
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", requested_port))
         port = listener.getsockname()[1]
+        app = create_app(port, state, api_token, paths, base, migrations, frontend)
         config = uvicorn.Config(
-            create_app(port, state, api_token, paths, base, migrations, frontend),
+            app,
             host="127.0.0.1",
             port=port,
             proxy_headers=False,
@@ -174,9 +204,8 @@ def serve(
             loop="asyncio",
             http="h11",
             ws="none",
-            timeout_graceful_shutdown=10,
         )
-        LocalServer(config, parent_closed).run(sockets=[listener])
+        LocalServer(config, parent_closed, app.state.stop).run(sockets=[listener])
 
 
 if __name__ == "__main__":

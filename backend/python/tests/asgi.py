@@ -18,15 +18,18 @@ ORIGIN = f"http://127.0.0.1:{PORT}"
 WRITE_HEADERS = {"origin": ORIGIN, "x-inventory-local": "1"}
 
 
-def local_app(root: Path, database: Path | None = None):
-    """Create the Local API for a prepared database under ``root``, as the process start does."""
+def local_app(root: Path, database: Path | None = None, **options):
+    """Create the Local API for a prepared database under ``root``, as the process start does.
+
+    ``options`` are passed to ``create_app``.
+    """
     base = LocalPaths.for_root(root, database)
     paths = prepare_storage(base, lambda error: logging.getLogger("inventory_local").error(
         "Storage relocation could not be completed", exc_info=error,
     ))
     cleanup_backup_workspaces(paths)
     prepare_database(paths.database, MIGRATIONS)
-    return create_app(PORT, "existing", None, paths, base, MIGRATIONS)
+    return create_app(PORT, "existing", None, paths, base, MIGRATIONS, **options)
 
 
 def run_app(application, sent: list[dict]) -> None:
@@ -45,6 +48,24 @@ def request(
 
     A ``body``, even an empty one, is sent with its ``Content-Length``; ``path`` may carry a query.
     """
+    sent: list[dict] = []
+    run_app(exchange(app, method, path, sent, headers=headers, body=body), sent)
+    return response(sent)
+
+
+def response(sent: list[dict]) -> tuple[int, dict[str, str], bytes]:
+    """Return status, lowercase headers and body of the sent response messages."""
+    start = next(message for message in sent if message["type"] == "http.response.start")
+    content = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
+    response_headers = {name.decode(): value.decode() for name, value in start["headers"]}
+    return start["status"], response_headers, content
+
+
+async def exchange(
+    app, method: str, path: str, sent: list[dict], *, headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+) -> None:
+    """Send one request on the running loop and collect the response messages in ``sent``."""
     path, _, query = path.partition("?")
     raw_headers = [(b"host", f"127.0.0.1:{PORT}".encode())]
     raw_headers += [(name.lower().encode(), value.encode()) for name, value in (headers or {}).items()]
@@ -57,7 +78,6 @@ def request(
         "server": ("127.0.0.1", PORT),
     }
     messages = [{"type": "http.request", "body": body or b"", "more_body": False}]
-    sent: list[dict] = []
     finished = asyncio.Event()
 
     async def receive() -> dict:
@@ -73,11 +93,4 @@ def request(
         if message["type"] == "http.response.body" and not message.get("more_body", False):
             finished.set()
 
-    async def run() -> None:
-        await app(scope, receive, send)
-
-    run_app(run(), sent)
-    start = next(message for message in sent if message["type"] == "http.response.start")
-    content = b"".join(message.get("body", b"") for message in sent if message["type"] == "http.response.body")
-    response_headers = {name.decode(): value.decode() for name, value in start["headers"]}
-    return start["status"], response_headers, content
+    await app(scope, receive, send)

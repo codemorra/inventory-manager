@@ -27,6 +27,8 @@ from .runtime import RequestBarrier, Runtime, StorageOperations
 from .settings import Settings
 from .sqlite import SqliteStore
 from .table_imports import TableImports
+from .updates import UpdateChecker
+from .version import application_version
 
 # Storage relocation coordinates its own cleanup.
 CLEANUP_EXEMPT = re.compile(r"/api/storage-locations(?:/|\Z)", re.I)
@@ -41,17 +43,25 @@ NO_STORE_PATHS = re.compile(
 
 def create_app(
     port: int, state: str, api_token: str | None, paths: LocalPaths, base: LocalPaths,
-    migrations: tuple[Migration, ...], frontend: Path | None = None,
+    migrations: tuple[Migration, ...], frontend: Path | None = None, updates: UpdateChecker | None = None,
 ) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database.
+
+    ``app.state.stop`` begins an orderly shutdown; the server awaits it before it stops
+    accepting connections and drains running requests.
 
     Args:
         paths: The prepared active locations, shared by every service and switched by a relocation.
         base: The configured locations without stored directories.
+        updates: The update checker; by default for the application version against GitHub.
+
+    Raises:
+        OSError, ValueError: The application version or the packaged frontend is unavailable.
     """
     authority = f"127.0.0.1:{port}" if port != 80 else "127.0.0.1"
     origin = f"http://{authority}"
     runtime = Runtime()
+    updates = updates or UpdateChecker(application_version())
     settings = Settings(paths.settings)
     locations = StorageLocations(paths, settings)
     store = SqliteStore(paths.database)
@@ -104,10 +114,33 @@ def create_app(
             if not runtime.paused and not runtime.unavailable:
                 # The check waits for the tracked cleanup before it runs exclusively.
                 automatic.tick()
-                await runtime.track(asyncio.ensure_future(asyncio.to_thread(maintain_files)))
+                # Shielded, so stopping the loop leaves a running pass to the shutdown drain.
+                await asyncio.shield(runtime.track(asyncio.ensure_future(asyncio.to_thread(maintain_files))))
+
+    maintenance: asyncio.Task | None = None
+
+    async def stop() -> None:
+        """Refuse new requests and storage work, then finish automatic and exclusive work.
+
+        Like Express once shutdown begins; idempotent. Admitted requests and streams
+        continue and are drained by the server.
+        """
+        runtime.closing = True
+        if maintenance is not None:
+            maintenance.cancel()
+        await automatic.stop()
+        await runtime.settle()
+
+    def close_files() -> None:
+        for clean_files in (originals.cleanup, exports.cleanup, imports.cleanup):
+            try:
+                clean_files()
+            except Exception:
+                logger.exception("Attachment cleanup will be retried on startup")
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        nonlocal maintenance
         # Retry removals left over from a previous run before serving requests.
         await asyncio.to_thread(maintain_files)
         # Like Express, a due automatic backup completes before the server accepts requests.
@@ -116,9 +149,12 @@ def create_app(
         try:
             yield
         finally:
-            maintenance.cancel()
-            await automatic.stop()
-            await asyncio.gather(maintenance, *runtime.background(), return_exceptions=True)
+            # Runs after the server has drained its connections.
+            await stop()
+            await asyncio.gather(maintenance, return_exceptions=True)
+            await asyncio.to_thread(close_files)
+            await asyncio.gather(*runtime.background(), return_exceptions=True)
+            store.engine.dispose()
 
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None,
@@ -126,7 +162,9 @@ def create_app(
     )
     app.include_router(local_routes(
         store, originals, exports, imports, tables, catalog, restores, operations, automatic, settings, locations,
+        updates,
     ))
+    app.state.stop = stop
     install_error_handlers(app)
 
     @app.middleware("http")

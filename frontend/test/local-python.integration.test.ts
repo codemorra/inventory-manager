@@ -3585,3 +3585,46 @@ test.skipIf(!python)(
   },
   60_000,
 );
+
+test.skipIf(!python)(
+  "application logs, update routing and orderly shutdown match TypeScript",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-logs-"));
+    const children: ChildProcess[] = [];
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const roots = [join(work, "ts"), join(work, "python")] as const;
+      const origins = await Promise.all([
+        startTsBackend(roots[0], children),
+        startPythonBackend(roots[1], tokenFile, children),
+      ]);
+      const [ts, py] = origins.map((origin) => recorder(origin, apiToken));
+      // The check itself queries GitHub; only its routing is compared here.
+      for (const { call } of [ts, py]) {
+        await call("GET", "/application-update/latest");
+        await call("POST", "/application-update");
+        await call("POST", "/backups");
+      }
+      expect(py.log).toEqual(ts.log);
+      await Promise.all(children.splice(0).map(stopChild));
+      const lines = async (root: string) =>
+        (await readFile(join(root, "logs", "inventory-manager.log"), "utf8"))
+          .replace(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z /gm, "<time> ")
+          .split("\n");
+      const expected = await lines(roots[0]);
+      expect(expected).toEqual([
+        "<time> INFO inventory_manager Application started",
+        "<time> INFO inventory_manager Manual application backup completed",
+        "<time> INFO inventory_manager Application stopped",
+        "",
+      ]);
+      expect(await lines(roots[1])).toEqual(expected);
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
