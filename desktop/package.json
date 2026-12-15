@@ -16,10 +16,10 @@
     "pretest": "node ../scripts/generate-app-version.mjs desktop",
     "test": "node --import tsx --test test/*.test.ts test/*.test.mjs",
     "prepare:runtime": "node scripts/prepare.mjs",
-    "prepare:build-runtime": "node scripts/build-runtime.mjs",
     "package:local": "electron-builder --config electron-builder.json --publish never",
     "smoke": "node scripts/smoke.mjs",
-    "smoke:package": "node scripts/smoke-packaged.mjs"
+    "smoke:package": "node scripts/smoke-packaged.mjs",
+    "smoke:frozen": "node scripts/smoke-frozen.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

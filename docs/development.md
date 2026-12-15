@@ -2,7 +2,7 @@
 
 ## Setup
 
-Install Node.js 24 or later and npm, then install each package from the repository root:
+Install Node.js 24 or later, npm and [uv](https://docs.astral.sh/uv/) 0.13.10 or later (uv fetches the pinned Python), then install each package from the repository root:
 
 ```bash
 npm ci
@@ -20,7 +20,7 @@ npm run dev:backend
 npm run dev:frontend
 ```
 
-The default addresses are `http://127.0.0.1:8000` and `http://localhost:5173`. Check backend readiness at `/health`. The Vite server proxies `/api` to the backend on `INVENTORY_PORT` (default 8000), so the browser needs no CORS access.
+`dev:backend` runs the Python backend on `InventoryData/`. The default addresses are `http://127.0.0.1:8000` and `http://localhost:5173`. Check backend readiness at `/health`. The Vite server proxies `/api` to the backend on `INVENTORY_PORT` (default 8000), so the browser needs no CORS access.
 
 For Electron, use `npm run dev:desktop` instead. It builds the shared application and starts its own backend on a free loopback port. Stop any other backend using the same storage first. See [desktop setup](desktop.md) and [storage configuration](storage.md) for runtime differences.
 
@@ -30,7 +30,8 @@ For Electron, use `npm run dev:desktop` instead. It builds the shared applicatio
 | ------------------------------ | ------------------------------------------------------------------------- |
 | `frontend/src/`                | React pages, components, hooks, API clients, types and DE/EN translations |
 | `frontend/test/`               | Vitest and Testing Library tests                                          |
-| `backend/src/`                 | Express routes, domain services, repositories and OpenAPI source          |
+| `backend/python/`              | Python backend (FastAPI): domain rules, SQLite adapter, routes and tests  |
+| `backend/src/`                 | Reference TypeScript backend of 1.1.0 and the OpenAPI source              |
 | `backend/test/`                | Backend unit and HTTP integration tests                                   |
 | `backend/drizzle/`             | Database migrations and their metadata                                    |
 | `desktop/src/`                 | Electron lifecycle, backend controller and window behavior                |
@@ -60,7 +61,7 @@ installing dependencies for the quality checks. Critical reports in any tree
 and high or critical reports in npm's production trees fail the workflow.
 Review the full reports as well. npm classifies Electron as a development
 dependency, although its binary ships in desktop packages. Check Electron,
-the embedded Node runtime and the native SQLite module in the actual artifact.
+the frozen Python backend and its SQLite in the actual artifact.
 
 The remaining `esbuild` report comes from the Drizzle Kit schema tool's
 development server. The project uses the CLI to generate migrations.
@@ -90,7 +91,7 @@ To test a local build:
 npm --prefix desktop run smoke:package -- path/to/application
 ```
 
-The packaged smoke test uses the built application's frontend, backend and embedded Node runtime with isolated temporary data.
+The packaged smoke test uses the built application's frontend and frozen Python backend with isolated temporary data. `npm --prefix desktop run smoke:frozen -- path/to/package-directory` additionally checks the frozen command line, process control, table editing and exchange with the 1.1.0 test data, and `node scripts/smoke-docker.mjs` does the same for the Docker image.
 
 Pass two application paths to check data preservation when replacing one build with another. These tests use temporary data and remove it afterward.
 

@@ -32,7 +32,7 @@ See the [user guide](docs/usage.md) for field types, table controls, templates a
 
 ## Technology
 
-The frontend uses React and TypeScript, with Vite for development and builds and Tailwind CSS for styling. The backend runs on Node.js with Express, Drizzle and SQLite. Electron provides the desktop window and starts the backend as a separate Node.js process.
+The frontend uses React and TypeScript, with Vite for development and builds and Tailwind CSS for styling. The backend is written in Python with FastAPI and SQLite. Electron provides the desktop window and starts the backend as a separate Python process.
 
 Desktop runtime and local builds have been tested on Linux and Windows x64; the Docker runtime has been tested on Linux x64.
 
@@ -49,7 +49,7 @@ Choose a desktop build or use Docker. The project distributes source code and bu
 
 ### Desktop builds
 
-Install Node.js 24 or later and npm, then build on the target operating system:
+Install Node.js 24 or later, npm and [uv](https://docs.astral.sh/uv/) 0.13.10 or later, then build on the target operating system:
 
 ```bash
 npm run build:desktop
@@ -63,7 +63,7 @@ npm run build:desktop:dir
 
 The directory is created in `dist/onedir/inventory-manager/`; keep all its files together. It generally starts faster because the runtime files are already unpacked. The Windows single-file EXE extracts them at startup; a Linux AppImage normally mounts its contents and can extract them when needed.
 
-Both formats include their runtime and need no separate Node.js installation to run. Builds require internet access and replace the project's installed dependencies using `npm ci`.
+Both formats include their runtime and need no separate Node.js or Python installation to run. Builds require internet access and replace the project's installed dependencies using `npm ci`.
 
 See [desktop setup](docs/desktop.md) for prerequisites, output paths and platform notes.
 
@@ -75,7 +75,7 @@ With Docker and the Compose plugin installed:
 docker compose up --build -d
 ```
 
-Open `http://localhost:8000`. Settings, data, attachments, backups and logs persist in a Docker volume. See [Docker setup](docs/docker.md) for storage, timezone configuration and host-directory mounts.
+Open `http://localhost:8000`. Settings, data, attachments, backups and logs persist in a Docker volume. See [Docker setup](docs/docker.md) for the port, storage, timezone configuration and host-directory mounts.
 
 ## Data and backups
 
@@ -95,7 +95,7 @@ Saved data remains in its selected location. Startup applies database migrations
 
 ## Development
 
-With Node.js 24 or later and npm installed, install the dependencies from the repository root:
+With Node.js 24 or later, npm and [uv](https://docs.astral.sh/uv/) 0.13.10 or later installed (uv fetches the pinned Python), install the dependencies from the repository root:
 
 ```bash
 npm ci
@@ -116,7 +116,7 @@ Start the frontend in another:
 npm run dev:frontend
 ```
 
-The backend defaults to `http://127.0.0.1:8000`; the frontend normally uses `http://localhost:5173`. API documentation is served at `/docs`, `/redoc` and `/openapi.json` on the backend.
+The Python backend defaults to `http://127.0.0.1:8000` and stores data in `InventoryData/`; the frontend normally uses `http://localhost:5173` and proxies `/api` to the backend. API documentation is served at `/docs`, `/redoc` and `/openapi.json` on the backend.
 
 To run the desktop app during development instead:
 

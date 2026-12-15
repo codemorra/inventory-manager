@@ -22,7 +22,13 @@ if (!first || extra.length)
 async function api(origin, path, options = {}) {
   const response = await fetch(`${origin}/api${path}`, {
     ...options,
-    headers: { "Content-Type": "application/json", ...options.headers },
+    // Local writes need the backend's own origin and this header.
+    headers: {
+      "Content-Type": "application/json",
+      Origin: origin,
+      "X-Inventory-Local": "1",
+      ...options.headers,
+    },
     signal: AbortSignal.timeout(15000),
   });
   assert.equal(response.status, options.status ?? 200, path);

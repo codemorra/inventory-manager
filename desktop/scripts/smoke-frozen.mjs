@@ -9,22 +9,21 @@ import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
 import { runApplication } from "./packaged-test-runner.mjs";
 
 const run = promisify(execFile);
 const windows = process.platform === "win32";
-const packagePath = resolve(
-  process.argv[2] ??
-    "dist/python-qualification/inventory-manager-python-qualification",
-);
-const electronName = windows
-  ? "Inventory Manager Python Qualification.exe"
-  : "inventory-manager-python-qualification";
+const packagePath = resolve(process.argv[2] ?? "dist/onedir/inventory-manager");
+const electronName = windows ? "Inventory Manager.exe" : "inventory-manager";
 const backendName = windows ? "inventory-local.exe" : "inventory-local";
 const backendDir = join(packagePath, "resources/app-runtime/python");
 const binary = join(backendDir, backendName);
-const example = join(backendDir, "_internal/inventory_local/example");
-const work = await mkdtemp(join(tmpdir(), "inventory-frozen-qualification-"));
+// The synthetic 1.1.0 corpus stays in the repository; packages do not ship it.
+const example = fileURLToPath(
+  new URL("../../backend/test/fixtures/compatibility-1.1.0", import.meta.url),
+);
+const work = await mkdtemp(join(tmpdir(), "inventory-frozen-smoke-"));
 
 /** Call the frozen CLI with an isolated environment and a bounded runtime. */
 async function frozen(args) {
@@ -309,7 +308,12 @@ try {
   await checkControl(join(work, "empty"));
 
   const copy = join(work, "example");
-  await frozen(["--data-root", copy, "--prepare-example"]);
+  await frozen([
+    "--data-root",
+    copy,
+    "--prepare-example",
+    join(example, "backup.zip"),
+  ]);
   const originalArchive = await frozen([
     "--inspect-archive",
     join(example, "inventory.zip"),
@@ -317,7 +321,6 @@ try {
   assert.equal(originalArchive.attachments.length, 1);
   let identity;
   let saved;
-  const args = ["--data-root", copy];
   await runApplication(
     join(packagePath, electronName),
     copy,
@@ -348,7 +351,6 @@ try {
       );
       assert.equal(await download.text(), "Qualification original");
     },
-    args,
   );
 
   const output = join(work, "packaged-export.zip");
@@ -376,7 +378,6 @@ try {
       );
       await checkImagePreview(origin, renderer, identity);
     },
-    args,
   );
   console.log(
     "PASS: frozen migration, process control, parent loss, Electron table save, files, image preview, v1 exchange and restart with a replacement package.",

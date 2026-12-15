@@ -113,14 +113,16 @@ def main() -> int:
     exchange.add_argument("--restore-backup", type=Path, metavar="ARCHIVE")
     exchange.add_argument("--inspect-archive", type=Path, metavar="ARCHIVE")
     exchange.add_argument("--export-archive", nargs=2, metavar=("INVENTORY_ID", "OUTPUT"))
-    exchange.add_argument("--prepare-example", action="store_true", help="Restore the bundled qualification example")
+    exchange.add_argument(
+        "--prepare-example", type=Path, metavar="BACKUP", help="Test helper: restore a reference backup and add an ID field"
+    )
     args = parser.parse_args()
     if args.port is not None and not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
     if args.data_root is None and "INVENTORY_DATA_DIR" not in os.environ and args.inspect_archive is None:
         parser.error("--data-root or INVENTORY_DATA_DIR is required for this operation")
 
-    serving = not (args.prepare_example or args.restore_backup is not None or args.export_archive is not None)
+    serving = not (args.prepare_example is not None or args.restore_backup is not None or args.export_archive is not None)
     logged = False
     try:
         if args.inspect_archive is not None:
@@ -155,7 +157,7 @@ def main() -> int:
             def report(error: Exception) -> None:
                 logger.error("Storage relocation could not be completed", exc_info=error)
 
-            if args.prepare_example or args.restore_backup is not None or args.export_archive is not None:
+            if args.prepare_example is not None or args.restore_backup is not None or args.export_archive is not None:
                 paths = prepare_storage(base, report, create=False)
                 if args.export_archive is not None:
                     if not paths.database.is_file():
@@ -168,12 +170,8 @@ def main() -> int:
                     return 0
                 if paths != LocalPaths.for_root(root, temp=configuration.temp):
                     raise ValueError("Use the default storage locations of a fresh root for this operation.")
-                if args.prepare_example:
-                    example_dir = (
-                        bundle / "example" if frozen
-                        else source_root / "test" / "fixtures" / "compatibility-1.1.0"
-                    )
-                    prepare_example(example_dir / "backup.zip", root, migrations)
+                if args.prepare_example is not None:
+                    prepare_example(args.prepare_example, root, migrations)
                     print(json.dumps({"data_root": str(root), "example": "Synthetic equipment"}))
                     return 0
                 if paths.data.exists():
@@ -213,6 +211,10 @@ def serve(
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        if os.name != "nt":
+            # Like Node and Uvicorn's own binding: a restart on a fixed port must not wait for TIME_WAIT sockets.
+            # Windows would let another process take over the port with this option.
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         listener.bind((host, requested_port))
         port = listener.getsockname()[1]
         app = create_app(

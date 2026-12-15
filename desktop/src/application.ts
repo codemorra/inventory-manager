@@ -1,13 +1,12 @@
 import { app, BrowserWindow, dialog, screen } from "electron";
-import { spawn } from "node:child_process";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { connectBackend } from "./backend-controller.js";
+import type { connectBackend } from "./backend-controller.js";
 import { APP_VERSION } from "./generated/app-version.js";
 import { desktopMessages } from "./messages.js";
 import { desktopPaths } from "./paths.js";
-import { startPythonBackend } from "./python-backend.js";
+import { pythonLaunch, startPythonBackend } from "./python-backend.js";
 import { configureWindow } from "./window.js";
 import {
   readWindowState,
@@ -21,20 +20,10 @@ import {
  * @returns The running window and backend, or undefined when startup is cancelled or another instance owns this root.
  * @throws {Error} When configuration, startup or page loading fails.
  */
-export async function startDesktop(
-  options: { show?: boolean; qualificationRoot?: string } = {},
-) {
-  const qualification = options.qualificationRoot !== undefined;
-  const title = qualification
-    ? "Inventory Manager Python Qualification"
-    : "Inventory Manager";
+export async function startDesktop(options: { show?: boolean } = {}) {
+  const title = "Inventory Manager";
   app.setName(title);
-  if (process.platform === "linux")
-    app.setDesktopName(
-      qualification
-        ? "inventory-manager-python-qualification"
-        : "inventory-manager",
-    );
+  if (process.platform === "linux") app.setDesktopName("inventory-manager");
   const repositoryRoot = fileURLToPath(new URL("../../", import.meta.url));
   const paths = desktopPaths({
     packaged: app.isPackaged,
@@ -42,9 +31,7 @@ export async function startDesktop(
     homeDirectory: app.getPath("home"),
     userTemporaryDirectory: app.getPath("temp"),
     repositoryRoot,
-    environment: qualification
-      ? { ...process.env, INVENTORY_DATA_DIR: options.qualificationRoot }
-      : process.env,
+    environment: process.env,
   });
   const configDirectory = join(paths.storageRoot, "config");
   const logsDirectory = join(paths.storageRoot, "logs");
@@ -149,9 +136,10 @@ export async function startDesktop(
     applicationName: title,
     applicationVersion: APP_VERSION,
   });
-  const runtimeDirectory = app.isPackaged
-    ? join(process.resourcesPath, "app-runtime")
-    : join(repositoryRoot, ".local/desktop-runtime");
+  const runtimeDirectory = join(process.resourcesPath, "app-runtime");
+  const iconFile = app.isPackaged
+    ? join(runtimeDirectory, "icons/app-logo.png")
+    : join(repositoryRoot, "assets/icons/app-logo.png");
   try {
     const environment = { ...process.env };
     delete environment.ELECTRON_RUN_AS_NODE;
@@ -163,44 +151,18 @@ export async function startDesktop(
       window?.destroy();
       void stop();
     }
-    if (qualification) {
-      backend = startPythonBackend(
+    backend = startPythonBackend(
+      pythonLaunch({
+        packaged: app.isPackaged,
+        platform: process.platform,
         runtimeDirectory,
-        paths,
+        repositoryRoot,
         environment,
-        backendExited,
-      );
-    } else {
-      const nodeExecutable = app.isPackaged
-        ? join(
-            runtimeDirectory,
-            "node",
-            process.platform === "win32" ? "node.exe" : "bin/node",
-          )
-        : process.env.INVENTORY_NODE_EXECUTABLE;
-      if (!nodeExecutable)
-        throw new Error(
-          "Start the desktop application through npm run dev:desktop.",
-        );
-      const child = spawn(
-        nodeExecutable,
-        [
-          join(runtimeDirectory, "backend/dist/desktop.js"),
-          JSON.stringify({
-            ...paths,
-            frontendDirectory: join(runtimeDirectory, "frontend/dist"),
-          }),
-        ],
-        {
-          env: environment,
-          stdio: ["ignore", "pipe", "pipe", "ipc"],
-          windowsHide: true,
-        },
-      );
-      child.stdout?.on("data", (chunk: Buffer) => process.stdout.write(chunk));
-      child.stderr?.on("data", (chunk: Buffer) => process.stderr.write(chunk));
-      backend = connectBackend(child, backendExited);
-    }
+      }),
+      paths,
+      environment,
+      backendExited,
+    );
     const origin = await backend.origin;
     if (shutdown) return;
     const statePath = join(configDirectory, "window-state.json");
@@ -213,9 +175,7 @@ export async function startDesktop(
     window = new BrowserWindow({
       ...visibleBounds(saved?.bounds, areas),
       title,
-      ...(process.platform === "linux"
-        ? { icon: join(runtimeDirectory, "icons/app-logo.png") }
-        : {}),
+      ...(process.platform === "linux" ? { icon: iconFile } : {}),
       show: false,
       webPreferences: {
         nodeIntegration: false,

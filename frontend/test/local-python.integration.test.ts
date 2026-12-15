@@ -223,10 +223,10 @@ function startPythonBackend(
  */
 async function clients(origin: string, usePython: boolean) {
   vi.stubEnv("VITE_API_BASE_URL", `${origin}/api`);
-  vi.stubEnv("VITE_PYTHON_LOCAL_QUALIFICATION", String(usePython));
   vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
     const headers = new Headers(init?.headers);
-    if (headers.has("X-Inventory-Local")) headers.set("Origin", origin);
+    // Python Local expects the loopback origin of a same-origin write; Express ignores it.
+    if (usePython) headers.set("Origin", origin);
     return networkFetch(input, { ...init, headers });
   });
   vi.resetModules();

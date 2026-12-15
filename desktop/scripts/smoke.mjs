@@ -13,7 +13,6 @@ try {
         ...process.env,
         INVENTORY_DATA_DIR: directory,
         INVENTORY_DESKTOP_SMOKE_PHASE: phase,
-        INVENTORY_NODE_EXECUTABLE: process.execPath,
       };
       delete environment.INVENTORY_DB_PATH;
       delete environment.ELECTRON_RUN_AS_NODE;

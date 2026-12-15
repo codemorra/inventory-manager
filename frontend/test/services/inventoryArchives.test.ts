@@ -30,7 +30,10 @@ test("streams the original File and forwards preview cancellation", async () => 
       method: "POST",
       body: file,
       signal: controller.signal,
-      headers: { "Content-Type": "application/zip" },
+      headers: {
+        "Content-Type": "application/zip",
+        "X-Inventory-Local": "1",
+      },
     }),
   );
 });
