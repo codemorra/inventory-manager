@@ -7,8 +7,10 @@ from sqlalchemy import Connection, Engine, select
 
 from ..schema import account_data
 from ..store import GenerationChanged, UnknownAccount, account_transaction
+from .fields import ServerFields
 from .groups import ServerGroups
 from .inventories import ServerInventories
+from .options import ServerOptions
 from .templates import ServerTemplates
 
 
@@ -24,6 +26,8 @@ class ServerTransaction:
         self.groups = ServerGroups(connection, account_id)
         self.inventories = ServerInventories(connection, account_id)
         self.templates = ServerTemplates(connection, account_id)
+        self.fields = ServerFields(connection, account_id)
+        self.options = ServerOptions(connection, account_id)
 
 
 class ServerStore:

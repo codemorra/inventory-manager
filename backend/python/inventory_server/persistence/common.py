@@ -1,7 +1,9 @@
 """Helpers shared by the repositories."""
 
-from sqlalchemy import Column, Connection
+from sqlalchemy import Column, Connection, update
 from sqlalchemy.sql.elements import ColumnElement
+
+from ..schema import inventories
 
 
 def binary(connection: Connection, *columns: Column) -> list[ColumnElement]:
@@ -9,3 +11,16 @@ def binary(connection: Connection, *columns: Column) -> list[ColumnElement]:
     if connection.dialect.name == "postgresql":
         return [column.collate("C") for column in columns]
     return list(columns)
+
+
+def advance_configuration(connection: Connection, account_id: str, inventory_id: str, updated_at: str, times: int = 1) -> None:
+    """Advance an inventory's configuration revision, as Local's triggers do once per changed row.
+
+    Like the triggers this applies to a deleted inventory too, so deleting an inventory keeps counting
+    the removal of its fields; ``times`` is the number of rows a statement changed.
+    """
+    if times:
+        connection.execute(
+            update(inventories).where(inventories.c.account_id == account_id, inventories.c.id == inventory_id)
+            .values(configuration_revision=inventories.c.configuration_revision + times, updated_at=updated_at)
+        )

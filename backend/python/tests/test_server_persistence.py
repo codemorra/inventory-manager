@@ -4,15 +4,17 @@ import unittest
 from tempfile import TemporaryDirectory
 from pathlib import Path
 
+from inventory_domain.fields import create_field, update_field
 from inventory_domain.groups import create_group, delete_group, rename_group
 from inventory_domain.inventories import create_inventory, update_inventory
-from inventory_domain.records import Group, Inventory, Template
+from inventory_domain.options import create_option, delete_option, rename_option
+from inventory_domain.records import Group, Inventory, Option, Template
 from inventory_domain.templates import create_template, delete_template, update_template
 from inventory_server.database import prepare_database
 from inventory_server.persistence import ServerStore
 from inventory_server.store import GenerationChanged, UnknownAccount
 
-from parity import local_store, observe
+from parity import local_store, observe, revisions
 from server_dialects import PostgresDatabase, SqliteDatabase, add_account, new_id, requires_postgresql
 
 STAMP = "2026-01-01T00:00:00.000Z"
@@ -61,6 +63,76 @@ def group_inventory_template_operations() -> list:
     ]
 
 
+def field(name: str, field_type: str, *options: str, **flags) -> dict:
+    return {
+        "name": name, "field_type": field_type, "max_length": None, "options": [{"name": option} for option in options],
+        "is_required": False, "is_sortable": True, "reuse_deleted_ids": False, **flags,
+    }
+
+
+def field_option_operations() -> list:
+    """Fields and options through the domain services and the repositories, incl. every configuration trigger case."""
+    s: dict = {}
+
+    def keep(name, value):
+        s[name] = value
+        return value
+
+    return [
+        lambda tx: keep("inv", create_inventory(tx, {"name": "Inv", "description": None, "group_id": None})),
+        lambda tx: keep("other", create_inventory(tx, {"name": "Other", "description": None, "group_id": None})),
+        lambda tx: keep("text", create_field(tx, s["inv"].id, field("Name", "text"))),
+        lambda tx: keep("kind", create_field(tx, s["inv"].id, field("Kind", "select", "b", "Ä", "a"))),
+        lambda tx: keep("tags", create_field(tx, s["inv"].id, field("Tags", "multiselect", "x"))),
+        lambda tx: keep("number", create_field(tx, s["inv"].id, field("Qty", "number", is_required=True))),
+        lambda tx: keep("foreign", create_field(tx, s["other"].id, field("Foreign", "text"))),
+        lambda tx: revisions(tx),
+        lambda tx: tx.fields.list(s["inv"].id),
+        lambda tx: tx.fields.get(s["inv"].id, s["foreign"].id),
+        lambda tx: tx.fields.get(s["other"].id, s["foreign"].id),
+        lambda tx: tx.fields.next_position(s["inv"].id),
+        lambda tx: update_field(tx, s["inv"].id, s["text"].id, {"name": "Name"}),
+        lambda tx: update_field(tx, s["inv"].id, s["text"].id, {"name": "Title", "is_required": True}),
+        lambda tx: update_field(tx, s["inv"].id, s["number"].id, {"position": 0}),
+        lambda tx: update_field(tx, s["inv"].id, s["number"].id, {"reuse_deleted_ids": True}),
+        lambda tx: update_field(tx, s["inv"].id, "00000000-0000-4000-8000-00000000ffff", {"name": "x"}),
+        lambda tx: tx.fields.update(s["inv"].id, s["text"].id, {"name": "Title"}, "2026-01-01T03:00:00.000Z"),
+        lambda tx: tx.fields.list(s["inv"].id),
+        lambda tx: revisions(tx),
+        lambda tx: keep("extra", create_option(tx, s["inv"].id, s["kind"].id, {"name": "c"})),
+        lambda tx: create_option(tx, s["inv"].id, s["text"].id, {"name": "no"}),
+        lambda tx: rename_option(tx, s["inv"].id, s["kind"].id, s["extra"].id, {"name": "c"}),
+        lambda tx: rename_option(tx, s["inv"].id, s["kind"].id, s["extra"].id, {"name": "C"}),
+        lambda tx: tx.options.rename(s["kind"].id, s["extra"].id, "C", "2026-01-01T03:30:00.000Z"),
+        lambda tx: delete_option(tx, s["inv"].id, s["kind"].id, s["extra"].id),
+        lambda tx: delete_option(tx, s["inv"].id, s["kind"].id, s["extra"].id),
+        lambda tx: tx.options.create(
+            Option("00000000-0000-4000-8000-0000000000a1", s["kind"].id, "legacy", 9, "2026-01-01T04:00:00.000Z", "2026-01-01T04:00:00.000Z"),
+            deleted_at="2026-01-01T04:00:00.000Z",
+        ),
+        lambda tx: tx.options.history(s["inv"].id),
+        lambda tx: tx.options.list(s["kind"].id),
+        lambda tx: tx.options.next_position(s["kind"].id),
+        lambda tx: revisions(tx),
+        lambda tx: tx.fields.set_last_assigned_id(s["number"].id, 7),
+        lambda tx: tx.fields.set_last_assigned_id(s["number"].id, 9, "2026-01-01T05:00:00.000Z"),
+        lambda tx: tx.fields.get(s["inv"].id, s["number"].id),
+        lambda tx: revisions(tx),
+        lambda tx: tx.fields.all_ids(s["inv"].id),
+        lambda tx: tx.fields.tombstone(s["inv"].id, s["text"].id, "2026-01-01T06:00:00.000Z"),
+        lambda tx: tx.fields.tombstone(s["inv"].id, s["text"].id, "2026-01-01T06:00:01.000Z"),
+        lambda tx: tx.options.tombstone_for_field(s["tags"].id, "2026-01-01T06:30:00.000Z"),
+        lambda tx: tx.options.tombstone_for_field(s["tags"].id, "2026-01-01T06:30:01.000Z"),
+        lambda tx: revisions(tx),
+        lambda tx: tx.inventories.tombstone(s["inv"].id, "2026-01-01T07:00:00.000Z"),
+        lambda tx: tx.fields.tombstone_all(s["inv"].id, "2026-01-01T07:00:01.000Z"),
+        lambda tx: tx.fields.tombstone_all(s["inv"].id, "2026-01-01T07:00:02.000Z"),
+        lambda tx: tx.fields.all_ids(s["inv"].id),
+        lambda tx: revisions(tx),
+        lambda tx: tx.fields.list(s["other"].id),
+    ]
+
+
 class PersistenceTests:
     """The tests of both dialects; mixed with a database class that supplies ``engine()``."""
 
@@ -75,6 +147,16 @@ class PersistenceTests:
         with TemporaryDirectory() as directory:
             expected = observe(local_store(Path(directory)), group_inventory_template_operations())
         actual = observe(self.store, group_inventory_template_operations())
+        self.assertEqual(len(actual), len(expected))
+        for index, (server, local) in enumerate(zip(actual, expected, strict=True)):
+            with self.subTest(step=index):
+                self.assertEqual(without_trigger_time(server), without_trigger_time(local))
+        self.assertTrue(any(isinstance(entry, dict) and "error" in entry for entry in actual))
+
+    def test_fields_and_options_match_the_local_adapter_including_configuration_revisions(self) -> None:
+        with TemporaryDirectory() as directory:
+            expected = observe(local_store(Path(directory)), field_option_operations())
+        actual = observe(self.store, field_option_operations())
         self.assertEqual(len(actual), len(expected))
         for index, (server, local) in enumerate(zip(actual, expected, strict=True)):
             with self.subTest(step=index):
