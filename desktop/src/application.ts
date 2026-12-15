@@ -166,7 +166,7 @@ export async function startDesktop(
     if (qualification) {
       backend = startPythonBackend(
         runtimeDirectory,
-        paths.storageRoot,
+        paths,
         environment,
         backendExited,
       );
