@@ -11,8 +11,8 @@ are used as in RFC 2119.
 
 Part 1 (sections 1–8) defines scope, identities, capabilities, the content
 projection and canonical bytes. Part 2 (section 9) defines the three-way
-merge. Open cases, their resolution and the protocol cases (handshake,
-cursor, snapshots, retries, errors) follow in a later part of this draft. The test vectors in `vectors/` are part of the
+merge. Part 3 defines open cases and their resolution (section 10), the
+protocol decisions (section 11) and the error codes (section 12). The test vectors in `vectors/` are part of the
 contract; an implementation conforms only if it reproduces every vector.
 
 ## 1. Versioning
@@ -176,7 +176,8 @@ value; its order is meaningful.
 A deleted object is represented by a **tombstone document**
 `{"kind":…,"id":…,"deleted":true}`. A tombstone keeps the identity forever
 within an account data generation so that late operations on the object are
-recognized. Deleting a parent deletes its dependants with it (inventory:
+recognized. Only the resolution of an open case (section 10) restores a
+deleted object, under its old identity. Deleting a parent deletes its dependants with it (inventory:
 fields, options, items, attachments; field: its options, its cells and the
 attachments bound through it); deleting a group detaches its inventories
 (`group_id` becomes `null`) and deleting an option keeps cells that reference
@@ -364,3 +365,208 @@ an attachment).
 - Values that today's input rules would reject but that were historically
   valid are merged like any other value. A merged required field without a
   value stays valid, as in 1.1.0.
+
+## 10. Open cases and resolution
+
+Vectors: `vectors/cases.json`, `vectors/numbers.json`.
+
+### 10.1 Stored case
+
+The server opens every case of a merge with a new UUID `id`, `version` 1,
+`status` `"open"` and `files`: the sorted SHA-256 values of every attachment
+document the case holds (withheld, deleted or confirmed alternatives). Those
+originals MUST stay stored while the case is open, also when no live document
+references them. The other members come from the merge:
+
+| Kind        | Members                                                                                                                                                                             |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `integrity` | `object`, `reason`, `confirmed` (document), `withheld`                                                                                                                              |
+| `creation`  | `object`, `confirmed` (document), `withheld`                                                                                                                                        |
+| `deletion`  | `root`, `deleted_by`, `deleted` (if `confirmed`: what the deletion removed, as base values), `confirmed` (if `proposed`: the confirmed changes that depend on the root), `withheld` |
+| `content`   | `object`, `members` (`path` with `base`, `confirmed`, `proposed` values), `withheld`                                                                                                |
+| `number`    | `object`, `collisions` (`field_id`, `number`, `holders`), `withheld`                                                                                                                |
+
+Units in `deleted` and `confirmed` have the shape of withheld units with the
+value in `base` or `confirmed`. The server increments `version` on every
+change of a case: when a later merge adds to it, when a confirmed change
+touches an object it lists, and when it is resolved.
+
+### 10.2 Resolution
+
+A resolution names `case_id`, the `case_version` it was decided on and a
+`choice`:
+
+| Kind        | `confirmed`                                                                                           | `proposed`                                                                                                                                                          | `both` (items only)       |
+| ----------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `integrity` | keep the confirmed state                                                                              | not allowed                                                                                                                                                         | not allowed               |
+| `creation`  | keep the confirmed document                                                                           | take the proposed document                                                                                                                                          | not allowed               |
+| `deletion`  | keep the confirmed state (`deleted_by` `confirmed`: the deletion stays; `proposed`: the object stays) | `deleted_by` `confirmed`: restore every `deleted` unit, then apply the withheld units; `deleted_by` `proposed`: delete the root now with the effects of section 5.9 | not allowed               |
+| `content`   | keep the confirmed values                                                                             | set every member to its proposed value and apply the withheld units; attachments the item's cells no longer reference are deleted                                   | add a copy (section 10.3) |
+| `number`    | the holders keep the number; the proposed row gets the next number                                    | the proposed row keeps the number; every holder gets the next number                                                                                                | not allowed               |
+
+- A choice that drops withheld units discards them; originals that only they
+  referenced may be released once the case is resolved.
+- The resolved case gets `status` `"resolved"`, the next `version` and
+  `resolution`: `choice`, `case_version` and, where used, `numbers`,
+  `new_ids` and `order_key`. The server publishes the resolved case and the
+  changed documents in one transaction.
+- A content resolution applies to all conflicting members of its object at
+  once; there is no choice per member.
+
+### 10.3 Keeping both rows
+
+The confirmed row stays unchanged. A copy is added: the confirmed row with
+the proposed values of all conflicting members, under the UUID that the
+resolution names in `new_ids` for the row, with the resolution's `order_key`
+(SHOULD sort directly after the original). Every attachment in the copy's
+attachment cells becomes a new attachment document with the UUID from
+`new_ids`, bound to the copy, with the same metadata and original (no second
+upload). Every `id` field of the inventory assigns the copy a new number
+(section 10.4). Missing IDs, an ID already in use or a missing order key
+reject the resolution with `invalid-resolution`.
+
+### 10.4 Automatic numbers
+
+Numbers are assigned when the resolution is decided, over the current
+confirmed state, in the order of the field IDs and one row after another: a
+field without reuse assigns its high-water mark + 1, a field with reuse the
+smallest positive number no live row holds; the high-water mark advances when
+the number exceeds it; a number beyond 2^53 − 1 rejects the resolution with
+`number-exhausted`. A collision whose number no other live row holds any
+more needs no new number.
+
+The resolution MUST carry in `numbers` (`{item ID: {field ID: number}}`)
+exactly the numbers the device showed; `{}` or no member when none are
+assigned. If they differ from the numbers computed at decision time (another
+resolution or device took one meanwhile, a holder was deleted, or the device
+sent none), nothing changes and the answer is `number-changed` with the new
+proposal in `numbers`. The device shows it and resolves again with the case
+version unchanged.
+
+### 10.5 Late and stale decisions
+
+- If the case is resolved and the resolution names the version that was
+  decided: the same `choice` is answered `confirmed` (no further effect; the
+  device takes the published result, including new IDs); a different choice
+  is answered `superseded`. The device then keeps its alternative and
+  proposes it again as a change against the current state, so a conflicting
+  late decision ends in a new case instead of being lost or overwriting the
+  first.
+- Any other version mismatch is answered `stale-case` with the current
+  version; the device reloads the case and decides again.
+- A resolution naming another case is `invalid-resolution`; a choice not
+  allowed for the case is `invalid-choice`.
+
+## 11. Protocol decisions
+
+Vectors: `vectors/protocol.json`. Every message carries `contract`. The
+decisions below precede any data access; transport and encoding of the
+messages are left to the profiles (branch 10).
+
+### 11.1 Handshake
+
+The device sends `contracts` (supported versions), `capabilities`,
+`requires` (capabilities the server must support) and `account_data`: its
+binding `{id, generation}`, or `null` before the first connection. The server
+answers with the same members plus `limits` (`max_batch_objects`,
+`max_page_objects`, `max_message_bytes`). Decided in this order:
+
+1. Malformed lists or capability names: `invalid-message`.
+2. No common contract: `unsupported-contract` (with the server's list).
+   Otherwise the highest common version is used.
+3. A capability the server requires that the device lacks:
+   `client-update-required` with `missing`. The device keeps working locally
+   but MUST NOT apply, write or confirm server content.
+4. A capability the device requires that the server lacks:
+   `server-update-required` with `missing`.
+5. Binding: another account data ID is `foreign-account-data`; an older
+   generation on the device is `generation-changed` (the device pauses,
+   protects its pending work and needs a new snapshot); a newer generation
+   than the server's is `unknown-generation`.
+6. Otherwise `ok` with the contract, the common capabilities, `binding`
+   (`first-connection` or `bound`), the account data and the limits. Optional
+   capabilities only one side knows are compatible. A first connection never
+   merges automatically (section 9 applies only with a confirmed base).
+
+### 11.2 Feed and cursor
+
+The feed lists the account's confirmed changes in commit order, positions
+1, 2, … within one account data generation. A cursor is opaque to devices; it
+decodes to `data_id`, `generation` and `position` (0 before the first entry).
+The server keeps every entry after `retained_after`. A cursor continues at
+`position + 1` if it names the current data and generation and
+`retained_after ≤ position ≤ head`; otherwise: `foreign-account-data`,
+`generation-changed`/`unknown-generation`, `invalid-cursor` (beyond the head
+or malformed) or `cursor-expired`. After `cursor-expired` or
+`generation-changed` the device reads a complete snapshot and compares it with
+its base (section 9); entries that are gone never count as deletions.
+
+### 11.3 Snapshots
+
+A snapshot is read from one fixed read set and delivered in pages
+`{snapshot, page (from 1), last, objects, cursor (last page only)}`. A device
+uses it only when pages 1 to the last are all present: a gap or no last page
+is `snapshot-incomplete`, pages of two read sets or a repeated page with other
+content are `snapshot-mixed`, an object on two pages is `invalid-message`. A
+read set the server no longer keeps is `snapshot-expired`. In each case the
+device discards the pages and starts again; it never treats a missing object
+as deleted. The server MUST NOT hold a database transaction open across
+network pauses to serve pages.
+
+### 11.4 Operations and receipts
+
+Every device operation carries `device_id`, `generation`, `sequence` and
+`payload_sha256`, the content hash (section 6) of its canonical payload.
+Sequences start at 1 and increase by exactly 1 per operation within a
+generation. The server stores with each applied operation a receipt (payload
+hash and response) in the same transaction, and keeps receipts above the
+device's `lower_bound`; the bound advances only after the device confirmed it
+received the responses.
+
+The server decides before looking at any data:
+
+| Situation                                    | Answer                                                      |
+| -------------------------------------------- | ----------------------------------------------------------- |
+| Receipt for the sequence, same payload hash  | `replay` with the stored response; nothing is applied again |
+| Receipt for the sequence, other payload hash | `replay-mismatch`                                           |
+| Sequence = last applied + 1                  | `new`: apply                                                |
+| Sequence > last applied + 1                  | `sequence-gap` with `expected`                              |
+| Sequence ≤ lower bound                       | `sequence-compacted`                                        |
+| Other device or generation                   | `unknown-device`, `generation-changed`                      |
+
+After any unclear outcome (timeout, lost response) the device resends the
+same operation with the same sequence and payload until it gets an answer. A
+replay is recognized by its receipt even if the data meanwhile returned to
+its earlier value through another device; comparing today's value,
+timestamps or ETags is not sufficient.
+
+## 12. Error codes
+
+Stable codes and what the receiving peer does next. Vectors list the same
+catalogue.
+
+| Code                     | Next step                                                 |
+| ------------------------ | --------------------------------------------------------- |
+| `invalid-message`        | fix: an implementation error, not retried unchanged       |
+| `unsupported-contract`   | update the application                                    |
+| `client-update-required` | update the device; local work continues                   |
+| `server-update-required` | update the server                                         |
+| `foreign-account-data`   | rebind (new binding, no old operations)                   |
+| `generation-changed`     | pause, protect pending work, read a new snapshot          |
+| `unknown-generation`     | rebind                                                    |
+| `invalid-cursor`         | read a complete snapshot                                  |
+| `cursor-expired`         | read a complete snapshot                                  |
+| `snapshot-incomplete`    | restart the snapshot                                      |
+| `snapshot-mixed`         | restart the snapshot                                      |
+| `snapshot-expired`       | restart the snapshot                                      |
+| `unknown-device`         | rebind                                                    |
+| `sequence-gap`           | resend from the expected sequence                         |
+| `sequence-compacted`     | fix: the device resent an operation it already confirmed  |
+| `replay-mismatch`        | fix: a sequence was reused for another payload            |
+| `stale-case`             | reload the case and decide again                          |
+| `invalid-choice`         | fix                                                       |
+| `invalid-resolution`     | fix                                                       |
+| `number-changed`         | show the new numbers and confirm again                    |
+| `number-exhausted`       | decide differently (no safe number left)                  |
+| `precondition-failed`    | the confirmed state changed: merge against it (section 9) |
+| `busy`                   | retry the same request later                              |
