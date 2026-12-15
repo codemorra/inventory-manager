@@ -1,5 +1,6 @@
 """Verify the SQLite and HTTP startup contracts on real database copies."""
 
+import asyncio
 import http.client
 import json
 import os
@@ -7,10 +8,17 @@ import shutil
 import subprocess
 import sys
 import unittest
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import asynccontextmanager, closing, redirect_stderr
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from fastapi import FastAPI
+
+from inventory_local.__main__ import main
 
 from inventory_local.database import (
     MIGRATION_HISTORY,
@@ -149,3 +157,20 @@ class LocalStartupTest(unittest.TestCase):
             self.assertEqual(failed.returncode, 1)
             self.assertEqual(failed.stdout, "")
             self.assertIn("no Drizzle migration table", failed.stderr)
+
+
+class LifespanFailureTest(unittest.TestCase):
+    def test_failed_application_startup_ends_with_a_readable_error_and_exit_code(self) -> None:
+        @asynccontextmanager
+        async def failing(_app: FastAPI) -> AsyncIterator[None]:
+            raise RuntimeError("simulated startup failure")
+            yield
+
+        app = FastAPI(lifespan=failing)
+        app.state.stop = lambda: asyncio.sleep(0)
+        with TemporaryDirectory() as directory, redirect_stderr(StringIO()) as stderr, \
+                patch("inventory_local.__main__.create_app", return_value=app), \
+                patch("sys.argv", ["inventory_local", "--data-root", directory, "--port", "0"]):
+            self.assertEqual(main(), 1)
+        self.assertIn("Local backend startup failed: The application could not start", stderr.getvalue())
+        self.assertIn("simulated startup failure", stderr.getvalue())

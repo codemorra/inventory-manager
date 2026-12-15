@@ -36,6 +36,10 @@ logger = logging.getLogger("inventory_local")
 DEV_ORIGIN = re.compile(r"http://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?P<port>[1-9][0-9]{0,4}))?")
 
 
+class StartupFailed(RuntimeError):
+    """Raised when Uvicorn gave up starting the application (lifespan or listener failure)."""
+
+
 class LocalServer(uvicorn.Server):
     """Report readiness after Uvicorn has started accepting connections, and shut down in order."""
 
@@ -57,7 +61,12 @@ class LocalServer(uvicorn.Server):
         if self.parent_closed is not None and self.parent_closed.is_set():
             self.should_exit = True
             return
-        await super().startup(sockets)
+        try:
+            await super().startup(sockets)
+        except SystemExit as exit_request:
+            # Uvicorn exits with its own code (3) after logging a lifespan or listener failure; report it like
+            # every other startup failure so stderr and the desktop control stream carry a message.
+            raise StartupFailed("The application could not start; see the log for details.") from exit_request
         if self.started:
             print(json.dumps({"event": "ready", "port": self.config.port, "database": self.database}), flush=True)
             logger.info("Application started")
@@ -188,7 +197,7 @@ def main() -> int:
                 paths, base, configuration.port, state, token, migrations, frontend, parent_closed,
                 frozenset(args.dev_origin),
             )
-    except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError) as error:
+    except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError, StartupFailed) as error:
         if logged:
             logger.error("Application startup failed", exc_info=error)
         print(f"Local backend startup failed: {error}", file=sys.stderr)
