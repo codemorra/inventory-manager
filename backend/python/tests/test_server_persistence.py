@@ -1,12 +1,20 @@
 """Verify the server adapter of the domain ports on SQLite and PostgreSQL, against the Local adapter."""
 
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from tempfile import TemporaryDirectory
 from pathlib import Path
+from threading import Barrier
 
+from inventory_domain.attachments import discard_attachment, get_attachment, stage_attachment
+from inventory_domain.cells import CellInput
+from inventory_domain.errors import DomainError
+from inventory_domain.deletion import delete_field, delete_inventory
 from inventory_domain.fields import create_field, update_field
 from inventory_domain.groups import create_group, delete_group, rename_group
 from inventory_domain.inventories import create_inventory, update_inventory
+from inventory_domain.items import create_item, delete_item, save_table, update_item
+from inventory_domain.views import list_views, read_view, update_view
 from inventory_domain.options import create_option, delete_option, rename_option
 from inventory_domain.records import Group, Inventory, Option, Template
 from inventory_domain.templates import create_template, delete_template, update_template
@@ -14,7 +22,7 @@ from inventory_server.database import prepare_database
 from inventory_server.persistence import ServerStore
 from inventory_server.store import GenerationChanged, UnknownAccount
 
-from parity import local_store, observe, revisions
+from parity import deterministic, dump, local_store, observe, revisions
 from server_dialects import PostgresDatabase, SqliteDatabase, add_account, new_id, requires_postgresql
 
 STAMP = "2026-01-01T00:00:00.000Z"
@@ -133,6 +141,117 @@ def field_option_operations() -> list:
     ]
 
 
+def item_file_view_operations() -> list:
+    """Rows, cells, automatic IDs, table batches, file claims, views and cascading deletions."""
+    s: dict = {}
+
+    def keep(name, value):
+        s[name] = value
+        return value
+
+    def cells(**named: object) -> list[CellInput]:
+        return [CellInput(s[name].id, value) for name, value in named.items()]
+
+    def file_id(number: int) -> str:
+        return f"00000000-0000-4000-8000-0000000b{number:04d}"
+
+    def stage(number: int):
+        return lambda tx: stage_attachment(
+            tx, s["inv"].id, s["file"].id, file_id(number), f"f{number}.txt", "text/plain", 10 * number, "ab" * 32
+        )
+
+    return [
+        lambda tx: keep("inv", create_inventory(tx, {"name": "Stock", "description": None, "group_id": None})),
+        lambda tx: keep("title", create_field(tx, s["inv"].id, field("Title", "text"))),
+        lambda tx: keep("qty", create_field(tx, s["inv"].id, field("Qty", "number"))),
+        lambda tx: keep("no", create_field(tx, s["inv"].id, field("No", "id", reuse_deleted_ids=True))),
+        lambda tx: keep("file", create_field(tx, s["inv"].id, field("File", "attachment"))),
+        lambda tx: keep("a", create_item(tx, s["inv"].id, cells(title="alpha", qty=1.5))),
+        lambda tx: keep("b", create_item(tx, s["inv"].id, cells(title="Ärger", qty=2))),
+        lambda tx: keep("c", create_item(tx, s["inv"].id, cells(title="gamma"))),
+        lambda tx: tx.items.list(s["inv"].id),
+        lambda tx: tx.items.revisions(s["inv"].id) == {item.id: item.revision for item in tx.items.list(s["inv"].id)},
+        lambda tx: update_item(tx, s["inv"].id, s["b"].id, {"values": cells(title="beta"), "expected_revision": 9}),
+        lambda tx: update_item(tx, s["inv"].id, s["b"].id, {"values": cells(title="beta", qty=3), "expected_revision": 1}),
+        lambda tx: delete_item(tx, s["inv"].id, s["a"].id, 1),
+        lambda tx: delete_item(tx, s["inv"].id, s["a"].id, 1),
+        lambda tx: tx.items.assigned_numbers(s["no"].id),
+        lambda tx: keep("d", create_item(tx, s["inv"].id, cells(title="delta"))),
+        lambda tx: tx.items.assigned_numbers(s["no"].id),
+        lambda tx: tx.fields.get(s["inv"].id, s["no"].id),
+        lambda tx: keep("no2", create_field(tx, s["inv"].id, field("Second", "id"))),
+        lambda tx: tx.items.list(s["inv"].id),
+        lambda tx: tx.items.ids_by_creation(s["inv"].id),
+        lambda tx: save_table(tx, s["inv"].id, {
+            "expected_configuration_revision": 99, "items": [], "new_items": [],
+        }),
+        lambda tx: save_table(tx, s["inv"].id, {
+            "expected_configuration_revision": tx.inventories.get(s["inv"].id).configuration_revision,
+            "items": [{"item_id": s["c"].id, "expected_revision": s["c"].revision + 1, "values": cells(title="gamma2", qty=7)}],
+            "new_items": [{"values": cells(title="new1")}, {"values": cells(title="new2", qty=0)}],
+        }),
+        lambda tx: save_table(tx, s["inv"].id, {
+            "expected_configuration_revision": tx.inventories.get(s["inv"].id).configuration_revision,
+            "items": [{"item_id": s["c"].id, "expected_revision": 1, "values": cells(title="stale")}],
+            "new_items": [{"values": cells(title="never saved")}],
+        }),
+        lambda tx: tx.items.list(s["inv"].id),
+        lambda tx: save_table(tx, s["inv"].id, {
+            "expected_configuration_revision": tx.inventories.get(s["inv"].id).configuration_revision,
+            "items": [],
+            "new_items": [{"values": cells(title="last")}],
+            "order": [
+                {"new_item_index": 0},
+                *({"item_id": item_id, "expected_revision": revision} for item_id, revision in sorted(tx.items.revisions(s["inv"].id).items(), reverse=True)),
+            ],
+        }),
+        lambda tx: [item.id for item in tx.items.list(s["inv"].id)],
+        stage(1), stage(2), stage(3),
+        lambda tx: get_attachment(tx, s["inv"].id, s["file"].id, file_id(1)),
+        lambda tx: tx.attachments.for_inventory(s["inv"].id),
+        lambda tx: update_item(tx, s["inv"].id, s["b"].id, {
+            "values": cells(title="beta", qty=3, file=[file_id(2), file_id(1)]), "expected_revision": 2,
+        }),
+        lambda tx: update_item(tx, s["inv"].id, s["d"].id, {
+            "values": cells(title="delta", file=[file_id(2)]), "expected_revision": tx.items.get(s["inv"].id, s["d"].id).revision,
+        }),
+        lambda tx: tx.attachments.claimed_by(s["b"].id),
+        lambda tx: discard_attachment(tx, s["inv"].id, s["file"].id, file_id(2)),
+        lambda tx: discard_attachment(tx, s["inv"].id, s["file"].id, file_id(3)),
+        lambda tx: update_item(tx, s["inv"].id, s["b"].id, {
+            "values": cells(title="beta", qty=3, file=[file_id(1)]), "expected_revision": tx.items.get(s["inv"].id, s["b"].id).revision,
+        }),
+        # Saving again with the file already bound keeps it and leaves its timestamp alone.
+        lambda tx: update_item(tx, s["inv"].id, s["b"].id, {
+            "values": cells(title="beta", qty=3, file=[file_id(1)]), "expected_revision": tx.items.get(s["inv"].id, s["b"].id).revision,
+        }),
+        lambda tx: tx.attachments.get(s["inv"].id, s["file"].id, file_id(1)),
+        lambda tx: tx.attachments.unpurged_deleted(),
+        lambda tx: tx.attachments.mark_purged(file_id(3)),
+        lambda tx: tx.attachments.unpurged_deleted(),
+        lambda tx: (tx.attachments.known(file_id(3)), tx.attachments.known(file_id(99))),
+        lambda tx: tx.attachments.get(s["inv"].id, s["file"].id, file_id(3)),
+        lambda tx: stage(4)(tx),
+        lambda tx: tx.attachments.expire_unclaimed("2000-01-01T00:00:00.000Z", "2026-01-01T08:00:00.000Z"),
+        lambda tx: tx.attachments.expire_unclaimed("2100-01-01T00:00:00.000Z", "2026-01-01T08:00:01.000Z"),
+        lambda tx: tx.attachments.for_inventory(s["inv"].id),
+        lambda tx: read_view(tx, s["inv"].id),
+        lambda tx: update_view(tx, s["inv"].id, {"expected_revision": 0, "preferences": {"version": 1, "sort": None, "hidden": [], "widths": {}}}),
+        lambda tx: update_view(tx, s["inv"].id, {"expected_revision": 0, "preferences": {"version": 1, "sort": None, "hidden": [], "widths": {}}}),
+        lambda tx: update_view(tx, s["inv"].id, {"expected_revision": 1, "preferences": {"version": 1, "sort": {"field_id": s["qty"].id, "direction": "desc"}, "hidden": [s["no"].id], "widths": {}}}),
+        lambda tx: list_views(tx),
+        lambda tx: tx.views.get(s["inv"].id),
+        lambda tx: delete_field(tx, s["inv"].id, s["qty"].id),
+        lambda tx: delete_field(tx, s["inv"].id, s["file"].id),
+        lambda tx: tx.items.list(s["inv"].id),
+        lambda tx: dump(tx),
+        lambda tx: delete_inventory(tx, s["inv"].id),
+        lambda tx: tx.items.list(s["inv"].id),
+        lambda tx: list_views(tx),
+        lambda tx: dump(tx),
+    ]
+
+
 class PersistenceTests:
     """The tests of both dialects; mixed with a database class that supplies ``engine()``."""
 
@@ -162,6 +281,92 @@ class PersistenceTests:
             with self.subTest(step=index):
                 self.assertEqual(without_trigger_time(server), without_trigger_time(local))
         self.assertTrue(any(isinstance(entry, dict) and "error" in entry for entry in actual))
+
+    def test_rows_files_and_views_match_the_local_adapter(self) -> None:
+        with TemporaryDirectory() as directory:
+            expected = observe(local_store(Path(directory)), item_file_view_operations())
+        actual = observe(self.store, item_file_view_operations())
+        self.assertEqual(len(actual), len(expected))
+        for index, (server, local) in enumerate(zip(actual, expected, strict=True)):
+            with self.subTest(step=index):
+                self.assertEqual(without_trigger_time(server), without_trigger_time(local))
+        errors = [entry["error"] for entry in actual if isinstance(entry, dict) and set(entry) == {"error"}]
+        self.assertIn("inventory_item_conflict", errors)
+        self.assertGreaterEqual(len(errors), 4)
+
+    def prepared_rows(self) -> dict:
+        """An inventory with a number field, an automatic ID field and one row."""
+        with deterministic(), self.store.transaction(write=True) as tx:
+            inventory = create_inventory(tx, {"name": "Stock", "description": None, "group_id": None})
+            qty = create_field(tx, inventory.id, field("Qty", "number"))
+            number = create_field(tx, inventory.id, field("No", "id"))
+            item = create_item(tx, inventory.id, [CellInput(qty.id, 1)])
+        return {"inventory": inventory, "qty": qty, "number": number, "item": item}
+
+    def test_an_invalid_partial_batch_changes_nothing_including_numbers_revisions_and_claims(self) -> None:
+        rows = self.prepared_rows()
+        inventory, qty, item = rows["inventory"], rows["qty"], rows["item"]
+        with self.store.transaction() as tx:
+            before = dump(tx)
+            configuration = tx.inventories.get(inventory.id).configuration_revision
+        batch = {
+            "expected_configuration_revision": configuration,
+            "items": [{"item_id": item.id, "expected_revision": item.revision, "values": [CellInput(qty.id, 5)]}],
+            "new_items": [{"values": [CellInput(qty.id, 6)]}, {"values": [CellInput(qty.id, "not a number")]}],
+        }
+        with self.assertRaises(DomainError), self.store.transaction(write=True) as tx:
+            save_table(tx, inventory.id, batch)
+        with self.store.transaction() as tx:
+            self.assertEqual(dump(tx), before)
+            self.assertEqual(tx.fields.get(inventory.id, rows["number"].id).last_assigned_id, 1)
+        batch["new_items"].pop()
+        with self.store.transaction(write=True) as tx:
+            saved = save_table(tx, inventory.id, batch)
+        self.assertEqual([entry.revision for entry in saved], [item.revision + 1, 1])
+        self.assertEqual(saved[1].values[-1].value, 2)
+
+    def test_concurrent_row_writers_confirm_exactly_one_per_revision(self) -> None:
+        rows = self.prepared_rows()
+        inventory, qty, item = rows["inventory"], rows["qty"], rows["item"]
+        writers = 6
+        stores = [ServerStore(self.engine(), self.account, 1) for _ in range(writers)]
+        barrier = Barrier(writers)
+
+        def edit(index: int) -> str:
+            barrier.wait()
+            try:
+                with stores[index].transaction(write=True) as tx:
+                    update_item(tx, inventory.id, item.id, {"values": [CellInput(qty.id, index)], "expected_revision": item.revision})
+            except DomainError as error:
+                return error.code
+            return "saved"
+
+        with ThreadPoolExecutor(writers) as threads:
+            outcomes = list(threads.map(edit, range(writers)))
+        self.assertEqual(sorted(outcomes), ["inventory_item_conflict"] * (writers - 1) + ["saved"])
+        with self.store.transaction() as tx:
+            current = tx.items.get(inventory.id, item.id)
+        self.assertEqual(current.revision, item.revision + 1)
+        self.assertEqual([cell.value for cell in current.values if cell.field_id == qty.id], [outcomes.index("saved")])
+
+    def test_concurrent_creations_get_distinct_automatic_numbers(self) -> None:
+        rows = self.prepared_rows()
+        inventory, qty = rows["inventory"], rows["qty"]
+        writers = 6
+        stores = [ServerStore(self.engine(), self.account, 1) for _ in range(writers)]
+        barrier = Barrier(writers)
+
+        def create(index: int) -> None:
+            barrier.wait()
+            with stores[index].transaction(write=True) as tx:
+                create_item(tx, inventory.id, [CellInput(qty.id, index)])
+
+        with ThreadPoolExecutor(writers) as threads:
+            list(threads.map(create, range(writers)))
+        with self.store.transaction() as tx:
+            numbers = sorted(tx.items.assigned_numbers(rows["number"].id))
+            self.assertEqual(tx.fields.get(inventory.id, rows["number"].id).last_assigned_id, writers + 1)
+        self.assertEqual(numbers, list(range(1, writers + 2)))
 
     def test_the_inventory_time_of_a_metadata_change_is_the_time_of_the_operation(self) -> None:
         # Local's trigger stamps the database clock; the server uses the operation's time.

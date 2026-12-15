@@ -7,11 +7,14 @@ from sqlalchemy import Connection, Engine, select
 
 from ..schema import account_data
 from ..store import GenerationChanged, UnknownAccount, account_transaction
+from .attachments import ServerAttachments
 from .fields import ServerFields
 from .groups import ServerGroups
 from .inventories import ServerInventories
+from .items import ServerItems
 from .options import ServerOptions
 from .templates import ServerTemplates
+from .views import ServerViews
 
 
 class ServerTransaction:
@@ -28,6 +31,9 @@ class ServerTransaction:
         self.templates = ServerTemplates(connection, account_id)
         self.fields = ServerFields(connection, account_id)
         self.options = ServerOptions(connection, account_id)
+        self.items = ServerItems(connection, account_id)
+        self.attachments = ServerAttachments(connection, account_id)
+        self.views = ServerViews(connection, account_id)
 
 
 class ServerStore:
