@@ -101,8 +101,28 @@ are `GET /health/live` and `GET /health/ready`; everything else answers 404 and 
 route exists. Readiness answers 200 only if the database answers, the schema is current, the
 original storage `data/originals` accepts writes and `config/recovery-pending` is absent; otherwise
 503 with a status per check. The readiness event on standard output is
-`{"event": "ready", "port": N, "profile": "sync"}`. A stop by signal ends the process with that signal,
+`{"event": "ready", "port": N, "profile": "sync", "database": "initialized"}`. A stop by signal ends the process with that signal,
 as Uvicorn re-raises it.
+
+The schema family (`inventory_server/schema.py`, Alembic chain in `inventory_server/migrations/`)
+is the same on SQLite (exactly one account, enforced by a unique expression index) and
+PostgreSQL (any number of isolated accounts). Startup creates it in an empty database, upgrades a
+known older revision and refuses everything else without changing it: a Local database, a
+database with other content, an unknown or newer revision or schema family. Every row below an
+account carries its `account_id`, and every relation is a composite key including it, so no
+reference crosses accounts, whatever writes the row. SQLite switches to WAL only after a
+database was accepted. Several server processes may share a PostgreSQL database; their first
+start is serialized by an advisory lock.
+
+The PostgreSQL tests run when `INVENTORY_TEST_POSTGRES_URL` names a database they may create
+schemas in, for example with a throwaway container:
+
+```sh
+docker run -d --rm --name inventory-test-postgres -e POSTGRES_PASSWORD=testpass \
+  -e POSTGRES_DB=inventory_test -p 127.0.0.1:55432:5432 postgres:17
+INVENTORY_TEST_POSTGRES_URL=postgresql://postgres:testpass@127.0.0.1:55432/inventory_test \
+  uv run --locked --extra local --extra server python -m unittest discover -s tests -q
+```
 
 ## API coverage
 
