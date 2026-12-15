@@ -114,6 +114,13 @@ reference crosses accounts, whatever writes the row. SQLite switches to WAL only
 database was accepted. Several server processes may share a PostgreSQL database; their first
 start is serialized by an advisory lock.
 
+Writes go through `inventory_server.store.account_transaction(engine, account_id, generation)`.
+It locks the account's data row (a row lock on PostgreSQL, the write lock on SQLite), rejects a wrong
+generation (`generation-changed`), checks the expected revision of every object (`precondition-failed`
+names each difference, and nothing is written), assigns new object revisions and the next feed
+positions in commit order, and commits or rolls back everything together; the block's own
+`connection` is available for the domain rows that branch 06a writes in the same transaction.
+
 The PostgreSQL tests run when `INVENTORY_TEST_POSTGRES_URL` names a database they may create
 schemas in, for example with a throwaway container:
 
