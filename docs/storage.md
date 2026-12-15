@@ -57,7 +57,7 @@ Backend development, compiled start and migration commands read optional `backen
 | `INVENTORY_PORT`         | Backend port; `8000` for standalone runs                                         |
 | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`; default `INFO`                |
 | `INVENTORY_FRONTEND_DIR` | Optional absolute path to built frontend files; enables combined browser serving |
-| `VITE_API_BASE_URL`      | Frontend build/development setting; default `http://127.0.0.1:8000`              |
+| `VITE_API_BASE_URL`      | Frontend build setting; `npm run dev` uses `/api` through the Vite proxy         |
 
 Storage paths support `~/`. An explicit `INVENTORY_DB_PATH` overrides the settings-based database location and disables data relocation, while backup relocation remains available. Electron chooses a free loopback port; desktop preparation and Docker builds use `/api` for frontend requests.
 

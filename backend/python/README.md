@@ -46,7 +46,6 @@ command-line option wins over its variable:
 | —                | `INVENTORY_PUBLIC_PORT`  | Host port a container publishes; Host and Origin may use it too        |
 | —                | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                      |
 | `--temp-dir`     | —                        | Temporary working directory, as the desktop passes it (default `temp`) |
-| `--dev-origin`   | —                        | Development origin granted CORS (repeatable, source runs only)         |
 
 ## Code layout
 
@@ -100,22 +99,17 @@ files; the document carries the application version.
 
 The TypeScript backend grants CORS to `http://localhost:5173` and
 `http://127.0.0.1:5173` for the Vite development server. The Local backend
-grants it only to origins passed with `--dev-origin`, which accepts `http`
-loopback origins and is refused by packaged builds:
-
-```sh
-uv run --locked --extra local python -m inventory_local --data-root "$DATA_ROOT" \
-  --port 8000 --dev-origin http://127.0.0.1:5173
-```
-
-CORS alone grants no write: a write from a development origin also needs
-`X-Inventory-Local: 1`, which the qualification frontend sends.
+grants CORS to no origin: the development server proxies `/api` to the backend
+(`frontend/vite.config.ts`, backend port from `INVENTORY_PORT`, default 8000) and
+presents its own origin as the backend's loopback origin, so the browser never
+calls the backend directly. Writes still need `X-Inventory-Local: 1`, which the
+qualification frontend sends.
 
 Remaining deviations from the TypeScript backend:
 
 - Writes need the exact origin and `X-Inventory-Local: 1`, or the API token;
   the TypeScript backend accepts any write.
-- `OPTIONS` requests answer like unknown routes unless `--dev-origin` is set.
+- No CORS: `OPTIONS` requests answer like unknown routes and no response carries `Access-Control-*` headers.
 - `index.html` additionally carries `Content-Security-Policy` and
   `X-Content-Type-Options: nosniff`.
 - The readiness event carries the database state instead of `GET /health`.

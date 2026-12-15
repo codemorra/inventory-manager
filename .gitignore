@@ -20,10 +20,11 @@ backend/dist/
 desktop/dist/
 /desktop/src/generated/app-version.ts
 
-# Local configuration (commit .env.example files only)
+# Local configuration (commit .env.example and .env.development files only)
 .env
 .env.*
 !.env.example
+!.env.development
 
 # Local application data used during development
 /InventoryData/

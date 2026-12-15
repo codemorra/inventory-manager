@@ -33,7 +33,6 @@ from .sqlite import SqliteStore
 from .storage import prepare_storage
 
 logger = logging.getLogger("inventory_local")
-DEV_ORIGIN = re.compile(r"http://(?:localhost|127\.0\.0\.1|\[::1\])(?::(?P<port>[1-9][0-9]{0,4}))?")
 
 
 class StartupFailed(RuntimeError):
@@ -108,10 +107,6 @@ def main() -> int:
         "--frontend-dir", type=Path, help="Directory containing the built qualification UI (default: INVENTORY_FRONTEND_DIR)"
     )
     parser.add_argument("--temp-dir", type=Path, help="Temporary working directory (default: <root>/temp)")
-    parser.add_argument(
-        "--dev-origin", action="append", default=[], metavar="ORIGIN",
-        help="Grant CORS to a loopback development origin such as http://127.0.0.1:5173 (repeatable; not in packages)",
-    )
     parser.add_argument("--desktop-control", action="store_true", help=argparse.SUPPRESS)
     exchange = parser.add_mutually_exclusive_group()
     exchange.add_argument("--restore-backup", type=Path, metavar="ARCHIVE")
@@ -123,12 +118,6 @@ def main() -> int:
         parser.error("--port must be between 0 and 65535")
     if args.data_root is None and "INVENTORY_DATA_DIR" not in os.environ and args.inspect_archive is None:
         parser.error("--data-root or INVENTORY_DATA_DIR is required for this operation")
-    if args.dev_origin and getattr(sys, "frozen", False):
-        parser.error("--dev-origin is only available when running from source")
-    for dev_origin in args.dev_origin:
-        allowed = DEV_ORIGIN.fullmatch(dev_origin)
-        if allowed is None or int(allowed["port"] or 80) > 65535:
-            parser.error(f"--dev-origin must be an http loopback origin, not {dev_origin!r}")
 
     serving = not (args.prepare_example or args.restore_backup is not None or args.export_archive is not None)
     logged = False
@@ -195,7 +184,7 @@ def main() -> int:
             state = prepare_database(paths.database, migrations)
             serve(
                 paths, base, configuration.host, configuration.port, configuration.public_port, state, token,
-                migrations, frontend, parent_closed, frozenset(args.dev_origin),
+                migrations, frontend, parent_closed,
             )
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError, StartupFailed) as error:
         if logged:
@@ -218,14 +207,13 @@ def main() -> int:
 def serve(
     paths: LocalPaths, base: LocalPaths, host: str, requested_port: int, public_port: int | None, state: str,
     api_token: str | None, migrations: tuple[Migration, ...], frontend: Path | None, parent_closed: Event | None,
-    dev_origins: frozenset[str],
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind((host, requested_port))
         port = listener.getsockname()[1]
         app = create_app(
-            port, api_token, paths, base, migrations, frontend, dev_origins=dev_origins, public_port=public_port,
+            port, api_token, paths, base, migrations, frontend, public_port=public_port,
         )
         config = uvicorn.Config(
             app,

@@ -10,8 +10,6 @@ from secrets import compare_digest
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
-from starlette.datastructures import Headers, MutableHeaders
-from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .attachments import ManagedOriginals
 from .automatic import AutomaticBackups
@@ -43,59 +41,12 @@ NO_STORE_PATHS = re.compile(
 )
 # With a frontend, these API paths also answer outside the prefix, as in ``app.ts``.
 OPERATIONAL_PATHS = re.compile(r"/(?:health|docs|redoc|openapi\.json)/?")
-CORS_METHODS = b"DELETE,GET,HEAD,OPTIONS,PATCH,POST,PUT"
-EXPOSED_HEADERS = b"X-Inventory-Generation"
-
-
-class DevOrigins:
-    """CORS for explicitly configured development origins, like the ``cors`` middleware of ``app.ts``.
-
-    Placed inside the request barrier and before the Host and write checks, so it
-    also answers preflight requests to any path. Writes still need the local checks.
-    """
-
-    def __init__(self, app: ASGIApp, origins: frozenset[str]):
-        self.app = app
-        self.origins = origins
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        headers = Headers(scope=scope)
-        # Node joins repeated Origin headers, which then match no allowed origin.
-        origin = ", ".join(headers.getlist("origin"))
-        allowed = origin in self.origins
-        if scope["method"] == "OPTIONS":
-            reply = [(b"vary", b"Origin, Access-Control-Request-Headers"), (b"access-control-allow-methods", CORS_METHODS)]
-            if allowed:
-                reply.insert(0, (b"access-control-allow-origin", origin.encode("latin-1")))
-            requested = ", ".join(headers.getlist("access-control-request-headers"))
-            if requested:
-                reply.append((b"access-control-allow-headers", requested.encode("latin-1")))
-            reply += [(b"access-control-expose-headers", EXPOSED_HEADERS), (b"content-length", b"0")]
-            await send({"type": "http.response.start", "status": 200, "headers": reply})
-            await send({"type": "http.response.body", "body": b""})
-            return
-
-        async def send_with_cors(message: Message) -> None:
-            if message["type"] == "http.response.start":
-                response = MutableHeaders(scope=message)
-                varied = [value.strip() for value in response.get("vary", "").split(",") if value.strip()]
-                if "*" not in varied:
-                    response["vary"] = ", ".join(["Origin", *(value for value in varied if value.lower() != "origin")])
-                if allowed:
-                    response["access-control-allow-origin"] = origin
-                response["access-control-expose-headers"] = EXPOSED_HEADERS.decode()
-            await send(message)
-
-        await self.app(scope, receive, send_with_cors)
 
 
 def create_app(
     port: int, api_token: str | None, paths: LocalPaths, base: LocalPaths,
     migrations: tuple[Migration, ...], frontend: Path | None = None, updates: UpdateChecker | None = None,
-    dev_origins: frozenset[str] = frozenset(), docs: Path | None = None, public_port: int | None = None,
+    docs: Path | None = None, public_port: int | None = None,
 ) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database.
 
@@ -108,7 +59,6 @@ def create_app(
         frontend: The built frontend. Without it the API also answers without the
             ``/api`` prefix, for development clients.
         updates: The update checker; by default for the application version against GitHub.
-        dev_origins: Development origins granted CORS and allowed to write with the local header.
         docs: The directory with ``openapi.json`` and ``docs-assets``.
         public_port: The host port a container publishes. Host and Origin may then also name
             ``localhost`` or ``127.0.0.1`` with that port; without it only ``127.0.0.1`` and ``port`` are valid.
@@ -118,7 +68,7 @@ def create_app(
     """
     names = ("127.0.0.1",) if public_port is None else ("127.0.0.1", "localhost")
     authorities = {name if number == 80 else f"{name}:{number}" for name in names for number in {port, public_port or port}}
-    write_origins = {f"http://{authority}" for authority in authorities} | dev_origins
+    write_origins = {f"http://{authority}" for authority in authorities}
     runtime = Runtime()
     version = application_version()
     updates = updates or UpdateChecker(version)
@@ -312,8 +262,6 @@ def create_app(
             response.headers["Cache-Control"] = "no-store"
         return response
 
-    if dev_origins:
-        app.add_middleware(DevOrigins, origins=frozenset(dev_origins))
     # Added last, so it wraps the request checks above.
     app.add_middleware(RequestBarrier, runtime=runtime)
 

@@ -20,7 +20,7 @@ npm run dev:backend
 npm run dev:frontend
 ```
 
-The default addresses are `http://127.0.0.1:8000` and `http://localhost:5173`. Check backend readiness at `/health`. Local browser requests are allowed from `localhost:5173` and `127.0.0.1:5173`.
+The default addresses are `http://127.0.0.1:8000` and `http://localhost:5173`. Check backend readiness at `/health`. The Vite server proxies `/api` to the backend on `INVENTORY_PORT` (default 8000), so the browser needs no CORS access.
 
 For Electron, use `npm run dev:desktop` instead. It builds the shared application and starts its own backend on a free loopback port. Stop any other backend using the same storage first. See [desktop setup](desktop.md) and [storage configuration](storage.md) for runtime differences.
 
