@@ -3084,6 +3084,129 @@ test.skipIf(!python)(
   30_000,
 );
 
+/** Wait without recording until the check started by a saved schedule has published its backup. */
+async function automaticBackupSettled(origin: string, token: string) {
+  for (let check = 0; check < 100; check++) {
+    const response = await networkFetch(`${origin}/api/backups/schedule`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const status = (await response.json()) as {
+      running: boolean;
+      last_success: unknown;
+    };
+    if (status.last_success && !status.running) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("The saved schedule did not create an automatic backup.");
+}
+
+/** Exercise schedule validation, revisions and the check after saving a due schedule. */
+async function scheduleScenario(call: Call, settled: () => Promise<void>) {
+  await call("GET", "/backups/schedule");
+  await call("PUT", "/backups/schedule", {
+    expected_revision: 0,
+    policy: { frequency: "hourly", retention: 0 },
+    extra: true,
+  });
+  await call("PUT", "/backups/schedule", {
+    expected_revision: "0",
+    policy: { frequency: "daily" },
+  });
+  await call("PUT", "/backups/schedule", {});
+  await call("PUT", "/backups/schedule", {
+    expected_revision: 3,
+    policy: { frequency: "daily", retention: 2 },
+  });
+  await call("PUT", "/backups/schedule", {
+    expected_revision: 0,
+    policy: { frequency: "disabled", retention: 1000 },
+  });
+  await call("PUT", "/backups/schedule", {
+    expected_revision: 1,
+    policy: { frequency: "daily", retention: 1 },
+  });
+  await settled();
+  await call("GET", "/backups/schedule");
+  await call("POST", "/backups");
+  // The automatic backup of this day also satisfies the week.
+  await call("PUT", "/backups/schedule", {
+    expected_revision: 2,
+    policy: { frequency: "weekly", retention: 1 },
+  });
+  await call("GET", "/backups/schedule");
+  await call("GET", "/backups");
+  await call("DELETE", "/backups/schedule");
+  await call("POST", "/backups/schedule");
+}
+
+test.skipIf(!python)(
+  "automatic backup schedules match TypeScript and each backend continues the other's schedule state",
+  async () => {
+    const work = await mkdtemp(join(tmpdir(), "inventory-local-schedule-"));
+    const children: ChildProcess[] = [];
+    const tsRoot = join(work, "ts");
+    const pyRoot = join(work, "python");
+    try {
+      const apiToken = randomBytes(32).toString("base64url");
+      const tokenFile = join(work, "token");
+      await writeFile(tokenFile, apiToken, { mode: 0o600 });
+      const started = await Promise.all([
+        startTsBackend(tsRoot, children),
+        startPythonBackend(pyRoot, tokenFile, children),
+      ]);
+      const [ts, py] = started.map((origin) => recorder(origin, apiToken));
+      await scheduleScenario(ts.call, () =>
+        automaticBackupSettled(started[0]!, apiToken),
+      );
+      await scheduleScenario(py.call, () =>
+        automaticBackupSettled(started[1]!, apiToken),
+      );
+      expect(
+        new Set(ts.log.map((entry) => (entry as { status: number }).status)),
+      ).toEqual(new Set([200, 201, 404, 409, 422]));
+      expect(py.log).toEqual(ts.log);
+      await Promise.all(children.splice(0).map(stopChild));
+
+      // Each backend reads the other's settings and ledger: the week stays satisfied.
+      const swapped = await Promise.all([
+        startTsBackend(pyRoot, children),
+        startPythonBackend(tsRoot, tokenFile, children),
+      ]);
+      const [tsOnPython, pyOnTs] = swapped.map((origin) =>
+        recorder(origin, apiToken),
+      );
+      for (const { call } of [tsOnPython, pyOnTs]) {
+        await call("GET", "/backups/schedule");
+        await call("PUT", "/backups/schedule", {
+          expected_revision: 3,
+          policy: { frequency: "daily", retention: 1 },
+        });
+        await call("GET", "/backups");
+      }
+      expect(pyOnTs.log).toEqual(tsOnPython.log);
+      await Promise.all(children.splice(0).map(stopChild));
+      const settings = (root: string) =>
+        readFile(join(root, "config", "settings.json"), "utf8");
+      expect(await settings(tsRoot)).toBe(await settings(pyRoot));
+      const ledger = async (root: string) =>
+        (
+          await readFile(
+            join(root, "config", ".automatic-backups.json"),
+            "utf8",
+          )
+        )
+          .replace(/backup-[^"]+\.zip/g, "<filename>")
+          .replace(/[0-9a-f-]{36}/g, "<id>")
+          .replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z/g, "<time>");
+      expect(await ledger(tsRoot)).toBe(await ledger(pyRoot));
+    } finally {
+      await Promise.all(children.map(stopChild));
+      await rm(work, { recursive: true, force: true });
+    }
+  },
+  30_000,
+);
+
 const tsInterruptedRestore = `
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rename } from "node:fs/promises";

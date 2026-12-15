@@ -1,6 +1,6 @@
 """Exclusive storage operations under a request and background-work barrier.
 
-Port of the backup and restore coordination in ``server.ts`` and of
+Port of the backup, restore and automatic-backup coordination in ``server.ts`` and of
 ``runtime-activity.ts``: an exclusive operation holds new requests, waits for
 running requests and tracked background work, and then runs alone.
 """
@@ -108,6 +108,21 @@ class Runtime:
         if self._paused is not None or self.unavailable:
             raise DomainError("backup_conflict", "Another storage operation is in progress.")
         self.release(request.get(REQUEST_KEY))
+        return await asyncio.shield(self._start(operation))
+
+    async def attempt(self, operation: Callable[[], Awaitable[None]]) -> bool:
+        """Run background ``operation`` exclusively, like ``exclusive`` without a request.
+
+        Returns:
+            ``False`` without running it while another storage operation runs or
+            after storage became unavailable.
+        """
+        if self._paused is not None or self.unavailable:
+            return False
+        await asyncio.shield(self._start(operation))
+        return True
+
+    def _start[T](self, operation: Callable[[], Awaitable[T]]) -> asyncio.Future[T]:
         paused = self._paused = asyncio.get_running_loop().create_future()
 
         async def run() -> T:
@@ -118,8 +133,8 @@ class Runtime:
                 self._paused = None
                 paused.set_result(None)
 
-        self._operation = asyncio.ensure_future(run())
-        return await asyncio.shield(self._operation)
+        operation_future = self._operation = asyncio.ensure_future(run())
+        return operation_future
 
 
 class RequestBarrier:

@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from ..attachments import ManagedOriginals
+from ..automatic import AutomaticBackups
 from ..backups import BackupCatalog
 from ..contract import ApiRouter
 from ..exports import Exports
@@ -26,6 +27,7 @@ from .templates import template_routes
 def local_routes(
     root: Path, store: SqliteStore, originals: ManagedOriginals, exports: Exports, imports: Imports,
     tables: TableImports, catalog: BackupCatalog, restores: Restores, operations: StorageOperations,
+    automatic: AutomaticBackups,
 ) -> ApiRouter:
     """Mount the ported API under ``/api``."""
     router = ApiRouter(prefix="/api")
@@ -38,5 +40,5 @@ def local_routes(
     router.include_router(exchange_routes(exports, imports))
     router.include_router(table_import_routes(tables))
     router.include_router(preference_routes(root, store))
-    router.include_router(backup_routes(catalog, restores, operations))
+    router.include_router(backup_routes(catalog, restores, operations, automatic))
     return router
