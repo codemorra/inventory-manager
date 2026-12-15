@@ -7,6 +7,8 @@ from dataclasses import asdict, is_dataclass
 from pathlib import Path
 from unittest.mock import patch
 
+from sqlalchemy import text
+
 from inventory_domain.errors import DomainError
 from inventory_local.database import load_migrations, prepare_database
 from inventory_local.sqlite import SqliteStore
@@ -78,3 +80,8 @@ def observe(store, operations: list[Callable]) -> list:
             except DomainError as error:
                 results.append(plain(error))
     return results
+
+
+def revisions(tx) -> list[tuple]:
+    """Configuration revisions of every inventory row, deleted ones included (Local's triggers count there too)."""
+    return [tuple(row) for row in tx.connection.execute(text("SELECT id, configuration_revision FROM inventories ORDER BY id"))]
