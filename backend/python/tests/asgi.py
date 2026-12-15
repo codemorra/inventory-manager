@@ -1,13 +1,14 @@
 """Drive the ASGI application in-process without an HTTP client dependency."""
 
 import asyncio
+import logging
 from pathlib import Path
 
 from inventory_local.backups import cleanup_backup_workspaces
 from inventory_local.database import load_migrations, prepare_database
 from inventory_local.http import create_app
 from inventory_local.paths import LocalPaths
-from inventory_local.settings import initialize_settings
+from inventory_local.storage import prepare_storage
 
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -17,14 +18,15 @@ ORIGIN = f"http://127.0.0.1:{PORT}"
 WRITE_HEADERS = {"origin": ORIGIN, "x-inventory-local": "1"}
 
 
-def local_app(root: Path):
+def local_app(root: Path, database: Path | None = None):
     """Create the Local API for a prepared database under ``root``, as the process start does."""
-    paths = LocalPaths.for_root(root)
-    initialize_settings(paths.config_directory / "settings.json")
-    paths.create_directories()
+    base = LocalPaths.for_root(root, database)
+    paths = prepare_storage(base, lambda error: logging.getLogger("inventory_local").error(
+        "Storage relocation could not be completed", exc_info=error,
+    ))
     cleanup_backup_workspaces(paths)
-    prepare_database(root / "data" / "inventory.db", MIGRATIONS)
-    return create_app(PORT, "existing", None, root, MIGRATIONS)
+    prepare_database(paths.database, MIGRATIONS)
+    return create_app(PORT, "existing", None, paths, base, MIGRATIONS)
 
 
 def run_app(application, sent: list[dict]) -> None:

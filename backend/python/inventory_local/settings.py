@@ -9,13 +9,15 @@ import os
 import stat
 import threading
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from inventory_domain import json_values
 from inventory_domain.errors import DomainError
 from inventory_domain.json_values import MAX_SAFE_INTEGER
 from inventory_domain.settings import (
-    BackupPolicy, SettingsDocument, default_backup_policy, parse_backup_policy_update, parse_settings_document,
+    BackupPolicy, SettingsDocument, default_backup_policy, default_preferences, parse_backup_policy_update,
+    parse_preferences_update, parse_settings_document,
 )
 
 from .exchange import create_private, finish
@@ -89,6 +91,19 @@ class Settings:
             temporary.unlink(missing_ok=True)
 
     @staticmethod
+    def _response(document: SettingsDocument) -> dict:
+        return {
+            "version": document["version"], "revision": document["revision"],
+            "preferences": {**default_preferences(), **document["preferences"]},
+        }
+
+    @staticmethod
+    def _stale() -> DomainError:
+        return DomainError(
+            "application_settings_conflict", "The application settings have changed. Reload them before saving again."
+        )
+
+    @staticmethod
     def _next_revision(document: SettingsDocument) -> int:
         if document["revision"] >= MAX_SAFE_INTEGER:
             raise DomainError("application_settings_conflict", "The settings revision is exhausted.")
@@ -131,3 +146,63 @@ class Settings:
             document: SettingsDocument = {**current, "revision": self._next_revision(current), "backups": data["policy"]}
             self._write(document)
             return {"revision": document["revision"], "policy": data["policy"]}
+
+    def read_preferences(self) -> dict:
+        """Return ``{version, revision, preferences}`` with defaults, without storage locations.
+
+        Raises:
+            DomainError: ``application_settings_unavailable``.
+        """
+        return self._response(self.read())
+
+    def update_preferences(self, body: object) -> dict:
+        """Merge changed preferences at the expected revision, keeping storage and backup settings.
+
+        Raises:
+            InputError: Invalid input.
+            DomainError: ``application_settings_conflict`` or ``application_settings_unavailable``.
+            OSError: The document cannot be written.
+        """
+        data = parse_preferences_update(body)
+        with self._lock:
+            current = self._read()
+            if current["revision"] != data["expected_revision"]:
+                raise self._stale()
+            document: SettingsDocument = {
+                **current, "revision": self._next_revision(current),
+                "preferences": {**current["preferences"], **data["preferences"]},
+            }
+            self._write(document)
+            return self._response(document)
+
+    def read_storage_state(self) -> dict:
+        """Return ``{revision, storage}``; no stored locations is an empty object.
+
+        Raises:
+            DomainError: ``application_settings_unavailable``.
+        """
+        document = self.read()
+        return {"revision": document["revision"], "storage": document.get("storage", {})}
+
+    def update_storage(self, revision: int, operation: Callable[[dict], dict]) -> dict:
+        """Replace the storage locations at ``revision`` with the result of ``operation``.
+
+        The operation runs under the document lock, so it is serialized with other settings writes.
+
+        Returns:
+            ``{revision, storage}`` after the write.
+
+        Raises:
+            DomainError: ``application_settings_conflict``, ``application_settings_unavailable``
+                or any error of ``operation``.
+            InvalidDocument: The new storage locations are invalid.
+            OSError: The document cannot be written.
+        """
+        with self._lock:
+            current = self._read()
+            if current["revision"] != revision:
+                raise self._stale()
+            storage = operation(dict(current.get("storage", {})))
+            document = parse_settings_document({**current, "revision": self._next_revision(current), "storage": storage})
+            self._write(document)
+            return {"revision": document["revision"], "storage": storage}

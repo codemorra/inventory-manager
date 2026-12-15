@@ -1,36 +1,31 @@
-"""Application settings (read-only) and saved table views."""
+"""Application settings and saved table views."""
 
-import json
-from pathlib import Path
+import asyncio
 
-from fastapi import Request, Response
+from fastapi import Request
 
 from inventory_domain.views import list_views, parse_view_update, read_view, update_view
 
 from ..contract import ApiRouter, read_json
+from ..settings import Settings
 from ..sqlite import SqliteStore
 from .responses import view_response
 from .transactions import in_transaction
 
 
-def preference_routes(root: Path, store: SqliteStore) -> ApiRouter:
+def preference_routes(settings: Settings, store: SqliteStore) -> ApiRouter:
     router = ApiRouter()
 
+    # ``Cache-Control: no-store`` for these paths is added by the app middleware, also on errors.
     @router.get("/application-settings")
-    def settings(response: Response) -> dict:
-        path = root / "config" / "settings.json"
-        document = json.loads(path.read_bytes()) if path.exists() else {}
-        response.headers["Cache-Control"] = "no-store"
-        return {
-            "version": 1,
-            "revision": document.get("revision", 0),
-            "preferences": {
-                "language": "system", "theme": "system", "accent": "turquoise",
-                "attachmentWarnings": "show", **document.get("preferences", {}),
-            },
-        }
+    async def read_settings() -> dict:
+        return await asyncio.to_thread(settings.read_preferences)
 
-    # ``Cache-Control: no-store`` for views is added by the app middleware, also on errors.
+    @router.patch("/application-settings")
+    async def update_settings(request: Request) -> dict:
+        body = await read_json(request)
+        return await asyncio.to_thread(settings.update_preferences, body)
+
     @router.get("/inventory-view-preferences")
     def all_views() -> list[dict]:
         with store.transaction() as tx:

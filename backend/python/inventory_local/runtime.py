@@ -22,10 +22,12 @@ from .database import Migration, connect, prepare_database
 from .exports import Exports
 from .imports import Imports
 from .paths import LocalPaths
+from .relocation import StorageLocations
 from .restores import (
     CheckedRestore, Restores, assert_restore_idle, commit_restore, publish_restore, read_restore_receipt,
     recover_restore, stage_restore,
 )
+from .storage import prepare_storage
 from .table_imports import TableImports
 
 REQUEST_KEY = "inventory.request"
@@ -96,17 +98,19 @@ class Runtime:
             self._changed = asyncio.Event()
             await self._changed.wait()
 
-    async def exclusive[T](self, request: Scope, operation: Callable[[], Awaitable[T]]) -> T:
+    async def exclusive[T](
+        self, request: Scope, operation: Callable[[], Awaitable[T]], conflict: DomainError | None = None,
+    ) -> T:
         """Run ``operation`` after the barrier has drained; new requests wait meanwhile.
 
         The operation continues if the requesting client disconnects.
 
         Raises:
-            DomainError: ``backup_conflict`` while another storage operation runs or
-                after storage became unavailable.
+            DomainError: ``conflict``, by default ``backup_conflict``, while another storage
+                operation runs or after storage became unavailable.
         """
         if self._paused is not None or self.unavailable:
-            raise DomainError("backup_conflict", "Another storage operation is in progress.")
+            raise conflict or DomainError("backup_conflict", "Another storage operation is in progress.")
         self.release(request.get(REQUEST_KEY))
         return await asyncio.shield(self._start(operation))
 
@@ -168,12 +172,19 @@ class RequestBarrier:
 
 
 class StorageOperations:
-    """Manual backups and confirmed restores of one data root."""
+    """Manual backups, confirmed restores and live storage relocations of one data root."""
 
     def __init__(
         self, runtime: Runtime, paths: LocalPaths, migrations: tuple[Migration, ...], restores: Restores,
-        exports: Exports, imports: Imports, tables: TableImports,
+        exports: Exports, imports: Imports, tables: TableImports, *, base: LocalPaths, locations: StorageLocations,
+        cleanup: Callable[[], None], switch: Callable[[LocalPaths], None],
     ):
+        """
+        Args:
+            base: The configured locations without stored directories, for relocations.
+            cleanup: The managed file cleanup pass that runs before data is moved.
+            switch: Points the runtime's services at newly prepared locations.
+        """
         self.runtime = runtime
         self.paths = paths
         self.migrations = migrations
@@ -181,6 +192,10 @@ class StorageOperations:
         self.exports = exports
         self.imports = imports
         self.tables = tables
+        self.base = base
+        self.locations = locations
+        self.cleanup = cleanup
+        self.switch = switch
 
     async def backup(self, request: Scope) -> CreatedBackup:
         """Publish a verified manual backup while writes and background work are held.
@@ -291,3 +306,55 @@ class StorageOperations:
                         logger.exception("Restore staging cleanup will be retried")
 
         return await self.runtime.exclusive(request, operation)
+
+    @staticmethod
+    def _log_relocation(error: Exception) -> None:
+        logger.error("Storage relocation could not be completed", exc_info=error)
+
+    def _reopen(self, on_failure: Callable[[Exception], None]) -> None:
+        """Prepare the stored locations, including a journaled move, and open their database."""
+        active = prepare_storage(self.base, on_failure)
+        prepare_database(active.database, self.migrations)
+        self.switch(active)
+
+    async def relocate(self, body: object, request: Scope) -> dict:
+        """Journal a move and carry it out while requests and background work are held.
+
+        Like Express, a failed move is rolled back and reported through ``moveFailed``.
+
+        Raises:
+            InputError: Invalid input.
+            DomainError: ``storage_location_conflict`` while storage is being changed, a restore
+                is pending or the move conflicts, ``storage_location_invalid`` for unusable
+                destinations, and settings errors.
+        """
+
+        async def operation() -> dict:
+            released = False
+            try:
+                await asyncio.to_thread(assert_restore_idle, self.paths)
+                plan = await asyncio.to_thread(self.locations.schedule, body)
+                if not plan["pending"]:
+                    return plan
+                await asyncio.to_thread(self.cleanup)
+                await self.runtime.idle()
+                # Connections are opened per transaction, so none stays on the moved files.
+                released = True
+                await asyncio.to_thread(self._reopen, self._log_relocation)
+                return await asyncio.to_thread(self.locations.read)
+            except BaseException:
+                if released:
+                    try:
+                        await asyncio.to_thread(self._reopen, self._log_recovery)
+                    except Exception:
+                        self.runtime.unavailable = True
+                        logger.exception("Storage could not be reopened")
+                raise
+
+        return await self.runtime.exclusive(request, operation, DomainError(
+            "storage_location_conflict", "Storage is currently being changed.",
+        ))
+
+    @staticmethod
+    def _log_recovery(error: Exception) -> None:
+        logger.error("Storage recovery requires attention", exc_info=error)

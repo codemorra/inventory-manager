@@ -1,8 +1,7 @@
 # Python Local qualification
 
 The Local profile is a separate compatibility build. Pass a disposable copy
-of a data root with the default layout (`data/inventory.db` and
-`data/attachments/`) or use an empty root. The root lock is shared with the
+of an application root or use an empty root. The root lock is shared with the
 TypeScript backend. The regular application entry points continue to use
 TypeScript.
 
@@ -26,14 +25,27 @@ Same-origin browser writes require the exact loopback origin and the
 `--api-token-file` pointing to a private file containing a random URL-safe
 token (at least 32 characters) and send it as a bearer token without an Origin.
 
+The TypeScript environment variables apply with the same rules; a
+command-line option wins over its variable:
+
+| Option           | Variable                 | Meaning                                                                |
+| ---------------- | ------------------------ | ---------------------------------------------------------------------- |
+| `--data-root`    | `INVENTORY_DATA_DIR`     | Application root; one of both is required (no repository default)      |
+| —                | `INVENTORY_DB_PATH`      | Fixed SQLite file; the data directory then cannot be moved             |
+| `--frontend-dir` | `INVENTORY_FRONTEND_DIR` | Built frontend to serve                                                |
+| `--port`         | `INVENTORY_PORT`         | Listening port; without both a free port is selected                   |
+| —                | `INVENTORY_HOST`         | Only `127.0.0.1` is accepted                                           |
+| —                | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                      |
+| `--temp-dir`     | —                        | Temporary working directory, as the desktop passes it (default `temp`) |
+
 ## Code layout
 
-| Package                                              | Responsibility                                                                                                                      |
-| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state. |
-| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                |
-| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                    |
-| `inventory_local` (other modules)                    | Root lock, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings and process control.           |
+| Package                                              | Responsibility                                                                                                                                               |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                          |
+| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                         |
+| `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                             |
+| `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation and process control. |
 
 The API follows the TypeScript backend: JSON written like `JSON.stringify`
 (for example `1.0` becomes `1`), `express.json` body rules with a 1 MiB limit,
@@ -45,7 +57,7 @@ backend.
 
 ## API coverage
 
-66 of the 71 operations in `backend/src/openapi.json` are served:
+70 of the 71 operations in `backend/src/openapi.json` are served:
 
 | Area               | Operations                                                                                                                                                                          |
 | ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -58,15 +70,15 @@ backend.
 | Exchange           | `POST …/exports`; `GET …/exports/{export_id}/download`; `DELETE …/exports/{export_id}`; `POST /inventory-imports`; `GET`, `DELETE /inventory-imports/{import_id}`; `POST …/confirm` |
 | Table imports      | `POST /inventory-table-imports`; `GET`, `DELETE …/{import_id}`; `GET …/rows`; `POST …/validate`; `POST …/confirm`                                                                   |
 | Templates          | `GET`, `POST /inventory-templates`; `GET`, `PATCH`, `DELETE /inventory-templates/{template_id}`; `POST …/inventories`                                                               |
-| Preferences        | `GET /application-settings` (read-only); `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                                                                         |
+| Preferences        | `GET`, `PATCH /application-settings`; `GET /inventory-view-preferences`; `GET`, `PUT …/view-preferences`                                                                            |
 | Backups            | `GET`, `POST /backups`; `GET`, `HEAD /backups/{filename}/download`; `DELETE /backups/{filename}`; `POST /backup-restores`; `GET`, `DELETE /backup-restores/{id}`; `POST …/confirm`  |
 | Automatic backups  | `GET`, `PUT /backups/schedule`                                                                                                                                                      |
+| Storage locations  | `GET`, `PUT`, `DELETE /storage-locations`                                                                                                                                           |
 
-The remaining 5 operations follow with the storage and recovery port:
-storage locations, `PATCH /application-settings` and `GET /application-update`. Until then the backend answers them like
-unknown routes. Cross-origin access (CORS), which the TypeScript backend
-grants to the development frontend, is intentionally not granted by the Local
-protection.
+The remaining operation, `GET /application-update`, follows with the
+diagnostics port; until then the backend answers it like an unknown route.
+Cross-origin access (CORS), which the TypeScript backend grants to the
+development frontend, is intentionally not granted by the Local protection.
 
 ## Ported configuration API
 
@@ -165,6 +177,30 @@ oldest automatic backups that the ledger still matches; archives that are
 being downloaded, replaced or unreadable are kept and retried. A damaged
 ledger is preserved and the schedule answers `503`.
 
+## Settings and storage locations
+
+`config/settings.json` holds the appearance preferences, the backup policy
+and the storage locations. Every change is checked against the document
+revision and written atomically in the TypeScript format; a damaged or
+unsupported document is never replaced, its routes answer `503`, and the
+backend does not start with it.
+
+Data and backups can move to other directories. Destinations must be empty,
+separate from each other and from the configuration, log and temporary
+directories, also through links. `PUT /storage-locations` records the move
+in the settings and carries it out at once while requests and background
+work are held: each directory is copied into a marked staging directory,
+compared by digest with its source and renamed into place, and the source
+is kept under a private name until the settings switch to the new
+locations. Any failure before that switch restores the previous directories
+and reports `moveFailed`; afterwards the old copies are removed, also at a
+later start if that fails. A move recorded or interrupted by either backend
+is completed or rolled back at the next start before SQLite is opened.
+With `INVENTORY_DB_PATH` only the backups can move. `DELETE
+/storage-locations` discards a recorded move that has not been activated.
+The command-line restore and example operations need a fresh root with the
+default locations.
+
 ## Rows and cell values
 
 Rows can be listed, created, read, replaced and deleted (with the expected row
@@ -213,7 +249,8 @@ restored through the command line, without the HTTP restore and CORS parts.
 Backups and restores are compared separately, including restores of each
 backend's backups by the other and recovery of a restore the other backend
 interrupted, as are backup schedules, including each backend continuing the
-other's settings and ledger.
+other's settings and ledger, settings and live storage moves, and the
+completion of a storage move the other backend interrupted.
 
 ## Browser check
 

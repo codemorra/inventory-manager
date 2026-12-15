@@ -19,15 +19,16 @@ from inventory_domain.errors import DomainError
 
 from .attachments import ManagedOriginals
 from .backups import cleanup_backup_workspaces
+from .configuration import load_configuration
 from .database import Migration, hold_storage_lock, load_migrations, prepare_database
 from .example import prepare_example
 from .exchange import inspect_archive
 from .exports import write_inventory_archive
 from .http import create_app
 from .paths import LocalPaths
-from .restores import recover_restore, restore_fresh
-from .settings import initialize_settings
+from .restores import restore_fresh
 from .sqlite import SqliteStore
+from .storage import prepare_storage
 
 logger = logging.getLogger("inventory_local")
 
@@ -64,26 +65,16 @@ def watch_parent(descriptor: int, pipe_closed: Event) -> None:
         pipe_closed.set()
 
 
-def validate_storage(root: Path) -> None:
-    """Reject custom storage locations in the qualification backend."""
-    config_directory = root / "config"
-    for path in (root / "data", root / "data" / "inventory.db"):
-        if path.is_symlink() or path.is_junction():
-            raise ValueError("The copied data root must use regular local paths.")
-    settings = config_directory / "settings.json"
-    if settings.exists():
-        document = json.loads(settings.read_bytes())
-        if not isinstance(document, dict) or document.get("storage"):
-            raise ValueError("Use a copied data root with the default storage locations.")
-
-
 def main() -> int:
     """Validate the copied database and serve it on IPv4 loopback until shutdown."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", type=Path)
-    parser.add_argument("--port", type=int, default=0, help="Loopback port (0 selects a free port)")
+    parser.add_argument("--data-root", type=Path, help="Application root (default: INVENTORY_DATA_DIR)")
+    parser.add_argument("--port", type=int, help="Loopback port (default: INVENTORY_PORT, else a free port)")
     parser.add_argument("--api-token-file", type=Path, help="File containing a random API token")
-    parser.add_argument("--frontend-dir", type=Path, help="Directory containing the built qualification UI")
+    parser.add_argument(
+        "--frontend-dir", type=Path, help="Directory containing the built qualification UI (default: INVENTORY_FRONTEND_DIR)"
+    )
+    parser.add_argument("--temp-dir", type=Path, help="Temporary working directory (default: <root>/temp)")
     parser.add_argument("--desktop-control", action="store_true", help=argparse.SUPPRESS)
     exchange = parser.add_mutually_exclusive_group()
     exchange.add_argument("--restore-backup", type=Path, metavar="ARCHIVE")
@@ -91,19 +82,23 @@ def main() -> int:
     exchange.add_argument("--export-archive", nargs=2, metavar=("INVENTORY_ID", "OUTPUT"))
     exchange.add_argument("--prepare-example", action="store_true", help="Restore the bundled qualification example")
     args = parser.parse_args()
-    if not 0 <= args.port <= 65535:
+    if args.port is not None and not 0 <= args.port <= 65535:
         parser.error("--port must be between 0 and 65535")
-    if args.data_root is None and args.inspect_archive is None:
-        parser.error("--data-root is required for this operation")
+    if args.data_root is None and "INVENTORY_DATA_DIR" not in os.environ and args.inspect_archive is None:
+        parser.error("--data-root or INVENTORY_DATA_DIR is required for this operation")
 
     try:
         if args.inspect_archive is not None:
             print(json_values.dumps(inspect_archive(args.inspect_archive)))
             return 0
+        configuration = load_configuration(args, os.environ)
+        logger.setLevel(configuration.log_level)
         token = args.api_token_file.read_text(encoding="ascii").strip() if args.api_token_file else None
         if token is not None and not re.fullmatch(r"[a-zA-Z0-9_-]{32,}", token):
             raise ValueError("The API token must have at least 32 URL-safe characters.")
-        root = args.data_root.resolve()
+        root = configuration.root
+        if root is None:
+            raise ValueError("--data-root or INVENTORY_DATA_DIR is required for this operation.")
         config_directory = root / "config"
         if config_directory.is_symlink() or config_directory.is_junction():
             raise ValueError("The copied data root must use a regular config directory.")
@@ -111,43 +106,45 @@ def main() -> int:
         bundle = Path(__file__).resolve().parent
         frozen = getattr(sys, "frozen", False)
         migrations = load_migrations((bundle if frozen else source_root) / "drizzle")
-        frontend = args.frontend_dir or (bundle / "frontend" if frozen else None)
+        frontend = configuration.frontend or (bundle / "frontend" if frozen else None)
         parent_closed = Event() if args.desktop_control else None
         if parent_closed is not None:
             Thread(target=watch_parent, args=(sys.stdin.fileno(), parent_closed), daemon=True).start()
         with hold_storage_lock(root):
-            validate_storage(root)
-            paths = LocalPaths.for_root(root)
-            # An interrupted restore of either backend is rolled back or completed first.
-            recover_restore(paths, lambda error: logger.error("Restore cleanup will be retried", exc_info=error))
-            database = paths.database
-            if args.prepare_example:
-                example_dir = (
-                    bundle / "example" if frozen
-                    else source_root / "test" / "fixtures" / "compatibility-1.1.0"
-                )
-                prepare_example(example_dir / "backup.zip", root, migrations)
-                print(json.dumps({"data_root": str(root), "example": "Synthetic equipment"}))
-                return 0
-            if args.restore_backup is not None:
-                if database.parent.exists():
+            base = LocalPaths.for_root(root, configuration.database, configuration.temp)
+
+            def report(error: Exception) -> None:
+                logger.error("Storage relocation could not be completed", exc_info=error)
+
+            if args.prepare_example or args.restore_backup is not None or args.export_archive is not None:
+                paths = prepare_storage(base, report, create=False)
+                if args.export_archive is not None:
+                    if not paths.database.is_file():
+                        raise ValueError("The data root has no inventory database.")
+                    inventory_id, output = args.export_archive
+                    store = SqliteStore(paths.database)
+                    originals = ManagedOriginals(paths.attachments, store)
+                    snapshot = write_inventory_archive(store, originals, inventory_id, Path(output))
+                    print(json_values.dumps(snapshot.manifest))
+                    return 0
+                if paths != LocalPaths.for_root(root, temp=configuration.temp):
+                    raise ValueError("Use the default storage locations of a fresh root for this operation.")
+                if args.prepare_example:
+                    example_dir = (
+                        bundle / "example" if frozen
+                        else source_root / "test" / "fixtures" / "compatibility-1.1.0"
+                    )
+                    prepare_example(example_dir / "backup.zip", root, migrations)
+                    print(json.dumps({"data_root": str(root), "example": "Synthetic equipment"}))
+                    return 0
+                if paths.data.exists():
                     raise ValueError("Choose a fresh copied root for backup restore.")
-                print(json_values.dumps(restore_fresh(args.restore_backup, root / "data", migrations)))
+                print(json_values.dumps(restore_fresh(args.restore_backup, paths.data, migrations)))
                 return 0
-            if args.export_archive is not None:
-                if not database.is_file():
-                    raise ValueError("The data root has no inventory database.")
-                inventory_id, output = args.export_archive
-                store = SqliteStore(database)
-                originals = ManagedOriginals(root / "data" / "attachments", store)
-                snapshot = write_inventory_archive(store, originals, inventory_id, Path(output))
-                print(json_values.dumps(snapshot.manifest))
-                return 0
-            initialize_settings(paths.config_directory / "settings.json")
-            paths.create_directories()
+            paths = prepare_storage(base, report)
             cleanup_backup_workspaces(paths)
-            state = prepare_database(database, migrations)
-            serve(root, args.port, state, token, migrations, frontend, parent_closed)
+            state = prepare_database(paths.database, migrations)
+            serve(paths, base, configuration.port, state, token, migrations, frontend, parent_closed)
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError) as error:
         print(f"Local backend startup failed: {error}", file=sys.stderr)
         if args.desktop_control:
@@ -161,15 +158,15 @@ def main() -> int:
 
 
 def serve(
-    root: Path, requested_port: int, state: str, api_token: str | None, migrations: tuple[Migration, ...],
-    frontend: Path | None, parent_closed: Event | None,
+    paths: LocalPaths, base: LocalPaths, requested_port: int, state: str, api_token: str | None,
+    migrations: tuple[Migration, ...], frontend: Path | None, parent_closed: Event | None,
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", requested_port))
         port = listener.getsockname()[1]
         config = uvicorn.Config(
-            create_app(port, state, api_token, root, migrations, frontend),
+            create_app(port, state, api_token, paths, base, migrations, frontend),
             host="127.0.0.1",
             port=port,
             proxy_headers=False,

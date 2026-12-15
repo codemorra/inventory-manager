@@ -242,9 +242,7 @@ class RecoveryTest(unittest.TestCase):
         self.root = Path(self.enterContext(TemporaryDirectory()))
 
     def storage(self, name: str, database: Path | None = None) -> LocalPaths:
-        default = LocalPaths.for_root(self.root / name)
-        paths = LocalPaths(default.config_directory, database or default.database, default.attachments,
-                           default.backups, default.temp)
+        paths = LocalPaths.for_root(self.root / name, database)
         paths.config_directory.mkdir(parents=True)
         paths.attachments.mkdir(parents=True)
         cleanup_backup_workspaces(paths)
