@@ -1,6 +1,6 @@
 """Helpers shared by the repositories."""
 
-from sqlalchemy import Column, Connection, update
+from sqlalchemy import Column, Connection, Table, func, select, update
 from sqlalchemy.sql.elements import ColumnElement
 
 from ..schema import inventories
@@ -24,3 +24,14 @@ def advance_configuration(connection: Connection, account_id: str, inventory_id:
             update(inventories).where(inventories.c.account_id == account_id, inventories.c.id == inventory_id)
             .values(configuration_revision=inventories.c.configuration_revision + times, updated_at=updated_at)
         )
+
+
+def next_ordinal(connection: Connection, table: Table, account_id: str) -> int:
+    """Return the next insertion ordinal of the account in ``table``.
+
+    Local reads the insertion order of cells and files from ``rowid``. Writers of one account are serialized
+    by its lock, so ``MAX + 1`` is unique; a unique key on ``(account_id, ordinal)`` guards it.
+    """
+    return connection.execute(
+        select(func.coalesce(func.max(table.c.ordinal), 0) + 1).where(table.c.account_id == account_id)
+    ).scalar_one()
