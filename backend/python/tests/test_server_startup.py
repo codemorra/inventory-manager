@@ -132,8 +132,8 @@ class ApplicationTest(unittest.TestCase):
         self.assertEqual(headers["cache-control"], "no-store")
         return status, json.loads(body)
 
-    def test_only_health_routes_exist_in_both_profiles(self) -> None:
-        for profile in ("sync", "full"):
+    def test_only_health_routes_exist(self) -> None:
+        for profile in ("sync",):
             with self.subTest(profile=profile):
                 app = create_app(profile, ())
                 self.assertEqual(sorted(route.path for route in app.routes), ["/health/live", "/health/ready"])
@@ -146,9 +146,9 @@ class ApplicationTest(unittest.TestCase):
 
     def test_readiness_names_each_failing_condition(self) -> None:
         # A new SQLite file has no schema yet; the database itself answers.
-        status, body = self.ready("full")
+        status, body = self.ready("sync")
         self.assertEqual(status, 503)
-        self.assertEqual(body["profile"], "full")
+        self.assertEqual(body["profile"], "sync")
         self.assertEqual(body["checks"], {"database": "ok", "schema": "missing", "storage": "ok", "recovery": "ok"})
         everything_else = tuple(check for check in readiness_checks(self.paths, self.engine) if check.name != "schema")
         schema_ok = (*everything_else, Check("schema", lambda: "ok"))
@@ -210,8 +210,8 @@ class ProcessTest(unittest.TestCase):
             cwd=PYTHON, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=environment or None,
         )
 
-    def test_profiles_start_serve_health_and_exclude_a_second_server(self) -> None:
-        for profile in ("sync", "full"):
+    def test_the_server_starts_serves_health_and_excludes_a_second_server(self) -> None:
+        for profile in ("sync",):
             with self.subTest(profile=profile), TemporaryDirectory() as directory, self.start(profile, Path(directory)) as process:
                 try:
                     with ThreadPoolExecutor(max_workers=1) as threads:
@@ -297,7 +297,7 @@ class ProcessTest(unittest.TestCase):
     def test_invalid_configuration_stops_without_leaking_the_url(self) -> None:
         with TemporaryDirectory() as directory:
             result = subprocess.run(
-                [sys.executable, "-m", "inventory_server.full", "--data-root", directory],
+                [sys.executable, "-m", "inventory_server.sync", "--data-root", directory],
                 cwd=PYTHON, capture_output=True, text=True, timeout=15,
                 env={"INVENTORY_DATABASE_URL": f"mysql://u:{PASSWORD}@h/db", "PATH": "/usr/bin"},
             )

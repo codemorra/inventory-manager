@@ -3,7 +3,7 @@
 Contract version **1** (draft until 1.2.0 is released).
 
 This document is the normative, language-neutral contract between inventory
-sync servers (profiles Sync and Full) and their devices (the Local profile and
+sync servers (profile Sync) and their devices (the Local profile and
 later clients). It defines what is synchronized, how content is encoded and
 compared, and which identities exist. Transport, storage schema and
 credentials are not part of it. The key words MUST, MUST NOT, SHOULD and MAY

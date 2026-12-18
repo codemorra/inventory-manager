@@ -63,7 +63,7 @@ command-line option wins over its variable:
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                                               |
 | `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge, open cases and protocol decisions. Checked against `contracts/sync/vectors/`. |
-| `inventory_server`                                   | Sync and Full server profiles: configuration, root checks and lock, structured logs, liveness and readiness.                                                                                      |
+| `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness.                                                                                                        |
 | `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                                              |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
 | `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
@@ -76,11 +76,10 @@ lists. Name comparisons fold case with CPython's Unicode 16.0 database; letters
 added in later Unicode versions can compare differently from the TypeScript
 backend.
 
-## Server profiles
+## Sync server
 
-`inventory_server` holds the Sync and Full profiles in separate entry points
-(`python -m inventory_server.sync`, `python -m inventory_server.full`); the profile is
-runtime configuration only. Dependencies are the optional extra `server`
+`inventory_server` holds the Sync server (`python -m inventory_server.sync`); it has no web
+interface and is operated by its command line. Dependencies are the optional extra `server`
 (`uv run --locked --extra server python -m inventory_server.sync --data-root /srv/inventory`).
 A server root is separate from a Local root: startup refuses a root with Local markers before it
 changes anything, and a second server on the same root is refused by its exclusive lock

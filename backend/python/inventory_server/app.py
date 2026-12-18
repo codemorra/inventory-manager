@@ -1,4 +1,4 @@
-"""HTTP application of the Sync and Full profiles.
+"""HTTP application of the Sync server.
 
 Until authentication exists (branch 07) the application registers liveness and readiness only; every
 other path answers 404 like an unknown route. Local system routes never exist here.
@@ -11,11 +11,11 @@ from fastapi.responses import JSONResponse
 
 from .health import Check, OK, run_checks
 
-Profile = Literal["sync", "full"]
+Profile = Literal["sync"]
 
 
 def create_app(profile: Profile, checks: tuple[Check, ...]) -> FastAPI:
-    """Create the application for ``profile``; both profiles share the same routes in this stage."""
+    """Create the application for ``profile``."""
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.get("/health/live")
