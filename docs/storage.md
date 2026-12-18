@@ -12,13 +12,15 @@
 The default layout below that root is:
 
 ```text
-config/settings.json     # Preferences, storage locations and backup policy
-config/window-state.json # Desktop window position and size
-data/inventory.db        # Inventories, items, templates and table views
-data/attachments/        # Managed file copies
-backups/                 # Data backup archives
-logs/                    # Application and desktop logs
-temp/                    # Temporary working files in repository and Docker runs
+config/settings.json          # Preferences, storage locations and backup policy
+config/window-state.json      # Desktop window position and size
+config/device-credential.bin  # Desktop only: server device credential, encrypted by the operating system
+config/device-credential.json # Desktop only, without a system keychain: the same, owner-only but unencrypted
+data/inventory.db             # Inventories, items, templates and table views
+data/attachments/             # Managed file copies
+backups/                      # Data backup archives
+logs/                         # Application and desktop logs
+temp/                         # Temporary working files in repository and Docker runs
 ```
 
 Desktop builds use an application-specific directory in the operating system's temporary storage instead of `<root>/temp/`. Completed or cancelled work is cleaned up; abandoned files are reconciled on a later startup.

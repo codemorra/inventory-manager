@@ -16,12 +16,14 @@ from .automatic import AutomaticBackups
 from .backups import BackupCatalog, create_backup
 from .contract import ApiResponse, ApiRouter, error_response, install_error_handlers
 from .database import Migration
+from .device_credentials import CredentialStore
 from .exports import Exports
 from .imports import Imports
 from .paths import LocalPaths
 from .relocation import StorageLocations
 from .restores import Restores
 from .routes import local_routes
+from .routes.device_credentials import device_credential_routes
 from .runtime import RequestBarrier, Runtime, StorageOperations
 from .settings import Settings
 from .sqlite import SqliteStore
@@ -46,7 +48,8 @@ OPERATIONAL_PATHS = re.compile(r"/(?:health|docs|redoc|openapi\.json)/?")
 def create_app(
     port: int, api_token: str | None, paths: LocalPaths, base: LocalPaths,
     migrations: tuple[Migration, ...], frontend: Path | None = None, updates: UpdateChecker | None = None,
-    docs: Path | None = None, public_port: int | None = None,
+    docs: Path | None = None, public_port: int | None = None, credentials: CredentialStore | None = None,
+    server_ca_file: Path | None = None,
 ) -> FastAPI:
     """Create the Local API for an already-bound loopback port and validated database.
 
@@ -62,6 +65,8 @@ def create_app(
         docs: The directory with ``openapi.json`` and ``docs-assets``.
         public_port: The host port a container publishes. Host and Origin may then also name
             ``localhost`` or ``127.0.0.1`` with that port; without it only ``127.0.0.1`` and ``port`` are valid.
+        credentials: Where the device credential for a server is kept; by default in memory only.
+        server_ca_file: An own CA certificate trusted, besides the system, for server connections.
 
     Raises:
         OSError, ValueError: The application version, API documentation or frontend is unavailable.
@@ -178,6 +183,7 @@ def create_app(
         store, originals, exports, imports, tables, catalog, restores, operations, automatic, settings, locations,
         updates,
     )
+    api.include_router(device_credential_routes(credentials or CredentialStore(), server_ca_file))
 
     def operational_routes(assets: Path | None) -> ApiRouter:
         router = ApiRouter()

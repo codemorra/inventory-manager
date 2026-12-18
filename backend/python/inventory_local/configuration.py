@@ -3,12 +3,14 @@
 Port of ``config.ts``: ``INVENTORY_DATA_DIR``, ``INVENTORY_DB_PATH``,
 ``INVENTORY_FRONTEND_DIR``, ``INVENTORY_HOST``, ``INVENTORY_PORT`` and
 ``INVENTORY_LOG_LEVEL`` are read with the same rules; a command-line option
-wins over its variable. The Local backend binds to IPv4 loopback; a container may set
+wins over its variable. ``INVENTORY_DEVICE_CREDENTIAL_FILE`` and ``INVENTORY_SERVER_CA_FILE``
+name the device credential file and an own CA for server connections; they hold paths, never secrets. The Local backend binds to IPv4 loopback; a container may set
 ``INVENTORY_HOST=0.0.0.0`` and names the port its host publishes in ``INVENTORY_PUBLIC_PORT``.
 """
 
 import argparse
 import os
+import ssl
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +34,8 @@ class Configuration:
     log_level: str
     host: str = HOST
     public_port: int | None = None
+    device_credential_file: Path | None = None
+    server_ca_file: Path | None = None
 
 
 def _present(environment: Mapping[str, str], name: str) -> str | None:
@@ -52,10 +56,12 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
     """Combine options and environment variables.
 
     Args:
-        args: Parsed ``data_root``, ``temp_dir``, ``frontend_dir`` and ``port``; ``None`` when absent.
+        args: Parsed ``data_root``, ``temp_dir``, ``frontend_dir``, ``port``, ``device_credential_file``
+            and ``server_ca_file``; ``None`` when absent.
 
     Raises:
-        ValueError: A variable is empty or invalid, or the host is neither ``127.0.0.1`` nor ``0.0.0.0``.
+        ValueError: A variable is empty or invalid, the server CA file is not a readable PEM file, or the
+            host is neither ``127.0.0.1`` nor ``0.0.0.0``.
     """
     data = _present(environment, "INVENTORY_DATA_DIR")
     database = _present(environment, "INVENTORY_DB_PATH")
@@ -69,6 +75,23 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
     if port is None and "INVENTORY_PORT" in environment:
         port = _port(environment, "INVENTORY_PORT")
     public_port = _port(environment, "INVENTORY_PUBLIC_PORT") if "INVENTORY_PUBLIC_PORT" in environment else None
+    files = {}
+    for option, variable in (
+        ("device_credential_file", "INVENTORY_DEVICE_CREDENTIAL_FILE"), ("server_ca_file", "INVENTORY_SERVER_CA_FILE"),
+    ):
+        value = getattr(args, option, None)
+        value = str(value) if value is not None else _present(environment, variable)
+        if value is not None and not os.path.isabs(value):
+            raise ValueError(f"{variable} must be an absolute path.")
+        files[option] = Path(value) if value is not None else None
+    if files["server_ca_file"] is not None:
+        # Checked at start, so a wrong path is not reported later as an unreachable server.
+        try:
+            ssl.create_default_context().load_verify_locations(cafile=str(files["server_ca_file"]))
+        except (OSError, ValueError):
+            raise ValueError(
+                f"The server CA file {files['server_ca_file']} is not a readable PEM certificate file."
+            ) from None
     log_level = environment.get("INVENTORY_LOG_LEVEL", "INFO").upper()
     if log_level not in LOG_LEVELS:
         raise ValueError(f"INVENTORY_LOG_LEVEL must be one of {', '.join(LOG_LEVELS)}.")
@@ -85,4 +108,5 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         log_level=log_level,
         host=host or HOST,
         public_port=public_port,
+        **files,
     )

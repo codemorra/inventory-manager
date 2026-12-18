@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from zipfile import BadZipFile
 
 import uvicorn
@@ -22,6 +22,7 @@ from .attachments import ManagedOriginals
 from .backups import cleanup_backup_workspaces
 from .configuration import load_configuration
 from .database import Migration, hold_storage_lock, load_migrations, prepare_database
+from .device_credentials import CredentialError, CredentialStore, DesktopStore, FileStore
 from .example import prepare_example
 from .exchange import inspect_archive
 from .exports import write_inventory_archive
@@ -34,6 +35,13 @@ from .storage import prepare_storage
 from .upgrade_backup import ensure_python_runtime
 
 logger = logging.getLogger("inventory_local")
+_control = Lock()
+
+
+def control_event(event: dict) -> None:
+    """Write one JSON line to standard output, the control stream the desktop host reads."""
+    with _control:
+        print(json.dumps(event), flush=True)
 
 
 class StartupFailed(RuntimeError):
@@ -68,7 +76,7 @@ class LocalServer(uvicorn.Server):
             # every other startup failure so stderr and the desktop control stream carry a message.
             raise StartupFailed("The application could not start; see the log for details.") from exit_request
         if self.started:
-            print(json.dumps({"event": "ready", "port": self.config.port, "database": self.database}), flush=True)
+            control_event({"event": "ready", "port": self.config.port, "database": self.database})
             logger.info("Application started")
 
     async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
@@ -89,11 +97,24 @@ class LocalServer(uvicorn.Server):
         ) or await super().on_tick(counter)
 
 
-def watch_parent(descriptor: int, pipe_closed: Event) -> None:
-    """Treat EOF on the private parent pipe as shutdown, including if the parent is killed."""
+def watch_parent(descriptor: int, pipe_closed: Event, receive: Callable[[dict], None] | None = None) -> None:
+    """Read the private parent pipe: JSON control lines for ``receive``, and EOF as shutdown.
+
+    EOF also arrives when the parent is killed. A line that is not a valid control message is
+    logged by its error class only, because it may hold a secret, and otherwise ignored.
+    """
     try:
-        while os.read(descriptor, 1):
-            pass
+        with os.fdopen(descriptor, "rb", closefd=False) as stream:
+            for line in stream:
+                if receive is None or not line.strip():
+                    continue
+                try:
+                    message = json.loads(line)
+                    if not isinstance(message, dict):
+                        raise CredentialError("A control message is an object.")
+                    receive(message)
+                except (ValueError, CredentialError) as error:
+                    logger.warning("Desktop control message ignored", extra={"error": type(error).__name__})
     finally:
         pipe_closed.set()
 
@@ -108,6 +129,14 @@ def main() -> int:
         "--frontend-dir", type=Path, help="Directory containing the built qualification UI (default: INVENTORY_FRONTEND_DIR)"
     )
     parser.add_argument("--temp-dir", type=Path, help="Temporary working directory (default: <root>/temp)")
+    parser.add_argument(
+        "--device-credential-file", type=Path,
+        help="Owner-only file holding the device credential for a server (default: INVENTORY_DEVICE_CREDENTIAL_FILE)",
+    )
+    parser.add_argument(
+        "--server-ca-file", type=Path,
+        help="Own CA certificate trusted besides the system for server connections (default: INVENTORY_SERVER_CA_FILE)",
+    )
     parser.add_argument("--desktop-control", action="store_true", help=argparse.SUPPRESS)
     exchange = parser.add_mutually_exclusive_group()
     exchange.add_argument("--restore-backup", type=Path, metavar="ARCHIVE")
@@ -150,9 +179,18 @@ def main() -> int:
         frozen = getattr(sys, "frozen", False)
         migrations = load_migrations((bundle if frozen else source_root) / "drizzle")
         frontend = configuration.frontend or (bundle / "frontend" if frozen else None)
+        credentials: CredentialStore | None = None
+        if serving:
+            if configuration.device_credential_file is not None:
+                credentials = FileStore(configuration.device_credential_file)
+            elif args.desktop_control:
+                credentials = DesktopStore(control_event)
+            else:
+                credentials = CredentialStore()
         parent_closed = Event() if args.desktop_control else None
         if parent_closed is not None:
-            Thread(target=watch_parent, args=(sys.stdin.fileno(), parent_closed), daemon=True).start()
+            receive = credentials.receive if isinstance(credentials, DesktopStore) else None
+            Thread(target=watch_parent, args=(sys.stdin.fileno(), parent_closed, receive), daemon=True).start()
         with hold_storage_lock(root):
             base = LocalPaths.for_root(root, configuration.database, configuration.temp)
 
@@ -187,7 +225,7 @@ def main() -> int:
             state = prepare_database(paths.database, migrations)
             serve(
                 paths, base, configuration.host, configuration.port, configuration.public_port, state, token,
-                migrations, frontend, parent_closed,
+                migrations, frontend, parent_closed, credentials, configuration.server_ca_file,
             )
     except (OSError, sqlite3.Error, ValueError, BadZipFile, DomainError, KeyError, StartupFailed) as error:
         if logged:
@@ -195,7 +233,7 @@ def main() -> int:
         print(f"Local backend startup failed: {error}", file=sys.stderr)
         if args.desktop_control:
             try:
-                print(json.dumps({"event": "failed", "message": str(error)}), flush=True)
+                control_event({"event": "failed", "message": str(error)})
             except BrokenPipeError:
                 # The parent has already closed the control pipe.
                 pass
@@ -210,6 +248,7 @@ def main() -> int:
 def serve(
     paths: LocalPaths, base: LocalPaths, host: str, requested_port: int, public_port: int | None, state: str,
     api_token: str | None, migrations: tuple[Migration, ...], frontend: Path | None, parent_closed: Event | None,
+    credentials: CredentialStore | None = None, server_ca_file: Path | None = None,
 ) -> None:
     """Run HTTP on the private IPv4 listener with forwarding headers disabled."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -220,7 +259,8 @@ def serve(
         listener.bind((host, requested_port))
         port = listener.getsockname()[1]
         app = create_app(
-            port, api_token, paths, base, migrations, frontend, public_port=public_port,
+            port, api_token, paths, base, migrations, frontend, public_port=public_port, credentials=credentials,
+            server_ca_file=server_ca_file,
         )
         config = uvicorn.Config(
             app,

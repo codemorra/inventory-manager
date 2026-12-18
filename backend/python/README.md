@@ -46,16 +46,18 @@ that port or with the listening port, and nothing else. Without it only
 The TypeScript environment variables apply with the same rules; a
 command-line option wins over its variable:
 
-| Option           | Variable                 | Meaning                                                                |
-| ---------------- | ------------------------ | ---------------------------------------------------------------------- |
-| `--data-root`    | `INVENTORY_DATA_DIR`     | Application root; one of both is required (no repository default)      |
-| —                | `INVENTORY_DB_PATH`      | Fixed SQLite file; the data directory then cannot be moved             |
-| `--frontend-dir` | `INVENTORY_FRONTEND_DIR` | Built frontend to serve                                                |
-| `--port`         | `INVENTORY_PORT`         | Listening port; without both a free port is selected                   |
-| —                | `INVENTORY_HOST`         | `127.0.0.1`, or `0.0.0.0` inside a container                           |
-| —                | `INVENTORY_PUBLIC_PORT`  | Host port a container publishes; Host and Origin may use it too        |
-| —                | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                      |
-| `--temp-dir`     | —                        | Temporary working directory, as the desktop passes it (default `temp`) |
+| Option                     | Variable                           | Meaning                                                                                                |
+| -------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `--data-root`              | `INVENTORY_DATA_DIR`               | Application root; one of both is required (no repository default)                                      |
+| —                          | `INVENTORY_DB_PATH`                | Fixed SQLite file; the data directory then cannot be moved                                             |
+| `--frontend-dir`           | `INVENTORY_FRONTEND_DIR`           | Built frontend to serve                                                                                |
+| `--port`                   | `INVENTORY_PORT`                   | Listening port; without both a free port is selected                                                   |
+| —                          | `INVENTORY_HOST`                   | `127.0.0.1`, or `0.0.0.0` inside a container                                                           |
+| —                          | `INVENTORY_PUBLIC_PORT`            | Host port a container publishes; Host and Origin may use it too                                        |
+| —                          | `INVENTORY_LOG_LEVEL`              | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                                                      |
+| `--temp-dir`               | —                                  | Temporary working directory, as the desktop passes it (default `temp`)                                 |
+| `--device-credential-file` | `INVENTORY_DEVICE_CREDENTIAL_FILE` | Absolute owner-only file (mode 0600) keeping the server device credential; POSIX only                  |
+| `--server-ca-file`         | `INVENTORY_SERVER_CA_FILE`         | Absolute PEM file of additional CAs trusted for the server, besides the system store; checked at start |
 
 ## Code layout
 
@@ -201,6 +203,26 @@ write transaction: a revocation or lock committed after the request was authenti
 write, and one committed later waits for it. Failed pairings (10) and device authentications (20)
 are limited per client address in 10 minutes (`429`). Logs name accounts, devices and client
 addresses, never codes, secrets or authorization headers.
+
+## Local device credential
+
+The Local backend pairs with a Sync server through `POST /api/device-credential/pair`
+(`{"origin": "https://…", "code", "name"}`, the code from the server's `pairing-code create`),
+shows the result through `GET /api/device-credential` (origin, account, device, storage kind,
+whether it survives a restart and whether a system keychain protects it; never the secret), accepts
+a credential typed in by hand with `PUT` and forgets it with `DELETE`. Pairing needs an `https`
+origin, verifies the certificate against the system trust store plus `--server-ca-file`, and
+follows no redirects. The credential is only ever sent to the origin it was issued for. It is kept
+in one of three places:
+
+| Store     | When                                | Where                                                                                                                                                                                                                                                                                  |
+| --------- | ----------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `file`    | `--device-credential-file` is given | The named file, written atomically with mode 0600; refused if it is not a regular file of this user without group or other access, and on Windows                                                                                                                                      |
+| `desktop` | Started by the desktop host         | `config/device-credential.bin`, encrypted with Electron `safeStorage`; without a protecting keychain (Linux `basic_text` or `unknown`) `config/device-credential.json` with mode 0600, reported as `protected: false`. Handed over on the private standard input, never in an argument |
+| `memory`  | Otherwise                           | Process memory only; lost at exit                                                                                                                                                                                                                                                      |
+
+The keychain is consulted only once a credential is stored or must be read. A credential the
+keychain can no longer decrypt is reported without its content; pair the device again.
 
 ## API coverage
 
