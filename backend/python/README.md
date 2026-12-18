@@ -63,7 +63,7 @@ command-line option wins over its variable:
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                                               |
 | `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge, open cases and protocol decisions. Checked against `contracts/sync/vectors/`. |
-| `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness.                                                                                                        |
+| `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness, accounts and operator commands.                                                                        |
 | `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                                              |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
 | `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
@@ -143,6 +143,40 @@ docker run -d --rm --name inventory-test-postgres -e POSTGRES_PASSWORD=testpass 
 INVENTORY_TEST_POSTGRES_URL=postgresql://postgres:testpass@127.0.0.1:55432/inventory_test \
   uv run --locked --extra local --extra server python -m unittest discover -s tests -q
 ```
+
+## Server accounts
+
+Accounts are managed only by the operator on the server's command line; there are no passwords,
+roles or web logins, and devices authenticate with their own credentials. Migration 0003 adds
+`account_profiles` (name and status `active`/`locked`). Names are NFC, 3–64 characters, without
+surrounding spaces or control/format characters, and unique by their case-folded key.
+
+- The first account is created by bootstrap, only while no account exists. On SQLite it stays the
+  only account: creating another or deleting it is refused. PostgreSQL holds several isolated
+  accounts.
+- Locking blocks the account's devices and keeps all data; unlocking restores them. Deleting needs
+  the name repeated exactly and removes every row carrying the account's ID in one transaction.
+
+Operator commands follow the server options; without a command the server starts:
+
+```sh
+python -m inventory_server.sync --data-root /srv/inventory bootstrap home
+python -m inventory_server.sync --data-root /srv/inventory account list
+```
+
+| Command                                          | Effect                                         |
+| ------------------------------------------------ | ---------------------------------------------- |
+| `bootstrap NAME`                                 | First account; only while no account exists    |
+| `account list`, `account show ACCOUNT`           | Accounts with ID, name and status              |
+| `account create NAME`                            | Further account (PostgreSQL only)              |
+| `account rename ACCOUNT NAME`                    | Change the name                                |
+| `account lock ACCOUNT`, `account unlock ACCOUNT` | Block or allow sync of its devices; data stays |
+| `account delete ACCOUNT --confirm NAME`          | Delete the account and all its data            |
+
+`ACCOUNT` is an ID or a name. Commands read the same options and variables as the server, take no
+root lock (they also work while the server runs), and refuse a Local root, a missing database and
+a schema that is not current; they create and migrate nothing, so the server must have started
+once. Exit codes: 0 done, 1 refused (with the reason code on standard error), 2 usage error.
 
 ## API coverage
 
