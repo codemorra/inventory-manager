@@ -3,9 +3,19 @@ import { EventEmitter } from "node:events";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { connectBackend, type BackendProcess } from "./backend-controller.js";
+import {
+  isCredentialDocument,
+  type DeviceCredentialDocument,
+  type DeviceCredentialVault,
+  type StoredCredential,
+} from "./device-credential.js";
 import type { DesktopPaths } from "./paths.js";
 
-class PythonControl extends EventEmitter implements BackendProcess {
+/** A credential change the backend asks the host to keep or remove. */
+export type CredentialRequest =
+  { action: "store"; document: DeviceCredentialDocument } | { action: "clear" };
+
+export class PythonControl extends EventEmitter implements BackendProcess {
   constructor(private readonly child: ChildProcessWithoutNullStreams) {
     super();
     child.once("spawn", () => this.emit("spawn"));
@@ -20,6 +30,19 @@ class PythonControl extends EventEmitter implements BackendProcess {
           port?: number;
           message?: string;
         };
+        // Credential events carry the secret: they go to the vault only, never into other messages or logs.
+        if (message.event === "device-credential-store") {
+          const document: Record<string, unknown> = { ...message };
+          delete document.event;
+          if (!isCredentialDocument(document))
+            throw new Error("Invalid credential event.");
+          this.emit("credential", { action: "store", document });
+          return;
+        }
+        if (message.event === "device-credential-clear") {
+          this.emit("credential", { action: "clear" });
+          return;
+        }
         this.emit("message", {
           type: message.event,
           port: message.port,
@@ -32,6 +55,14 @@ class PythonControl extends EventEmitter implements BackendProcess {
         );
       }
     });
+  }
+
+  /**
+   * Send one control line on the private stdin pipe; closing the pipe still means shutdown.
+   * @param message A JSON-serializable control message.
+   */
+  control(message: object) {
+    this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
   /** End the private lifetime stream and let the existing controller await exit. */
@@ -86,12 +117,71 @@ export function pythonLaunch(input: {
   };
 }
 
+/**
+ * Hand the stored device credential to the backend and keep the ones it sends back.
+ * Secrets travel only on the private stdin/stdout pipes, never in arguments, environment or logs.
+ * @param control The backend's control channel.
+ * @param vault The OS-protected credential storage.
+ * @param report Records failures without the secret.
+ */
+export function connectCredentials(
+  control: {
+    control(message: object): void;
+    on(
+      event: "credential",
+      listener: (request: CredentialRequest) => void,
+    ): unknown;
+  },
+  vault: DeviceCredentialVault,
+  report: (error: unknown) => void,
+) {
+  let stored: StoredCredential | undefined;
+  try {
+    stored = vault.read();
+  } catch (error) {
+    report(error);
+  }
+  // Without a stored credential persistence stays open (null) until one arrives.
+  control.control({
+    type: "credential-storage",
+    persistent: stored ? true : null,
+    protected: stored ? stored.protected : null,
+  });
+  if (stored)
+    control.control({ type: "device-credential", ...stored.document });
+  control.on("credential", (request: CredentialRequest) => {
+    try {
+      if (request.action === "clear") {
+        vault.clear();
+        return;
+      }
+      const encrypted = vault.write(request.document);
+      control.control({
+        type: "credential-storage",
+        persistent: true,
+        protected: encrypted,
+      });
+    } catch (error) {
+      report(error);
+      control.control({
+        type: "credential-storage",
+        persistent: false,
+        protected: null,
+      });
+    }
+  });
+}
+
 /** Launch the Local backend using inherited private process streams. */
 export function startPythonBackend(
   launch: PythonLaunch,
   paths: DesktopPaths,
   environment: NodeJS.ProcessEnv,
   onUnexpectedExit: (error: Error) => void,
+  credentials?: {
+    vault: DeviceCredentialVault;
+    report: (error: unknown) => void;
+  },
 ) {
   const child = spawn(
     launch.command,
@@ -105,5 +195,8 @@ export function startPythonBackend(
     ],
     { env: environment, stdio: "pipe", windowsHide: true },
   );
-  return connectBackend(new PythonControl(child), onUnexpectedExit);
+  const control = new PythonControl(child);
+  if (credentials)
+    connectCredentials(control, credentials.vault, credentials.report);
+  return connectBackend(control, onUnexpectedExit);
 }

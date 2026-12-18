@@ -1,9 +1,13 @@
-import { app, BrowserWindow, dialog, screen } from "electron";
+import { app, BrowserWindow, dialog, safeStorage, screen } from "electron";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { connectBackend } from "./backend-controller.js";
 import { APP_VERSION } from "./generated/app-version.js";
+import {
+  DeviceCredentialVault,
+  protectedStorageAvailable,
+} from "./device-credential.js";
 import { desktopMessages } from "./messages.js";
 import { desktopPaths } from "./paths.js";
 import { pythonLaunch, startPythonBackend } from "./python-backend.js";
@@ -151,6 +155,10 @@ export async function startDesktop(options: { show?: boolean } = {}) {
       window?.destroy();
       void stop();
     }
+    // Without a protecting keychain (Linux basic_text or unknown) the credential is kept in an owner-only plain file.
+    const vault = new DeviceCredentialVault(configDirectory, safeStorage, () =>
+      protectedStorageAvailable(safeStorage, process.platform),
+    );
     backend = startPythonBackend(
       pythonLaunch({
         packaged: app.isPackaged,
@@ -162,6 +170,7 @@ export async function startDesktop(options: { show?: boolean } = {}) {
       paths,
       environment,
       backendExited,
+      { vault, report },
     );
     const origin = await backend.origin;
     if (shutdown) return;
