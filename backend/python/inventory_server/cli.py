@@ -1,4 +1,4 @@
-"""Start a server profile: configuration, fail-closed root checks, root lock, logs and HTTP."""
+"""Start a server profile (configuration, fail-closed root checks, root lock, logs and HTTP) or run an operator command."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ from contextlib import closing
 import uvicorn
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import commands
 from .app import Profile, create_app
 from .configuration import load_configuration
 from .database import create_database_engine, prepare_database
@@ -59,18 +60,52 @@ def fail(logged: bool, message: str) -> int:
     return 1
 
 
-def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
-    """Start the ``profile`` server and serve until shutdown.
+def database_failure(error: SQLAlchemyError) -> str:
+    """Describe a database error by the driver's first line; the statement and parameters can hold connection details."""
+    driver = getattr(error, "orig", None) or error
+    detail = (str(driver).splitlines() or [""])[0]
+    return f"The database cannot be used ({type(driver).__name__}: {detail})."
 
-    Returns:
-        0 after an orderly stop, 1 if configuration, root, lock or listener make startup impossible.
-    """
-    parser = argparse.ArgumentParser(prog=f"python -m inventory_server.{profile}", description=f"Run the {profile} server.")
+
+def parser_for(profile: Profile) -> argparse.ArgumentParser:
+    """The command line: server options, optionally followed by an operator command."""
+    parser = argparse.ArgumentParser(
+        prog=f"python -m inventory_server.{profile}",
+        description=f"Run the {profile} server, or run an operator command on its database.",
+    )
     parser.add_argument("--data-root", help="Application root (default: INVENTORY_DATA_DIR)")
     parser.add_argument("--host", help="Listening address (default: INVENTORY_HOST, else 127.0.0.1)")
     parser.add_argument("--port", type=int, help="Listening port (default: INVENTORY_PORT, else 8000; 0 selects a free port)")
     parser.add_argument("--log-level", help="DEBUG, INFO, WARNING, ERROR or CRITICAL (default: INVENTORY_LOG_LEVEL)")
-    args = parser.parse_args(argv)
+    # After a command name the root option may follow again; SUPPRESS keeps a value given before it.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--data-root", default=argparse.SUPPRESS, help="Application root (default: INVENTORY_DATA_DIR)")
+    commands.add_commands(parser, common)
+    return parser
+
+
+def run_command(args: argparse.Namespace) -> int:
+    """Run an operator command; see ``commands`` for its exit codes."""
+    try:
+        configuration = load_configuration(args, os.environ)
+        commands.run(args, configuration, sys.stdout)
+    except (commands.Refused, commands.AccountError, OSError, ValueError, sqlite3.Error) as error:
+        return commands.report(error)
+    except SQLAlchemyError as error:
+        return commands.report(commands.Refused(database_failure(error)))
+    return 0
+
+
+def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
+    """Start the ``profile`` server and serve until shutdown, or run the operator command given.
+
+    Returns:
+        0 after an orderly stop, 1 if configuration, root, lock or listener make startup impossible;
+        for a command 0, 1 (refused) or 2 (usage).
+    """
+    args = parser_for(profile).parse_args(argv)
+    if args.command is not None:
+        return run_command(args)
     logged = False
     try:
         configuration = load_configuration(args, os.environ)
@@ -97,8 +132,5 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError, sqlite3.Error) as error:
         return fail(logged, str(error))
     except SQLAlchemyError as error:
-        # The statement and parameters of a SQLAlchemy error can hold connection details; report the driver's message.
-        driver = getattr(error, "orig", None) or error
-        detail = (str(driver).splitlines() or [""])[0]
-        return fail(logged, f"The database cannot be used ({type(driver).__name__}: {detail}).")
+        return fail(logged, database_failure(error))
     return 0

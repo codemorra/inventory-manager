@@ -14,6 +14,7 @@ from alembic import command
 from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
+from alembic.script import ScriptDirectory
 from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
@@ -37,6 +38,7 @@ DOMAIN_TABLES = {
     "inventory_groups", "inventories", "inventory_fields", "inventory_field_options", "inventory_items",
     "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
 }
+ACCESS_TABLES = {"account_profiles"}
 
 
 def revision_of(engine: Engine) -> str:
@@ -61,7 +63,7 @@ class SchemaTests:
         self.assertEqual(prepare_database(engine), "initialized")
         self.assertEqual(schema_status(engine), "ok")
         with engine.connect() as connection:
-            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES)
+            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES | ACCESS_TABLES)
             identity = connection.execute(text("SELECT * FROM server_identity")).all()
         self.assertEqual(len(identity), 1)
         self.assertEqual((identity[0].singleton, identity[0].schema_family), (1, SCHEMA_FAMILY))
@@ -87,8 +89,8 @@ class SchemaTests:
         for table, rows in before["rows"].items():
             if table != "alembic_version":
                 self.assertEqual(after["rows"][table], rows, table)
-        self.assertEqual(set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES)
-        self.assertEqual(revision_of(engine), "0002")
+        self.assertEqual(set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES | ACCESS_TABLES)
+        self.assertEqual(revision_of(engine), ScriptDirectory(str(SCRIPTS)).get_current_head())
         self.assertEqual(prepare_database(self.engine()), "existing")
         self.assertIsNotNone(item)
 
@@ -194,6 +196,20 @@ class SchemaTests:
         run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", a=account, i=item)
         with self.assertRaises(IntegrityError):
             run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 2)", a=account, i=item)
+
+    def test_account_constraints_reject_invalid_rows_on_direct_writes(self) -> None:
+        engine = self.prepared()
+        account = add_account(engine)
+        statement = (
+            "INSERT INTO account_profiles (account_id, name, name_key, status, updated_at) VALUES (:a, 'n', :k, :s, :n)"
+        )
+        valid = {"a": account, "k": "n", "s": "active", "n": STAMP}
+        for name, values in (("unknown status", {"s": "deleted"}), ("unknown account", {"a": new_id()})):
+            with self.subTest(name), self.assertRaises(IntegrityError):
+                run(engine, statement, **{**valid, **values})
+        run(engine, statement, **valid)
+        with self.assertRaises(IntegrityError):
+            run(engine, statement, **valid)
 
 
 def insert_domain(engine: Engine, table: str, account: str, **values) -> None:
@@ -340,6 +356,16 @@ class PostgresSchemaTests(DomainSchemaTests, SchemaTests, PostgresDatabase, unit
         first, second = add_account(engine), add_account(engine)
         with self.assertRaises(IntegrityError):
             run(engine, "UPDATE account_data SET data_id = (SELECT data_id FROM account_data WHERE account_id = :a) WHERE account_id = :b", a=first, b=second)
+
+    def test_a_name_key_is_unique_across_accounts(self) -> None:
+        engine = self.prepared()
+        statement = (
+            "INSERT INTO account_profiles (account_id, name, name_key, status, updated_at) "
+            "VALUES (:a, 'Name', 'name', 'active', :n)"
+        )
+        run(engine, statement, a=add_account(engine), n=STAMP)
+        with self.assertRaises(IntegrityError):
+            run(engine, statement, a=add_account(engine), n=STAMP)
 
 
 if __name__ == "__main__":

@@ -214,3 +214,21 @@ inventory_views = Table(
         ondelete="CASCADE",
     ),
 )
+
+
+# Accounts and devices (migrations 0003 and later).
+
+STATUSES = ("active", "locked")
+
+account_profiles = Table(
+    "account_profiles", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("name", Text, nullable=False),
+    Column("name_key", Text, nullable=False),
+    Column("status", String(8), nullable=False),
+    Column("updated_at", String(24), nullable=False),
+    PrimaryKeyConstraint("account_id", name="pk_account_profiles"),
+    ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_account_profiles_account"),
+    UniqueConstraint("name_key", name="uq_account_profiles_name_key"),
+    CheckConstraint("status IN ('active', 'locked')", name="ck_account_profiles_status"),
+)
