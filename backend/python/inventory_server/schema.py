@@ -232,3 +232,35 @@ account_profiles = Table(
     UniqueConstraint("name_key", name="uq_account_profiles_name_key"),
     CheckConstraint("status IN ('active', 'locked')", name="ck_account_profiles_status"),
 )
+
+devices = Table(
+    "devices", metadata,
+    Column("id", String(36), nullable=False),
+    Column("account_id", String(36), nullable=False),
+    Column("name", Text, nullable=False),
+    Column("secret_hash", String(64), nullable=False),
+    Column("pending_secret_hash", String(64)),
+    Column("created_at", String(24), nullable=False),
+    Column("last_seen_at", String(24)),
+    Column("revoked_at", String(24)),
+    PrimaryKeyConstraint("id", name="pk_devices"),
+    ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_devices_account"),
+    CheckConstraint("length(id) = 36 AND id = lower(id)", name="ck_devices_uuid"),
+    CheckConstraint(
+        "length(secret_hash) = 64 AND (pending_secret_hash IS NULL OR length(pending_secret_hash) = 64)",
+        name="ck_devices_secret_hash",
+    ),
+    Index("ix_devices_account", "account_id"),
+)
+
+pairing_codes = Table(
+    "pairing_codes", metadata,
+    Column("code_hash", String(64), nullable=False),
+    Column("account_id", String(36), nullable=False),
+    Column("created_at", String(24), nullable=False),
+    Column("expires_at", String(24), nullable=False),
+    PrimaryKeyConstraint("code_hash", name="pk_pairing_codes"),
+    ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_pairing_codes_account"),
+    CheckConstraint("length(code_hash) = 64", name="ck_pairing_codes_hash"),
+    Index("ix_pairing_codes_account", "account_id"),
+)

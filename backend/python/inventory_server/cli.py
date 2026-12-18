@@ -14,6 +14,7 @@ import uvicorn
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import commands
+from .api import Access
 from .app import Profile, create_app
 from .configuration import check_exposure, check_tls_files, load_configuration
 from .database import create_database_engine, prepare_database
@@ -124,7 +125,8 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 state = prepare_database(engine)
                 logger.info("Database prepared", extra={"database": state})
                 app = create_app(
-                    profile, readiness_checks(paths, engine), configuration.trusted_proxies, configuration.behind_proxy,
+                    profile, readiness_checks(paths, engine), Access(engine), configuration.trusted_proxies,
+                    configuration.behind_proxy,
                 )
                 tls = {"ssl_certfile": configuration.tls_cert_file, "ssl_keyfile": configuration.tls_key_file} if configuration.tls else {}
                 family = socket.AF_INET6 if ":" in configuration.host else socket.AF_INET

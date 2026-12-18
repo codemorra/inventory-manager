@@ -103,8 +103,8 @@ limited to 64 KiB and errors are `{"detail": {"code", "message"}}`.
 
 The database URL has no command-line option, because arguments are visible in process listings;
 it never appears in logs, errors or readiness answers. Logs are one JSON object per line in
-`logs/inventory-server.log` (1 MB, five rotated files). The only routes are `GET /health/live` and
-`GET /health/ready`; everything else answers 404 and no Local system route exists. Readiness answers 200 only if the database answers, the schema is current, the
+`logs/inventory-server.log` (1 MB, five rotated files). Besides `GET /health/live` and `GET /health/ready`
+only the device API (below) exists; everything else answers 404 and no Local system route exists. Readiness answers 200 only if the database answers, the schema is current, the
 original storage `data/originals` accepts writes and `config/recovery-pending` is absent; otherwise
 503 with a status per check. The readiness event on standard output is
 `{"event": "ready", "port": N, "profile": "sync", "database": "initialized"}`. A stop by signal ends the process with that signal,
@@ -171,19 +171,36 @@ python -m inventory_server.sync --data-root /srv/inventory bootstrap home
 python -m inventory_server.sync --data-root /srv/inventory account list
 ```
 
-| Command                                          | Effect                                         |
-| ------------------------------------------------ | ---------------------------------------------- |
-| `bootstrap NAME`                                 | First account; only while no account exists    |
-| `account list`, `account show ACCOUNT`           | Accounts with ID, name and status              |
-| `account create NAME`                            | Further account (PostgreSQL only)              |
-| `account rename ACCOUNT NAME`                    | Change the name                                |
-| `account lock ACCOUNT`, `account unlock ACCOUNT` | Block or allow sync of its devices; data stays |
-| `account delete ACCOUNT --confirm NAME`          | Delete the account and all its data            |
+| Command                                               | Effect                                              |
+| ----------------------------------------------------- | --------------------------------------------------- |
+| `bootstrap NAME`                                      | First account; only while no account exists         |
+| `account list`, `account show ACCOUNT`                | Accounts with ID, name and status                   |
+| `account create NAME`                                 | Further account (PostgreSQL only)                   |
+| `account rename ACCOUNT NAME`                         | Change the name                                     |
+| `account lock ACCOUNT`, `account unlock ACCOUNT`      | Block or allow sync of its devices; data stays      |
+| `account delete ACCOUNT --confirm NAME`               | Delete the account and all its data                 |
+| `pairing-code create ACCOUNT`                         | Single-use pairing code, valid for ten minutes      |
+| `device list ACCOUNT`, `device revoke ACCOUNT DEVICE` | Devices with ID, name and times; revoke one at once |
 
 `ACCOUNT` is an ID or a name. Commands read the same options and variables as the server, take no
 root lock (they also work while the server runs), and refuse a Local root, a missing database and
 a schema that is not current; they create and migrate nothing, so the server must have started
 once. Exit codes: 0 done, 1 refused (with the reason code on standard error), 2 usage error.
+
+## Devices
+
+A pairing code (80 bits, `XXXX-XXXX-XXXX-XXXX`, ten minutes, single use, also under concurrent
+redemption) pairs one device with the account: `POST /api/v1/devices/pair` with `{"code", "name"}`.
+The device gets a UUID and a 256-bit secret once and then sends
+`Authorization: Bearer <device-id>.<secret>`; the database keeps only SHA-256 values of codes and
+secrets. `GET /api/v1/device` shows the device and its account; `POST /api/v1/device/rotate`
+returns a new secret that stays pending until the device first uses it, so a lost response leaves
+the old one working. Revoked devices and devices of locked accounts do not authenticate; unlocking
+restores the devices. Writes made for a device call `devices.require_device` inside the account
+write transaction: a revocation or lock committed after the request was authenticated refuses the
+write, and one committed later waits for it. Failed pairings (10) and device authentications (20)
+are limited per client address in 10 minutes (`429`). Logs name accounts, devices and client
+addresses, never codes, secrets or authorization headers.
 
 ## API coverage
 

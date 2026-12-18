@@ -1,6 +1,6 @@
-"""Operator commands of the Sync server (``bootstrap``, ``account …``).
+"""Operator commands of the Sync server (``bootstrap``, ``account …``, ``device …``, ``pairing-code create``).
 
-Commands work directly on the database through the account services. They take no root lock, so
+Commands work directly on the database through the account and device services. They take no root lock, so
 they also work while the server runs, but they refuse a Local root, a missing database and a schema
 that is not at this version's head; they never create or migrate anything. No output contains a
 secret.
@@ -14,7 +14,7 @@ from typing import TextIO
 
 from sqlalchemy import Engine
 
-from . import accounts
+from . import accounts, devices
 from .accounts import Account, AccountError
 from .configuration import ServerConfiguration
 from .database import create_database_engine, schema_status
@@ -53,6 +53,21 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
     remove.add_argument("account", help="Account ID or name")
     remove.add_argument("--confirm", required=True, metavar="NAME", help="The account's name, repeated exactly")
 
+    device = commands.add_parser("device", help="Manage the devices of an account.")
+    device_actions = device.add_subparsers(dest="action", metavar="ACTION", required=True)
+    device_actions.add_parser("list", parents=[common], help="List the account's devices.").add_argument(
+        "account", help="Account ID or name"
+    )
+    revoke = device_actions.add_parser("revoke", parents=[common], help="Revoke a device at once.")
+    revoke.add_argument("account", help="Account ID or name")
+    revoke.add_argument("device", help="Device ID")
+
+    pairing = commands.add_parser("pairing-code", help="Pair devices.")
+    pairing_actions = pairing.add_subparsers(dest="action", metavar="ACTION", required=True)
+    pairing_actions.add_parser(
+        "create", parents=[common], help="Create a single-use pairing code, valid for ten minutes.",
+    ).add_argument("account", help="Account ID or name")
+
 
 def _open(configuration: ServerConfiguration) -> Engine:
     """Return an engine on the server database after the root and schema checks; creates nothing."""
@@ -88,15 +103,28 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
         if args.command == "bootstrap":
             print(_describe(accounts.bootstrap(engine, args.name)), file=stdout)
             return
-        if args.action == "list":
+        if args.command == "account" and args.action == "list":
             print("id\tname\tstatus", file=stdout)
             for account in accounts.list_accounts(engine):
                 print(f"{account.id}\t{account.name}\t{account.status}", file=stdout)
             return
-        if args.action == "create":
+        if args.command == "account" and args.action == "create":
             print(_describe(accounts.create_account(engine, args.name)), file=stdout)
             return
         account = accounts.find_account(engine, args.account)
+        if args.command == "device":
+            if args.action == "list":
+                print("id\tname\tcreated\tlast seen\trevoked", file=stdout)
+                for item in devices.list_devices(engine, account.id):
+                    print(f"{item.id}\t{item.name}\t{item.created_at}\t{item.last_seen_at or '-'}\t{item.revoked_at or '-'}", file=stdout)
+            else:
+                revoked = devices.revoke(engine, account.id, args.device)
+                print(f"Revoked device {revoked.id} ({revoked.name}) of account {account.id}.", file=stdout)
+            return
+        if args.command == "pairing-code":
+            created = devices.create_pairing_code(engine, account.id)
+            print(f"Pairing code for {account.name}: {created.code} (valid until {created.expires_at})", file=stdout)
+            return
         match args.action:
             case "show":
                 result = account

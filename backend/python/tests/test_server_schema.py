@@ -38,7 +38,7 @@ DOMAIN_TABLES = {
     "inventory_groups", "inventories", "inventory_fields", "inventory_field_options", "inventory_items",
     "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
 }
-ACCESS_TABLES = {"account_profiles"}
+ACCESS_TABLES = {"account_profiles", "devices", "pairing_codes"}
 
 
 def revision_of(engine: Engine) -> str:

@@ -18,7 +18,8 @@ from tempfile import TemporaryDirectory
 
 from sqlalchemy.engine import URL, make_url
 
-from inventory_server.app import create_app
+from inventory_server.api import Access
+from inventory_server.app import create_app as create_server_app
 from inventory_server.configuration import (
     DEFAULT_PORT, ServerConfiguration, check_exposure, check_tls_files, load_configuration, parse_database_url,
 )
@@ -190,6 +191,11 @@ class RootTest(unittest.TestCase):
             pass
 
 
+def create_app(profile: str, checks: tuple[Check, ...], trusted_proxies: tuple[str, ...] = (), https_only: bool = False):
+    """The application with a device API on no database (unused by these routes)."""
+    return create_server_app(profile, checks, Access(None), trusted_proxies, https_only)
+
+
 class ApplicationTest(unittest.TestCase):
     def setUp(self) -> None:
         self.paths = ServerPaths(Path(self.enterContext(TemporaryDirectory())))
@@ -203,11 +209,17 @@ class ApplicationTest(unittest.TestCase):
         self.assertEqual(headers["cache-control"], "no-store")
         return status, json.loads(body)
 
-    def test_only_health_routes_exist(self) -> None:
+    def test_only_health_and_device_routes_exist(self) -> None:
         for profile in ("sync",):
             with self.subTest(profile=profile):
                 app = create_app(profile, ())
-                self.assertEqual(sorted(route.path for route in app.routes), ["/health/live", "/health/ready"])
+                operations = sorted(
+                    (path, method) for path, methods in app.openapi()["paths"].items() for method in methods
+                )
+                self.assertEqual(operations, [
+                    ("/api/v1/device", "get"), ("/api/v1/device/rotate", "post"), ("/api/v1/devices/pair", "post"),
+                    ("/health/live", "get"), ("/health/ready", "get"),
+                ])
                 self.assertEqual(request(app, "GET", "/health/live")[0::2], (200, b'{"status":"ok"}'))
                 for path in LOCAL_ROUTES:
                     for method in ("GET", "POST", "PATCH", "PUT", "DELETE"):
@@ -223,7 +235,7 @@ class ApplicationTest(unittest.TestCase):
                 status, response_headers, body = request(app, "GET", "/api/v1/device", headers=headers, client=client)
                 self.assertEqual((status, json.loads(body)["detail"]["code"]), (403, "https_required"))
                 self.assertEqual(response_headers["cache-control"], "no-store")
-        status, response_headers, _ = request(app, "GET", "/api/v1/device", headers=forwarded, client="10.0.0.2")
+        status, response_headers, _ = request(app, "GET", "/api/v1/unknown", headers=forwarded, client="10.0.0.2")
         self.assertEqual((status, response_headers["cache-control"]), (404, "no-store"))
         self.assertEqual(request(app, "GET", "/health/live", client="10.0.0.2")[0], 200)
 
