@@ -4,6 +4,9 @@ import argparse
 import http.client
 import json
 import logging
+import os
+import shutil
+import ssl
 import signal
 import subprocess
 import sys
@@ -16,7 +19,9 @@ from tempfile import TemporaryDirectory
 from sqlalchemy.engine import URL, make_url
 
 from inventory_server.app import create_app
-from inventory_server.configuration import DEFAULT_PORT, load_configuration, parse_database_url
+from inventory_server.configuration import (
+    DEFAULT_PORT, ServerConfiguration, check_exposure, check_tls_files, load_configuration, parse_database_url,
+)
 from inventory_server.database import create_database_engine
 from inventory_server.health import Check, readiness_checks
 from inventory_server.logs import LOG_FILE, configure_logging
@@ -33,7 +38,22 @@ LOCAL_ROUTES = (
 
 
 def arguments(**values) -> argparse.Namespace:
-    return argparse.Namespace(**{"data_root": None, "host": None, "port": None, "log_level": None, **values})
+    return argparse.Namespace(**{
+        "data_root": None, "host": None, "port": None, "log_level": None, "tls_cert_file": None, "tls_key_file": None,
+        **values,
+    })
+
+
+def make_certificate(folder: Path) -> tuple[Path, Path]:
+    """A self-signed certificate for 127.0.0.1 and its owner-only key."""
+    certificate, key = folder / "cert.pem", folder / "key.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+         "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", str(key), "-out", str(certificate)],
+        check=True, capture_output=True, timeout=30,
+    )
+    key.chmod(0o600)
+    return certificate, key
 
 
 class ConfigurationTest(unittest.TestCase):
@@ -66,9 +86,60 @@ class ConfigurationTest(unittest.TestCase):
             (arguments(), {**base, "INVENTORY_DATABASE_URL": "sqlite:////tmp/x.db"}),
             (arguments(), {**base, "INVENTORY_DATABASE_URL": "mysql://u:p@h/db"}),
             (arguments(), {**base, "INVENTORY_DATABASE_URL": "postgresql://u:p@h"}),
+            (arguments(tls_cert_file="/etc/cert.pem"), base),
+            (arguments(), {**base, "INVENTORY_TLS_KEY_FILE": "/etc/key.pem"}),
+            (arguments(tls_cert_file="cert.pem", tls_key_file="/etc/key.pem"), base),
+            (arguments(), {**base, "INVENTORY_TRUSTED_PROXIES": "10.0.0.1,"}),
+            (arguments(), {**base, "INVENTORY_TRUSTED_PROXIES": "*"}),
+            (arguments(), {**base, "INVENTORY_TRUSTED_PROXIES": "10.0.0.1/8"}),
         ):
             with self.subTest(args=args, environment=environment), self.assertRaises(ValueError):
                 load_configuration(args, environment)
+
+    def test_trusted_proxies_and_tls_files_are_read_from_options_and_variables(self) -> None:
+        configured = load_configuration(
+            arguments(tls_cert_file="/etc/a.pem"),
+            {"INVENTORY_DATA_DIR": "/srv", "INVENTORY_TLS_CERT_FILE": "/etc/b.pem", "INVENTORY_TLS_KEY_FILE": "/etc/k.pem",
+             "INVENTORY_TRUSTED_PROXIES": "10.0.0.0/8, 192.0.2.1, ::1"},
+        )
+        self.assertEqual((configured.tls_cert_file, configured.tls_key_file), (Path("/etc/a.pem"), Path("/etc/k.pem")))
+        self.assertEqual(configured.trusted_proxies, ("10.0.0.0/8", "192.0.2.1/32", "::1/128"))
+        self.assertTrue(configured.tls)
+
+    def test_only_safe_listeners_are_exposed(self) -> None:
+        def configuration(host: str, tls: bool = False, proxies: tuple[str, ...] = ()):
+            return ServerConfiguration(
+                Path("/srv"), None, host, 8000, "INFO", Path("/c") if tls else None, Path("/k") if tls else None, proxies,
+            )
+
+        for allowed, behind_proxy in (
+            (configuration("127.0.0.1"), False), (configuration("::1"), False), (configuration("localhost"), False),
+            (configuration("0.0.0.0", tls=True), False), (configuration("127.0.0.1", tls=True), False),
+            (configuration("0.0.0.0", proxies=("10.0.0.0/8",)), True),
+        ):
+            with self.subTest(allowed=allowed):
+                check_exposure(allowed)
+                self.assertEqual(allowed.behind_proxy, behind_proxy)
+        for refused in (configuration("0.0.0.0"), configuration("192.0.2.10"), configuration("::")):
+            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, "Plain HTTP"):
+                check_exposure(refused)
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
+    @unittest.skipUnless(os.name == "posix", "file modes are POSIX")
+    def test_a_tls_key_readable_by_others_or_a_mismatched_pair_is_refused(self) -> None:
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        certificate, key = make_certificate(folder)
+        other = make_certificate(Path(self.enterContext(TemporaryDirectory())))[1]
+
+        def configured(key_file: Path) -> ServerConfiguration:
+            return ServerConfiguration(folder, None, "127.0.0.1", 8000, "INFO", certificate, key_file)
+
+        check_tls_files(configured(key))
+        key.chmod(0o640)
+        with self.assertRaisesRegex(ValueError, "owner only"):
+            check_tls_files(configured(key))
+        with self.assertRaises(ssl.SSLError):
+            check_tls_files(configured(other))
 
     def test_database_url_uses_psycopg_and_errors_never_repeat_it(self) -> None:
         url = parse_database_url(f"postgresql://inventory:{PASSWORD}@db.example:5433/inventory")
@@ -143,6 +214,23 @@ class ApplicationTest(unittest.TestCase):
                         status, _, body = request(app, method, path)
                         self.assertEqual((status, json.loads(body)), (404, {"detail": "Not Found"}), (method, path))
                 self.assertEqual(request(app, "POST", "/health/live")[0], 405)
+
+    def test_behind_proxies_the_api_needs_a_forwarded_https_scheme(self) -> None:
+        app = create_app("sync", (), ("10.0.0.0/8",), https_only=True)
+        forwarded = {"x-forwarded-proto": "https", "x-forwarded-for": "198.51.100.7"}
+        for client, headers in (("10.0.0.2", {}), ("10.0.0.2", {"x-forwarded-proto": "http"}), ("192.0.2.9", forwarded)):
+            with self.subTest(client=client, headers=headers):
+                status, response_headers, body = request(app, "GET", "/api/v1/device", headers=headers, client=client)
+                self.assertEqual((status, json.loads(body)["detail"]["code"]), (403, "https_required"))
+                self.assertEqual(response_headers["cache-control"], "no-store")
+        status, response_headers, _ = request(app, "GET", "/api/v1/device", headers=forwarded, client="10.0.0.2")
+        self.assertEqual((status, response_headers["cache-control"]), (404, "no-store"))
+        self.assertEqual(request(app, "GET", "/health/live", client="10.0.0.2")[0], 200)
+
+    def test_api_bodies_are_limited(self) -> None:
+        app = create_app("sync", ())
+        status, _, body = request(app, "POST", "/api/v1/devices/pair", body=b"x" * (64 * 1024 + 1))
+        self.assertEqual((status, json.loads(body)["detail"]["code"]), (413, "body_too_large"))
 
     def test_readiness_names_each_failing_condition(self) -> None:
         # A new SQLite file has no schema yet; the database itself answers.
@@ -293,6 +381,44 @@ class ProcessTest(unittest.TestCase):
             log = (Path(directory) / "logs" / LOG_FILE).read_text()
             self.assertIn("Application startup failed", log)
             self.assertNotIn(PASSWORD, result.stderr + log)
+
+    def test_a_plain_listener_on_the_network_is_refused_without_touching_the_root(self) -> None:
+        with TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [sys.executable, "-m", "inventory_server.sync", "--data-root", directory, "--host", "0.0.0.0"],
+                cwd=PYTHON, capture_output=True, text=True, timeout=15,
+                env={key: value for key, value in os.environ.items() if key != "INVENTORY_TRUSTED_PROXIES"},
+            )
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("Plain HTTP is only served on a loopback address", result.stderr)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
+    def test_tls_listener_serves_https_only(self) -> None:
+        with TemporaryDirectory() as directory, TemporaryDirectory() as keys:
+            certificate, key = make_certificate(Path(keys))
+            process = subprocess.Popen(
+                [sys.executable, "-m", "inventory_server.sync", "--data-root", directory, "--port", "0",
+                 "--tls-cert-file", str(certificate), "--tls-key-file", str(key)],
+                cwd=PYTHON, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                with ThreadPoolExecutor(max_workers=1) as threads:
+                    port = json.loads(threads.submit(process.stdout.readline).result(timeout=20))["port"]
+                context = ssl.create_default_context(cafile=str(certificate))
+                with closing(http.client.HTTPSConnection("127.0.0.1", port, context=context, timeout=10)) as client:
+                    client.request("GET", "/health/live")
+                    response = client.getresponse()
+                    self.assertEqual((response.status, response.read()), (200, b'{"status":"ok"}'))
+                with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as plain:
+                    with self.assertRaises((http.client.HTTPException, ConnectionError)):
+                        plain.request("GET", "/health/live")
+                        plain.getresponse().read()
+            finally:
+                process.terminate()
+                process.wait(timeout=15)
+                process.stdout.close()
+                process.stderr.close()
 
     def test_invalid_configuration_stops_without_leaking_the_url(self) -> None:
         with TemporaryDirectory() as directory:

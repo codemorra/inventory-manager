@@ -42,14 +42,16 @@ def run_app(application, sent: list[dict]) -> None:
 
 
 def request(
-    app, method: str, path: str, *, headers: dict[str, str] | None = None, body: bytes | None = None
+    app, method: str, path: str, *, headers: dict[str, str] | None = None, body: bytes | None = None,
+    client: str = "127.0.0.1",
 ) -> tuple[int, dict[str, str], bytes]:
     """Send one request and return status, lowercase headers and the complete body.
 
     A ``body``, even an empty one, is sent with its ``Content-Length``; ``path`` may carry a query.
+    ``client`` is the peer address the server sees.
     """
     sent: list[dict] = []
-    run_app(exchange(app, method, path, sent, headers=headers, body=body), sent)
+    run_app(exchange(app, method, path, sent, headers=headers, body=body, client=client), sent)
     return response(sent)
 
 
@@ -63,7 +65,7 @@ def response(sent: list[dict]) -> tuple[int, dict[str, str], bytes]:
 
 async def exchange(
     app, method: str, path: str, sent: list[dict], *, headers: dict[str, str] | None = None,
-    body: bytes | None = None,
+    body: bytes | None = None, client: str = "127.0.0.1",
 ) -> None:
     """Send one request on the running loop and collect the response messages in ``sent``."""
     path, _, query = path.partition("?")
@@ -76,7 +78,7 @@ async def exchange(
     scope = {
         "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
         "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
-        "root_path": "", "headers": raw_headers, "client": ("127.0.0.1", 50000),
+        "root_path": "", "headers": raw_headers, "client": (client, 50000),
         "server": ("127.0.0.1", PORT),
     }
     messages = [{"type": "http.request", "body": body or b"", "more_body": False}]

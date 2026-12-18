@@ -26,13 +26,15 @@ class IncompatibleDatabase(ValueError):
 def create_database_engine(paths: ServerPaths, url: URL | None, **options: object) -> Engine:
     """Return the engine for the PostgreSQL ``url``, or for the SQLite file below the root.
 
-    The engine connects lazily. SQLite connections enforce foreign keys and wait for locks;
+    The engine connects lazily and never shows statement parameters in errors or logs, as they can hold
+    credential check values. SQLite connections enforce foreign keys and wait for locks;
     a transaction starts with ``BEGIN IMMEDIATE`` when its connection was opened through
     :func:`write_connection`.
 
     Args:
         options: Passed to ``create_engine``.
     """
+    options = {"hide_parameters": True, **options}
     if url is not None:
         return create_engine(url, pool_pre_ping=True, **options)
     engine = create_engine(URL.create("sqlite", database=str(paths.database)), **options)

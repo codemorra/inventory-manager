@@ -2,11 +2,19 @@
 
 The database password never has a command-line option, because arguments are visible in process
 listings; ``INVENTORY_DATABASE_URL`` carries a PostgreSQL URL, and without it SQLite below the root is used.
+
+Exposure rule (:func:`check_exposure`): a listener serves TLS itself (certificate and key file), or
+plain HTTP on a loopback address, or plain HTTP behind trusted proxies, which must then forward every
+API request as ``https`` (``http.HttpsOnly``). Any other plain listener refuses to start, so a
+misconfiguration never sends device credentials unencrypted over a network.
 """
 
 import argparse
+import ipaddress
 import os
 import re
+import ssl
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +42,18 @@ class ServerConfiguration:
     host: str
     port: int
     log_level: str
+    tls_cert_file: Path | None = None
+    tls_key_file: Path | None = None
+    trusted_proxies: tuple[str, ...] = ()
+
+    @property
+    def tls(self) -> bool:
+        return self.tls_cert_file is not None
+
+    @property
+    def behind_proxy(self) -> bool:
+        """Plain HTTP on a non-loopback listener, allowed only behind trusted proxies."""
+        return not self.tls and not is_loopback(self.host)
 
 
 def _present(environment: Mapping[str, str], name: str) -> str | None:
@@ -67,11 +87,74 @@ def parse_database_url(value: str) -> URL:
     return url.set(drivername=POSTGRESQL_DRIVER)
 
 
+def is_loopback(host: str) -> bool:
+    """Whether the listening address ``host`` is ``localhost`` or a loopback IP literal."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def parse_trusted_proxies(value: str) -> tuple[str, ...]:
+    """Parse comma-separated IP addresses and networks.
+
+    Raises:
+        ValueError: An entry is empty or not an address or network.
+    """
+    networks = []
+    for entry in value.split(","):
+        try:
+            networks.append(str(ipaddress.ip_network(entry.strip())))
+        except ValueError:
+            raise ValueError("INVENTORY_TRUSTED_PROXIES must list IP addresses or networks, separated by commas.") from None
+    return tuple(networks)
+
+
+def check_exposure(configuration: ServerConfiguration) -> None:
+    """Refuse a plain listener on a network address without trusted proxies.
+
+    Raises:
+        ValueError: With the reason and what to configure instead.
+    """
+    if configuration.behind_proxy and not configuration.trusted_proxies:
+        raise ValueError(
+            "Plain HTTP is only served on a loopback address or behind INVENTORY_TRUSTED_PROXIES; "
+            "configure --tls-cert-file and --tls-key-file otherwise."
+        )
+
+
+def check_tls_files(configuration: ServerConfiguration) -> None:
+    """Refuse a key file readable by others and load the pair once, so a broken pair stops startup early.
+
+    Raises:
+        ValueError: The key file is readable by group or others (POSIX).
+        OSError, ssl.SSLError: A file is missing, unreadable or does not match.
+    """
+    if not configuration.tls:
+        return
+    if os.name == "posix" and configuration.tls_key_file.stat().st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise ValueError("The TLS key file must be readable by its owner only (chmod 600).")
+    ssl.create_default_context(ssl.Purpose.CLIENT_AUTH).load_cert_chain(
+        configuration.tls_cert_file, configuration.tls_key_file,
+    )
+
+
+def _file(value: str | None, name: str) -> Path | None:
+    if value is None:
+        return None
+    if not os.path.isabs(value) or "\0" in value:
+        raise ValueError(f"{name} must be an absolute path.")
+    return Path(value)
+
+
 def load_configuration(args: argparse.Namespace, environment: Mapping[str, str]) -> ServerConfiguration:
     """Combine options and environment variables; an option wins over its variable.
 
     Args:
-        args: Parsed ``data_root``, ``host``, ``port`` and ``log_level``; ``None`` when absent.
+        args: Parsed ``data_root``, ``host``, ``port``, ``log_level``, ``tls_cert_file`` and
+            ``tls_key_file``; ``None`` when absent.
 
     Raises:
         ValueError: A required value is missing, or a value is empty, relative or invalid.
@@ -92,10 +175,24 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
     if level not in LOG_LEVELS:
         raise ValueError(f"The log level must be one of {', '.join(LOG_LEVELS)}.")
     url = _present(environment, "INVENTORY_DATABASE_URL")
+    certificate = _file(
+        args.tls_cert_file if args.tls_cert_file is not None else _present(environment, "INVENTORY_TLS_CERT_FILE"),
+        "The TLS certificate file",
+    )
+    key = _file(
+        args.tls_key_file if args.tls_key_file is not None else _present(environment, "INVENTORY_TLS_KEY_FILE"),
+        "The TLS key file",
+    )
+    if (certificate is None) != (key is None):
+        raise ValueError("TLS needs both a certificate file and a key file.")
+    proxies = _present(environment, "INVENTORY_TRUSTED_PROXIES")
     return ServerConfiguration(
         root=Path(os.path.abspath(data)),
         database_url=parse_database_url(url) if url is not None else None,
         host=host or DEFAULT_HOST,
         port=port,
         log_level=level,
+        tls_cert_file=certificate,
+        tls_key_file=key,
+        trusted_proxies=parse_trusted_proxies(proxies) if proxies is not None else (),
     )

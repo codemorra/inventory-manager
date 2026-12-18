@@ -85,19 +85,26 @@ A server root is separate from a Local root: startup refuses a root with Local m
 changes anything, and a second server on the same root is refused by its exclusive lock
 (`config/.server-lock.sqlite`).
 
-| Option        | Variable                 | Meaning                                                                                   |
-| ------------- | ------------------------ | ----------------------------------------------------------------------------------------- |
-| `--data-root` | `INVENTORY_DATA_DIR`     | Absolute application root (`config/`, `logs/`, `data/`); required                         |
-| —             | `INVENTORY_DATABASE_URL` | PostgreSQL URL (`postgresql://user:password@host/db`); without it SQLite `data/server.db` |
-| `--host`      | `INVENTORY_HOST`         | Listening address, default `127.0.0.1`; TLS may end at the operator's proxy               |
-| `--port`      | `INVENTORY_PORT`         | Listening port, default 8000 (`0` selects a free port)                                    |
-| `--log-level` | `INVENTORY_LOG_LEVEL`    | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                                         |
+| Option                              | Variable                                            | Meaning                                                                                   |
+| ----------------------------------- | --------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `--data-root`                       | `INVENTORY_DATA_DIR`                                | Absolute application root (`config/`, `logs/`, `data/`); required                         |
+| —                                   | `INVENTORY_DATABASE_URL`                            | PostgreSQL URL (`postgresql://user:password@host/db`); without it SQLite `data/server.db` |
+| `--host`                            | `INVENTORY_HOST`                                    | Listening address, default `127.0.0.1`; TLS may end at the operator's proxy               |
+| `--port`                            | `INVENTORY_PORT`                                    | Listening port, default 8000 (`0` selects a free port)                                    |
+| `--log-level`                       | `INVENTORY_LOG_LEVEL`                               | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                                         |
+| `--tls-cert-file`, `--tls-key-file` | `INVENTORY_TLS_CERT_FILE`, `INVENTORY_TLS_KEY_FILE` | PEM certificate chain and owner-only key; the server then speaks HTTPS                    |
+| —                                   | `INVENTORY_TRUSTED_PROXIES`                         | Comma-separated proxy addresses or networks whose `X-Forwarded-For`/`-Proto` are used     |
+
+The server serves HTTPS itself, or plain HTTP on a loopback address, or plain HTTP behind the
+trusted proxies; any other plain listener refuses to start. Behind proxies every `/api/` request
+must arrive forwarded as `https` (`403 https_required` otherwise), so device credentials never
+cross a network unencrypted. API responses are `Cache-Control: no-store`, request bodies are
+limited to 64 KiB and errors are `{"detail": {"code", "message"}}`.
 
 The database URL has no command-line option, because arguments are visible in process listings;
 it never appears in logs, errors or readiness answers. Logs are one JSON object per line in
-`logs/inventory-server.log` (1 MB, five rotated files). Until authentication exists the only routes
-are `GET /health/live` and `GET /health/ready`; everything else answers 404 and no Local system
-route exists. Readiness answers 200 only if the database answers, the schema is current, the
+`logs/inventory-server.log` (1 MB, five rotated files). The only routes are `GET /health/live` and
+`GET /health/ready`; everything else answers 404 and no Local system route exists. Readiness answers 200 only if the database answers, the schema is current, the
 original storage `data/originals` accepts writes and `config/recovery-pending` is absent; otherwise
 503 with a status per check. The readiness event on standard output is
 `{"event": "ready", "port": N, "profile": "sync", "database": "initialized"}`. A stop by signal ends the process with that signal,

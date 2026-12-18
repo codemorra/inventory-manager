@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import commands
 from .app import Profile, create_app
-from .configuration import load_configuration
+from .configuration import check_exposure, check_tls_files, load_configuration
 from .database import create_database_engine, prepare_database
 from .health import readiness_checks
 from .logs import configure_logging
@@ -77,6 +77,8 @@ def parser_for(profile: Profile) -> argparse.ArgumentParser:
     parser.add_argument("--host", help="Listening address (default: INVENTORY_HOST, else 127.0.0.1)")
     parser.add_argument("--port", type=int, help="Listening port (default: INVENTORY_PORT, else 8000; 0 selects a free port)")
     parser.add_argument("--log-level", help="DEBUG, INFO, WARNING, ERROR or CRITICAL (default: INVENTORY_LOG_LEVEL)")
+    parser.add_argument("--tls-cert-file", help="TLS certificate chain, PEM (default: INVENTORY_TLS_CERT_FILE)")
+    parser.add_argument("--tls-key-file", help="TLS private key, PEM, owner-only (default: INVENTORY_TLS_KEY_FILE)")
     # After a command name the root option may follow again; SUPPRESS keeps a value given before it.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--data-root", default=argparse.SUPPRESS, help="Application root (default: INVENTORY_DATA_DIR)")
@@ -109,6 +111,8 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
     logged = False
     try:
         configuration = load_configuration(args, os.environ)
+        check_exposure(configuration)
+        check_tls_files(configuration)
         paths = ServerPaths(configuration.root)
         check_root(paths)
         create_directories(paths)
@@ -119,12 +123,16 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
             try:
                 state = prepare_database(engine)
                 logger.info("Database prepared", extra={"database": state})
-                app = create_app(profile, readiness_checks(paths, engine))
+                app = create_app(
+                    profile, readiness_checks(paths, engine), configuration.trusted_proxies, configuration.behind_proxy,
+                )
+                tls = {"ssl_certfile": configuration.tls_cert_file, "ssl_keyfile": configuration.tls_key_file} if configuration.tls else {}
                 family = socket.AF_INET6 if ":" in configuration.host else socket.AF_INET
                 with closing(socket.create_server((configuration.host, configuration.port), family=family)) as listener:
+                    # Forwarded headers are handled by the application, only from trusted proxies.
                     config = uvicorn.Config(
                         app, port=listener.getsockname()[1], proxy_headers=False, access_log=False, loop="asyncio",
-                        http="h11", ws="none", log_config=None,
+                        http="h11", ws="none", log_config=None, **tls,
                     )
                     ReadyServer(config, profile, state).run(sockets=[listener])
             finally:
