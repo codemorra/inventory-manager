@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
+from .api import Access, device_router, install_device_errors
 from .health import Check, OK, run_checks
 from .http import ApiHeaders, HttpsOnly, install_errors
 
@@ -19,11 +20,13 @@ Profile = Literal["sync"]
 
 
 def create_app(
-    profile: Profile, checks: tuple[Check, ...], trusted_proxies: tuple[str, ...] = (), https_only: bool = False,
+    profile: Profile, checks: tuple[Check, ...], access: Access, trusted_proxies: tuple[str, ...] = (),
+    https_only: bool = False,
 ) -> FastAPI:
     """Create the application for ``profile``.
 
     Args:
+        access: Database and limiters of the device API.
         trusted_proxies: IP addresses and networks whose ``X-Forwarded-For``/``X-Forwarded-Proto`` are used.
         https_only: Refuse API requests not forwarded as ``https`` (plain listener behind proxies).
     """
@@ -42,7 +45,9 @@ def create_app(
             status_code=200 if passed else 503, headers={"Cache-Control": "no-store"},
         )
 
+    app.include_router(device_router(access))
     install_errors(app)
+    install_device_errors(app)
     app.add_middleware(ApiHeaders)
     if https_only:
         app.add_middleware(HttpsOnly)
