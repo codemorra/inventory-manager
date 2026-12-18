@@ -1,4 +1,4 @@
-"""Schema family of the Sync and Full servers (SQLAlchemy Core).
+"""Schema family of the Sync server (SQLAlchemy Core).
 
 The same tables exist on SQLite (exactly one account) and PostgreSQL (one or more accounts); the
 migration chain in ``migrations/`` creates them. Every row below an account carries ``account_id``

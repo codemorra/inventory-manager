@@ -147,9 +147,9 @@ class SchemaTests:
         with engines[0].connect() as connection:
             self.assertEqual(connection.execute(text("SELECT count(*) FROM server_identity")).scalar_one(), 1)
 
-    def test_sync_and_full_use_the_same_database_and_keep_the_server_identity(self) -> None:
+    def test_restarts_use_the_same_database_and_keep_the_server_identity(self) -> None:
         identities = []
-        for profile, expected in (("sync", "initialized"), ("full", "existing"), ("sync", "existing")):
+        for profile, expected in (("sync", "initialized"), ("sync", "existing"), ("sync", "existing")):
             with serving(profile, self.root, self.environment()) as readiness:
                 self.assertEqual((readiness["profile"], readiness["database"]), (profile, expected))
                 with closing(http.client.HTTPConnection("127.0.0.1", readiness["port"], timeout=5)) as client:
