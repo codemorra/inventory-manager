@@ -25,7 +25,7 @@ answers `{"status":"ok"}` like the TypeScript backend.
 installed as `inventory_local/drizzle`) stay byte-exact, as does their ledger
 `__drizzle_migrations`. On top of their head, Local has its own Alembic chain in
 `inventory_local/migrations` (revision `0001` = Drizzle head, `0002` sync client
-tables, `0003` order keys and change capture) with its own `alembic_version`; its revisions are fixed SQL text, so the
+tables, `0003` order keys and change capture, `0004` base without server revision) with its own `alembic_version`; its revisions are fixed SQL text, so the
 stored schema never depends on the installed Alembic or SQLAlchemy version.
 At every start the database must equal an in-memory build of a state this
 version knows: empty, a Drizzle prefix, the Drizzle head or a known Local
@@ -99,6 +99,7 @@ command-line option wins over its variable:
 | `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness, accounts, devices, files, sync service and operator commands.                                          |
 | `inventory_local.sqlite`                             | Port implementation on the Local schema (unchanged Drizzle tables plus Local revisions).                                                                                                          |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
+| `inventory_local.sync`                               | Sync client: local projection, remote apply, sync state, transport, originals and the sync run (see "Local sync client").                                                                         |
 | `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
 
 The API follows the TypeScript backend: JSON written like `JSON.stringify`
@@ -497,6 +498,90 @@ in one of three places:
 
 The keychain is consulted only once a credential is stored or must be read. A credential the
 keychain can no longer decrypt is reported without its content; pair the device again.
+
+## Local sync client
+
+The Local backend synchronizes its data with one Sync server account (contract 1,
+`contracts/sync/spec.md`); the sync runs only inside the Local backend process. This version has no
+route, timer or UI for it: `app.state.sync` (`inventory_local.sync.runner.SyncRunner`) starts a run
+or a first binding internally. Without a binding every Local function behaves as before.
+
+**Sync state** (Local revisions `0002`–`0004`): `sync_binding` (origin, account data ID and
+generation, device ID, state `active`/`paused`/`locked` with reason and missing capabilities,
+cursor, feed position, last used device sequence), `sync_base` (the last confirmed document of
+every object as canonical text with its content hash), `sync_marks` (unconfirmed local changes
+with a change counter and edit base), `sync_operations` with `sync_operation_objects` (outgoing
+operations, persisted before the first send, with their answer), `sync_cases` (cases received
+from the server), `sync_protected_originals` (originals an operation or a case still needs) and
+`sync_integrity_reports` (local objects that cannot be published: `missing-hash`,
+`duplicate-cell`, `unsupported-requires`, `original-missing`, `batch-limit`). Each changes in one
+local transaction together with what it describes.
+
+**Change capture.** Triggers on the domain tables mark every changed synchronized object (group,
+inventory, field, option, template, item including its cells, bound attachment) in `sync_marks`
+in the same transaction, with the next value of `sync_clock`, whatever wrote the row (routes,
+imports, templates, cascades, example data, raw SQL). Only content columns count; views,
+settings, revisions, times and positions are never marked. Items, fields and options carry an
+`order_key` (contract section 5.8) that follows the integer positions of the 1.1.0 API: before
+every write transaction commits, the containers whose rows were inserted or moved get keys in
+position order, keeping a longest increasing run, so only created or moved rows get new keys.
+Rows that received equal keys from two devices keep them until their container changes locally;
+then one of them gets a new key (a move that keeps the order).
+
+**A run** (`SyncEngine.run`): hello with the binding → resend an unanswered pending operation
+(same sequence and payload) → read the feed to its head (a complete snapshot without cursor or
+after `cursor-expired`/`invalid-cursor`) → build a batch from the marks → persist it → send it →
+read the feed → … → let objects of answered operations follow the confirmed state → confirm the
+applied position and the highest answered sequence; answered operations up to the confirmed
+lower bound are dropped. After the handshake the local sequence must equal the server's
+`device.last_sequence`, or the pending operation must be the next one; otherwise the binding
+pauses (`sequence-mismatch`). A sequence is never reused for another payload; an operation the
+server refused without consuming it (`cursor-expired`) is rebuilt with the same sequence.
+
+- **Remote apply** (`sync/apply.py`) writes documents with their UUIDs and stored values, without
+  today's input rules, and advances local item, configuration and template revisions, so an open
+  editor gets the existing revision conflict. A feed page or snapshot, its base documents and the
+  new position commit in one transaction, after the originals it needs are verified locally; a
+  document whose `requires` names a capability this version lacks locks the binding
+  (`unsupported-requires`) without moving the position. A marked object is not overwritten: its
+  base advances and the document the local change was made on stays as edit base, sent as `base`
+  override with the next batch so the server merges against it (also after a snapshot). Remote
+  apply marks nothing. Absence from a page or snapshot never deletes.
+- **Batches** hold at most `max_batch_objects` objects and `max_message_bytes`: live changes in
+  kind order (an item with its new attachments), then deletions children first. A local object is
+  projected from its rows plus the members of its base this version does not know, byte-exact. An
+  `ok` answer is stored and clears every mark not changed again since the batch was built (a
+  newer change keeps the proposed document as its edit base). A proposal the server withheld into
+  a case leaves the confirmed state; the device's rows follow it and the case keeps the
+  alternative.
+- **Answers**: `missing-file` → upload the listed originals and resend; `busy`, a transport error
+  or a failed transfer → end the run, keep the operation; `sequence-gap` → resend from
+  `expected` if that operation is pending, else pause; `replay-mismatch`, `sequence-compacted`,
+  `invalid-message` → pause; `unsupported-contract`, `client-update-required`,
+  `server-update-required` → `locked`; `generation-changed`, `foreign-account-data`,
+  `unknown-generation`, `unknown-device` and `401` → `paused`. A paused or locked binding runs no
+  more requests; local work and capture continue.
+- **Originals**: before a batch the original of every attachment it makes live is verified (size,
+  SHA-256); a missing one holds back the item with its attachments and is reported. Uploads use
+  the server file protocol (create, `PATCH` with `Upload-Offset`, `HEAD` after a lost request,
+  complete). An attachment received for the first time is copied from a local original with the
+  same verified content or downloaded by its SHA-256 into `<id>.upload` (resumed with one byte
+  range), verified and published as `<id>.blob` before the apply commits. Originals of pending
+  operations and stored open cases are protected from cleanup (also after unbinding) and included
+  in Local backups.
+- **Transport**: `HttpsTransport` sends requests only to the bound origin over TLS (system trust
+  plus `--server-ca-file`), with the stored device credential, without following redirects and
+  with an answer size limit. Tests drive the real server app in-process.
+
+**First binding** (`bind_first`) is possible when one side is empty: local data and empty server
+account data → bind at the snapshot's position and propose every active local object; empty local
+data → bind and apply the snapshot. Data on both sides is refused (`data-on-both-sides`). A new
+binding starts from fresh sync state and continues after the server's `device.last_sequence`. A
+backup restore removes the binding (see "Backups and restore").
+
+At most one run per data root runs at a time; a run does not start during an exclusive storage
+operation, and such an operation waits for a running run. Each run logs one line with its outcome
+and counts, each refusal its code, `head` and `retained_after`; never content or secrets.
 
 ## API coverage
 

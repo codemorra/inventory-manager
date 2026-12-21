@@ -27,6 +27,7 @@ from .routes.device_credentials import device_credential_routes
 from .runtime import RequestBarrier, Runtime, StorageOperations
 from .settings import Settings
 from .sqlite import SqliteStore
+from .sync.runner import SyncRunner
 from .table_imports import TableImports
 from .updates import UpdateChecker
 from .version import application_version
@@ -54,7 +55,8 @@ def create_app(
     """Create the Local API for an already-bound loopback port and validated database.
 
     ``app.state.stop`` begins an orderly shutdown; the server awaits it before it stops
-    accepting connections and drains running requests.
+    accepting connections and drains running requests. ``app.state.sync`` starts sync runs
+    (``sync.runner.SyncRunner``).
 
     Args:
         paths: The prepared active locations, shared by every service and switched by a relocation.
@@ -183,7 +185,8 @@ def create_app(
         store, originals, exports, imports, tables, catalog, restores, operations, automatic, settings, locations,
         updates,
     )
-    api.include_router(device_credential_routes(credentials or CredentialStore(), server_ca_file))
+    credentials = credentials or CredentialStore()
+    api.include_router(device_credential_routes(credentials, server_ca_file))
 
     def operational_routes(assets: Path | None) -> ApiRouter:
         router = ApiRouter()
@@ -203,6 +206,8 @@ def create_app(
         # Operational endpoints stay available outside the API prefix; the assets do not.
         app.include_router(operational_routes(None))
     app.state.stop = stop
+    # Sync runs of this root; started internally only (no route in this version).
+    app.state.sync = SyncRunner(runtime, store, originals, credentials, server_ca_file)
 
     def api_path(path: str) -> str | None:
         """Return the path below the API mount, or ``None`` outside the API."""

@@ -294,7 +294,7 @@ class RestoreMigrationTest(BackupFixture):
                     cursor, position, last_sequence)
                 VALUES (1, 'https://sync.example', 'd0000000-0000-4000-8000-000000000001', 1,
                     'e0000000-0000-4000-8000-000000000001', '{STAMP}', 'active', 'c1.x', 4, 2);
-                INSERT INTO sync_base VALUES ('inventory', '{self.inventory["id"]}', '{{}}', '{"0" * 64}', 1, 0);
+                INSERT INTO sync_base VALUES ('inventory', '{self.inventory["id"]}', '{{}}', '{"0" * 64}', 0);
                 INSERT OR REPLACE INTO sync_marks VALUES ('inventory', '{self.inventory["id"]}', 1, NULL);
                 INSERT INTO sync_operations VALUES (3, '{{}}', '{"1" * 64}', 'pending', NULL, '{STAMP}', NULL);
                 INSERT INTO sync_operation_objects VALUES (3, 'inventory', '{self.inventory["id"]}', 1);
