@@ -32,8 +32,8 @@ def change(document: dict) -> ObjectChange:
     return ObjectChange(kind, document)
 
 
-class SyncTests:
-    """Sync rules of both dialects; mixed with a database class."""
+class SyncFixture:
+    """An account with one paired device and the sync API; mixed with a database class."""
 
     def setUp(self) -> None:
         self.setUpDatabase()
@@ -63,9 +63,9 @@ class SyncTests:
         status, _, content = self.call(method, path, body, **options)
         return status, json.loads(content)
 
-    def hello(self, account_data: object = None, **members) -> tuple[int, dict]:
+    def hello(self, account_data: object = None, device: dict | None = None, **members) -> tuple[int, dict]:
         message = {"contract": 1, "contracts": [1], "capabilities": [], "requires": [], "account_data": account_data, **members}
-        return self.answer("POST", "/api/v1/sync/hello", message)
+        return self.answer("POST", "/api/v1/sync/hello", message, bearer=(device or self.device)["credential"])
 
     def publish(self, *documents: dict, account: str | None = None) -> None:
         with account_transaction(self.db, account or self.home.id, 1) as transaction:
@@ -94,6 +94,10 @@ class SyncTests:
 
     def feed(self, cursor: str, max_objects: int = 1000) -> dict:
         return json.loads(sync_service.feed_page(self.db, self.home.id, cursor, max_objects).body())
+
+
+class SyncTests(SyncFixture):
+    """Sync rules of both dialects; mixed with a database class."""
 
     # Handshake.
 

@@ -582,6 +582,68 @@ replay is recognized by its receipt even if the data meanwhile returned to
 its earlier value through another device; comparing today's value,
 timestamps or ETags is not sufficient.
 
+Message: `{"contract", "device_id", "generation", "sequence",
+"payload_sha256", "payload"}`. `payload` has a `type`; contract 1 defines
+`batch` (below) and `resolution` (section 10.2). The answer of an applied
+operation is stored as its receipt and sent unchanged on every replay. An
+operation refused with `invalid-message` (also for a payload whose hash does
+not match), `server-update-required`, `cursor-expired`, `missing-file` or
+`busy` writes nothing and consumes no sequence: the device fixes, waits or
+uploads and sends the same sequence again.
+
+### 11.5 Batches
+
+A batch proposes changes against the device's base; the server merges it
+(section 9) inside the operation. Vectors: `vectors/protocol.json`
+(`bases`, `batches`).
+
+`{"type": "batch", "base_position", "base", "changes", "requires"}`:
+
+- `base_position` is the feed position the device's base was confirmed at
+  (the `position` of its last applied feed page or snapshot).
+- `base` (optional) maps object IDs to the device's base document where it
+  differs from the state at `base_position`: a document, a tombstone or
+  `{"kind", "id", "absent": true}` for an object the base lacks. A device that
+  read a snapshot after `cursor-expired` or after a long time offline sends
+  the snapshot's position together with the base it really had, so its
+  changes are merged against that base.
+- `changes` lists the proposed documents and tombstones, each object once.
+- `requires` (optional) lists capabilities the whole batch needs.
+
+The server checks before it reads any document: malformed members, more than
+`max_batch_objects` objects in `base` and `changes` together, or a
+structurally invalid document is `invalid-message`. Structural validity means
+the members of section 5 with their types (strings, `null` where allowed,
+lowercase UUIDs, booleans, integers, valid order keys, a lowercase SHA-256 and
+a size for attachments), the kind and ID of the document, and no other field
+type than those of contract 1 unless its `requires` names it; today's input
+rules never apply and further members are kept. A capability in `requires`
+of the batch or of a document that the server does not support is
+`server-update-required` with `missing`. A `base_position` beyond the head is
+`invalid-message`, one before `retained_after` is `cursor-expired` (with
+`head` and `retained_after`).
+
+The base is the state at `base_position` (for each object changed later the
+document before its first later entry; objects created later are absent),
+overlaid by `base`. An override for an object the server does not know, or of
+another kind, is `invalid-message`. The server merges `changes` onto its
+confirmed state relative to that base, publishes every object whose merged
+document differs, opens every case of the merge (section 10.1) and publishes
+the next version of every open case that lists a changed object, all in one
+commit. `precondition-failed` is not used by batches.
+
+Files: every live attachment that the batch makes new needs its original on
+the server, and so does every original an opened case lists. If any is
+missing, the batch is refused with `missing-file` and `files`, the sorted
+SHA-256 values to upload; the device uploads them and sends the same operation
+again. An attachment deleted through sync keeps its original until the feed
+entry of its deletion is compacted.
+
+Answer (`status` `ok`): `position` (the head after the commit), `changed`
+(`kind`, `id` and new `revision` of every published object) and `cases` (`id`
+and `version` of every opened or updated case). Documents arrive through the
+feed.
+
 ## 12. Error codes
 
 Stable codes and what the receiving peer does next. Vectors list the same
@@ -612,3 +674,4 @@ catalogue.
 | `number-exhausted`       | decide differently (no safe number left)                  |
 | `precondition-failed`    | the confirmed state changed: merge against it (section 9) |
 | `busy`                   | retry the same request later                              |
+| `missing-file`           | upload the listed originals, then resend the operation    |

@@ -48,10 +48,14 @@ COUNTER_MAX = 2**53 - 1
 
 @dataclass(frozen=True, slots=True)
 class Answer:
-    """A sync answer: its members and, for pages, the canonical texts of the documents in ``objects``."""
+    """A sync answer: its members and, for pages, the canonical texts of the documents in ``objects``.
+
+    ``stored`` is the complete text of an answer kept as a receipt; it is sent unchanged.
+    """
 
     members: dict[str, Any]
     documents: list[str] | None = field(default=None)
+    stored: str | None = field(default=None)
 
     @property
     def error(self) -> str | None:
@@ -59,6 +63,8 @@ class Answer:
 
     def body(self) -> bytes:
         """The JSON body with ``contract``; stored documents are inserted as stored, not re-encoded."""
+        if self.stored is not None:
+            return self.stored.encode("utf-8")
         text = canonical_text({"contract": CONTRACT, **self.members})
         if self.documents is not None:
             text = f'{text[:-1]},"objects":[{",".join(self.documents)}]}}'
@@ -265,22 +271,36 @@ def _entry_documents(connection: Connection, account_id: str, generation: int, p
 
 # Snapshots.
 
-def first_changes_after(
-    connection: Connection, account_id: str, generation: int, position: int,
-) -> dict[tuple[str, str], tuple[int, bool]]:
-    """Per object changed after ``position``: its first entry's position and whether that entry created it."""
+def _first_entries(account_id: str, generation: int, position: int, *columns):
+    """Select ``columns`` of the first feed entry after ``position`` of every object changed since."""
     firsts = (
         select(feed_entries.c.kind, feed_entries.c.object_id, func.min(feed_entries.c.position).label("position"))
         .where(feed_entries.c.account_id == account_id, feed_entries.c.generation == generation, feed_entries.c.position > position)
         .group_by(feed_entries.c.kind, feed_entries.c.object_id)
         .subquery()
     )
-    rows = connection.execute(
-        select(firsts.c.kind, firsts.c.object_id, firsts.c.position, feed_entries.c.before_document.is_(None))
+    return (
+        select(firsts.c.kind, firsts.c.object_id, firsts.c.position, *columns)
         .join(feed_entries, (feed_entries.c.account_id == account_id) & (feed_entries.c.generation == generation)
               & (feed_entries.c.position == firsts.c.position))
     )
+
+
+def first_changes_after(
+    connection: Connection, account_id: str, generation: int, position: int,
+) -> dict[tuple[str, str], tuple[int, bool]]:
+    """Per object changed after ``position``: its first entry's position and whether that entry created it."""
+    rows = connection.execute(_first_entries(account_id, generation, position, feed_entries.c.before_document.is_(None)))
     return {(row[0], row[1]): (row[2], bool(row[3])) for row in rows}
+
+
+def first_documents_after(
+    connection: Connection, account_id: str, generation: int, position: int,
+) -> list[tuple[str, str, str | None]]:
+    """``(kind, id, document before)`` of the first entry after ``position`` of every object changed since,
+    in feed order; the document is ``None`` if that entry created the object."""
+    rows = connection.execute(_first_entries(account_id, generation, position, feed_entries.c.before_document))
+    return [(row[0], row[1], row[3]) for row in sorted(rows, key=lambda row: row[2])]
 
 
 def documents_at(

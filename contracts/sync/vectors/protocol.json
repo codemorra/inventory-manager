@@ -1564,6 +1564,667 @@
     {
       "code": "busy",
       "action": "retry"
+    },
+    {
+      "code": "missing-file",
+      "action": "upload"
+    }
+  ],
+  "bases": [
+    {
+      "name": "state at an older position from the first later entry of each object",
+      "current": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "a3"
+        },
+        "60000000-0000-4000-8000-000000000002": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "name": "b1"
+        },
+        "60000000-0000-4000-8000-000000000003": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000003",
+          "name": "c1"
+        }
+      },
+      "later": [
+        {
+          "id": "60000000-0000-4000-8000-000000000001",
+          "before": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "a1"
+          }
+        },
+        {
+          "id": "60000000-0000-4000-8000-000000000003",
+          "before": null
+        },
+        {
+          "id": "60000000-0000-4000-8000-000000000001",
+          "before": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "a2"
+          }
+        }
+      ],
+      "overrides": {},
+      "expected": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "a1"
+        },
+        "60000000-0000-4000-8000-000000000002": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "name": "b1"
+        }
+      }
+    },
+    {
+      "name": "a later revived tombstone is a tombstone at the base",
+      "current": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "back"
+        }
+      },
+      "later": [
+        {
+          "id": "60000000-0000-4000-8000-000000000001",
+          "before": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "deleted": true
+          }
+        }
+      ],
+      "overrides": {},
+      "expected": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      }
+    },
+    {
+      "name": "overrides replace documents and absent markers remove them",
+      "current": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "now"
+        },
+        "60000000-0000-4000-8000-000000000002": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "name": "b"
+        },
+        "60000000-0000-4000-8000-000000000003": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000003",
+          "name": "c"
+        }
+      },
+      "later": [
+        {
+          "id": "60000000-0000-4000-8000-000000000001",
+          "before": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "then"
+          }
+        }
+      ],
+      "overrides": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "device base"
+        },
+        "60000000-0000-4000-8000-000000000002": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "absent": true
+        },
+        "60000000-0000-4000-8000-000000000003": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000003",
+          "deleted": true
+        }
+      },
+      "expected": {
+        "60000000-0000-4000-8000-000000000001": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "device base"
+        },
+        "60000000-0000-4000-8000-000000000003": {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000003",
+          "deleted": true
+        }
+      }
+    }
+  ],
+  "batches": [
+    {
+      "name": "changes against a retained base",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "base overrides with an absent marker",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ],
+        "base": {
+          "60000000-0000-4000-8000-000000000002": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000002",
+            "absent": true
+          }
+        }
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "historically valid values are accepted",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": ""
+          },
+          {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": " x ",
+            "field_type": "text",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0,
+            "order_key": "a",
+            "future": 1
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "an optional capability the server supports",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ],
+        "requires": ["files.resume"]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "base and changes over the batch limit",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ],
+        "base": {
+          "60000000-0000-4000-8000-000000000002": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000002",
+            "name": "b"
+          },
+          "60000000-0000-4000-8000-000000000003": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000003",
+            "name": "c"
+          }
+        }
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "an object changed twice",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          },
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "y"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a base key that is not the document ID",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ],
+        "base": {
+          "60000000-0000-4000-8000-000000000002": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000003",
+            "name": "c"
+          }
+        }
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a document without a member of its kind",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": "Ort",
+            "field_type": "text",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a boolean where an integer belongs",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": "Ort",
+            "field_type": "text",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": true,
+            "order_key": "a"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a tombstone with content",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "deleted": true,
+            "name": "x"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "an absent marker as a change",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "absent": true
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a field type of a later contract without requires",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": "Ort",
+            "field_type": "rating",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0,
+            "order_key": "a"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a document requiring an unsupported capability",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "name": "Ort",
+            "field_type": "rating",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0,
+            "order_key": "a",
+            "requires": ["field-type.rating"]
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "server-update-required",
+        "missing": ["field-type.rating"]
+      }
+    },
+    {
+      "name": "a batch requiring an unsupported capability",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ],
+        "requires": ["merge.v2"]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "server-update-required",
+        "missing": ["merge.v2"]
+      }
+    },
+    {
+      "name": "unsorted requires",
+      "payload": {
+        "type": "batch",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ],
+        "requires": ["b", "a"]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a base position beyond the head",
+      "payload": {
+        "type": "batch",
+        "base_position": 6,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a base position no longer retained",
+      "payload": {
+        "type": "batch",
+        "base_position": 1,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "cursor-expired"
+      }
+    },
+    {
+      "name": "another payload type",
+      "payload": {
+        "type": "resolution",
+        "base_position": 3,
+        "changes": [
+          {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001",
+            "name": "x"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 2,
+        "head": 5,
+        "retained_after": 2
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
     }
   ]
 }
