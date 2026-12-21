@@ -433,6 +433,32 @@ account's account data, objects, inventory domain rows and `attachment`/`case` r
 the account, its profile, devices and pairing codes, reuses a published instance of the same content,
 and leaves every other account untouched.
 
+### Scheduled backups
+
+The running server writes scheduled full backups (origin `scheduled`) in a background thread; account
+backups are manual only. The settings are stored in the database (migration 0008, table
+`backup_schedule`), so they change while the server runs, and a full restore keeps the current ones
+(they are not archive content).
+
+| Command                                                                                                | Effect                                                           |
+| ------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `backup schedule show`                                                                                 | Settings, next run, last run with result and error, last success |
+| `backup schedule enable`, `backup schedule disable`                                                    | Switch scheduled backups on or off; existing files stay          |
+| `backup schedule set [--interval daily\|weekly\|hours] [--hours N] [--time HH:MM] [--weekday mon…sun]` | Interval; daily and weekly at a local time of day                |
+| `backup schedule set [--directory DIR \| --default-directory] [--max-count N] [--max-age-days N]`      | Target directory and retention (`0`: no limit)                   |
+
+Defaults: disabled, daily at 03:00, the backup directory, no retention limit. Daily and weekly slots
+use the OS local time zone like Local's automatic backups and follow daylight saving time; `hours N`
+runs N hours after the last success. A slot is due while no scheduled backup succeeded since it
+began, so a slot missed while the server was down runs once at the next start; the server checks
+every minute. A failed run records its error and is retried 30 minutes later; a run is postponed
+while another backup or a restore holds the maintenance lock.
+
+Retention runs only after a successful run and only on scheduled full backups of this server in the
+schedule's directory: it keeps at most `--max-count` of them and removes those older than
+`--max-age-days`, but never the backup just written. Manual and pre-restore backups, archives of
+other servers and damaged files are never pruned, and a failed run prunes nothing.
+
 ## Local device credential
 
 The Local backend pairs with a Sync server through `POST /api/device-credential/pair`

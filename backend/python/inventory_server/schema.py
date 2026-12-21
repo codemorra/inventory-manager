@@ -383,3 +383,34 @@ sync_receipts = Table(
     CheckConstraint("sequence >= 1", name="ck_sync_receipts_sequence"),
     CheckConstraint("length(payload_sha256) = 64", name="ck_sync_receipts_hash"),
 )
+
+
+# Scheduled full backups (migration 0008): the settings and the state of the last run; no row means the
+# disabled default. Server-level configuration, never part of a backup archive.
+backup_schedule = Table(
+    "backup_schedule", metadata,
+    Column("singleton", Integer, nullable=False),
+    Column("enabled", Integer, nullable=False),
+    Column("frequency", String(6), nullable=False),
+    Column("hours", Integer),
+    Column("time_of_day", String(5), nullable=False),
+    Column("weekday", Integer),
+    Column("directory", Text),
+    Column("max_count", Integer),
+    Column("max_age_days", Integer),
+    Column("updated_at", String(24), nullable=False),
+    Column("last_run_at", String(24)),
+    Column("last_result", String(7)),
+    Column("last_error", Text),
+    Column("last_success_at", String(24)),
+    Column("last_backup", Text),
+    PrimaryKeyConstraint("singleton", name="pk_backup_schedule"),
+    CheckConstraint("singleton = 1", name="ck_backup_schedule_singleton"),
+    CheckConstraint("enabled IN (0, 1)", name="ck_backup_schedule_enabled"),
+    CheckConstraint("frequency IN ('daily', 'weekly', 'hours')", name="ck_backup_schedule_frequency"),
+    CheckConstraint("hours IS NULL OR (hours >= 1 AND hours <= 168)", name="ck_backup_schedule_hours"),
+    CheckConstraint("weekday IS NULL OR (weekday >= 0 AND weekday <= 6)", name="ck_backup_schedule_weekday"),
+    CheckConstraint("max_count IS NULL OR max_count >= 1", name="ck_backup_schedule_count"),
+    CheckConstraint("max_age_days IS NULL OR max_age_days >= 1", name="ck_backup_schedule_age"),
+    CheckConstraint("last_result IS NULL OR last_result IN ('success', 'failure')", name="ck_backup_schedule_result"),
+)
