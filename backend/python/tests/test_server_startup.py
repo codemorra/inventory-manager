@@ -41,7 +41,8 @@ LOCAL_ROUTES = (
 def arguments(**values) -> argparse.Namespace:
     return argparse.Namespace(**{
         "data_root": None, "host": None, "port": None, "log_level": None, "tls_cert_file": None, "tls_key_file": None,
-        "free_space_reserve": None, "max_transfers": None, "feed_retention_days": None, **values,
+        "free_space_reserve": None, "max_transfers": None, "feed_retention_days": None,
+        "backup_directory": None, **values,
     })
 
 

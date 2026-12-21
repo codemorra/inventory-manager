@@ -10,7 +10,8 @@ misconfiguration never sends device credentials unencrypted over a network.
 
 Operating limits of file transfers: uploads must leave ``--free-space-reserve`` bytes free on the
 originals' file system (default 1 GiB), and at most ``--max-transfers`` uploads and downloads run at once.
-Sync feed entries are kept at most ``--feed-retention-days`` days (default 90).
+Sync feed entries are kept at most ``--feed-retention-days`` days (default 90). Server backups go to
+``--backup-directory`` (default ``<root>/backups``).
 """
 
 import argparse
@@ -57,6 +58,7 @@ class ServerConfiguration:
     free_space_reserve: int = DEFAULT_FREE_SPACE_RESERVE
     max_transfers: int = DEFAULT_MAX_TRANSFERS
     feed_retention_days: int = DEFAULT_FEED_RETENTION_DAYS
+    backup_directory: Path | None = None
 
     @property
     def tls(self) -> bool:
@@ -172,7 +174,8 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
 
     Args:
         args: Parsed ``data_root``, ``host``, ``port``, ``log_level``, ``tls_cert_file``, ``tls_key_file``,
-            ``free_space_reserve``, ``max_transfers`` and ``feed_retention_days``; ``None`` when absent.
+            ``free_space_reserve``, ``max_transfers``, ``feed_retention_days`` and ``backup_directory``;
+            ``None`` when absent.
 
     Raises:
         ValueError: A required value is missing, or a value is empty, relative or invalid.
@@ -219,6 +222,10 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         retention = _count(str(args.feed_retention_days), "--feed-retention-days", 1, MAX_FEED_RETENTION_DAYS)
     elif (variable := _present(environment, "INVENTORY_FEED_RETENTION_DAYS")) is not None:
         retention = _count(variable, "INVENTORY_FEED_RETENTION_DAYS", 1, MAX_FEED_RETENTION_DAYS)
+    backups = _file(
+        args.backup_directory if args.backup_directory is not None else _present(environment, "INVENTORY_BACKUP_DIRECTORY"),
+        "The backup directory",
+    )
     return ServerConfiguration(
         root=Path(os.path.abspath(data)),
         database_url=parse_database_url(url) if url is not None else None,
@@ -231,4 +238,5 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         free_space_reserve=reserve,
         max_transfers=transfers,
         feed_retention_days=retention,
+        backup_directory=backups,
     )
