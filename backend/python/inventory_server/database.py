@@ -41,7 +41,13 @@ def create_database_engine(paths: ServerPaths, url: URL | None, **options: objec
     options = {"hide_parameters": True, **options}
     if url is not None:
         return create_engine(url, pool_pre_ping=True, **options)
-    engine = create_engine(URL.create("sqlite", database=str(paths.database)), **options)
+    return create_sqlite_engine(paths.database, **options)
+
+
+def create_sqlite_engine(file: Path, **options: object) -> Engine:
+    """Return an engine on the SQLite ``file`` configured as :func:`create_database_engine` describes."""
+    options = {"hide_parameters": True, **options}
+    engine = create_engine(URL.create("sqlite", database=str(file)), **options)
 
     @event.listens_for(engine, "connect")
     def configure(connection, _record) -> None:
@@ -73,6 +79,24 @@ def write_connection(engine: Engine) -> Iterator[Connection]:
 
 def _head() -> str:
     return ScriptDirectory(str(SCRIPTS)).get_current_head()
+
+
+def head_revision() -> str:
+    """This version's schema revision."""
+    return _head()
+
+
+def known_revisions() -> list[str]:
+    """This version's schema revisions, oldest first."""
+    return [revision.revision for revision in reversed(list(ScriptDirectory(str(SCRIPTS)).walk_revisions()))]
+
+
+def upgrade_to(connection: Connection, revision: str) -> None:
+    """Run the migrations up to ``revision`` on ``connection`` inside the caller's transaction."""
+    config = Config()
+    config.set_main_option("script_location", str(SCRIPTS))
+    config.attributes["connection"] = connection
+    command.upgrade(config, revision)
 
 
 def _versions(connection: Connection) -> list[str]:

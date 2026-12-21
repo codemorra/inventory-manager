@@ -255,6 +255,8 @@ devices = Table(
     Column("created_at", String(24), nullable=False),
     Column("last_seen_at", String(24)),
     Column("revoked_at", String(24)),
+    # Set by a full restore without a usable current database (migration 0007); cleared by ``device resume``.
+    Column("suspended_at", String(24)),
     PrimaryKeyConstraint("id", name="pk_devices"),
     ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_devices_account"),
     CheckConstraint("length(id) = 36 AND id = lower(id)", name="ck_devices_uuid"),

@@ -185,17 +185,18 @@ python -m inventory_server.sync --data-root /srv/inventory bootstrap home
 python -m inventory_server.sync --data-root /srv/inventory account list
 ```
 
-| Command                                               | Effect                                              |
-| ----------------------------------------------------- | --------------------------------------------------- |
-| `bootstrap NAME`                                      | First account; only while no account exists         |
-| `account list`, `account show ACCOUNT`                | Accounts with ID, name and status                   |
-| `account create NAME`                                 | Further account (PostgreSQL only)                   |
-| `account rename ACCOUNT NAME`                         | Change the name                                     |
-| `account lock ACCOUNT`, `account unlock ACCOUNT`      | Block or allow sync of its devices; data stays      |
-| `account delete ACCOUNT --confirm NAME`               | Delete the account, all its data and originals      |
-| `pairing-code create ACCOUNT`                         | Single-use pairing code, valid for ten minutes      |
-| `device list ACCOUNT`, `device revoke ACCOUNT DEVICE` | Devices with ID, name and times; revoke one at once |
-| `sync status ACCOUNT`                                 | Feed bounds and each device's sync state            |
+| Command                                               | Effect                                                                      |
+| ----------------------------------------------------- | --------------------------------------------------------------------------- |
+| `bootstrap NAME`                                      | First account; only while no account exists                                 |
+| `account list`, `account show ACCOUNT`                | Accounts with ID, name and status                                           |
+| `account create NAME`                                 | Further account (PostgreSQL only)                                           |
+| `account rename ACCOUNT NAME`                         | Change the name                                                             |
+| `account lock ACCOUNT`, `account unlock ACCOUNT`      | Block or allow sync of its devices; data stays                              |
+| `account delete ACCOUNT --confirm NAME`               | Delete the account, all its data, originals and account backups             |
+| `pairing-code create ACCOUNT`                         | Single-use pairing code, valid for ten minutes                              |
+| `device list ACCOUNT`, `device revoke ACCOUNT DEVICE` | Devices with ID, name, times, revocation and suspension; revoke one at once |
+| `device resume ACCOUNT DEVICE`                        | Let a device suspended by a restore authenticate again                      |
+| `sync status ACCOUNT`                                 | Feed bounds and each device's sync state                                    |
 
 `ACCOUNT` is an ID or a name. Commands read the same options and variables as the server, take no
 root lock (they also work while the server runs), and refuse a Local root, a missing database and
@@ -212,8 +213,9 @@ The device gets a UUID and a 256-bit secret once and then sends
 `Authorization: Bearer <device-id>.<secret>`; the database keeps only SHA-256 values of codes and
 secrets. `GET /api/v1/device` shows the device and its account; `POST /api/v1/device/rotate`
 returns a new secret that stays pending until the device first uses it, so a lost response leaves
-the old one working. Revoked devices and devices of locked accounts do not authenticate; unlocking
-restores the devices. Writes made for a device call `devices.require_device` inside the account
+the old one working. Revoked devices, suspended devices (migration 0007, set by a full restore,
+see "Server backups") and devices of locked accounts do not authenticate; unlocking restores the
+devices, `device resume` a suspended one. Writes made for a device call `devices.require_device` inside the account
 write transaction: a revocation or lock committed after the request was authenticated refuses the
 write, and one committed later waits for it. Failed pairings (10) and device authentications (20)
 are limited per client address in 10 minutes (`429`). Logs name accounts, devices and client
@@ -373,11 +375,63 @@ continue). Before writing, the run checks that the target file system has the es
 originals plus the database's size) and `--free-space-reserve` free; a full disk while writing fails
 the run without leaving an archive. Originals are read sequentially with a 1 MiB buffer.
 
+**Account deletion.** `account delete` also deletes the account backups of that account in the
+backup directory (`--backup-directory`, else `<root>/backups`) after the database commit; full
+backups, damaged files and other directories stay, and the output says how many were removed. A file
+that cannot be deleted makes the command exit 1 naming it; the account itself is already deleted.
+
 **Verify.** `backup verify` checks the manifest (format, kind, dialect, a schema revision this
 version knows, family), that the ZIP members are exactly those listed, and every member's size,
 SHA-256 and, for tables, row shape, value types, account scope and row count. It names the first
 failing member; a truncated file is refused as not a complete archive. `backup list` reads only ZIP
 directories and manifests.
+
+### Restore
+
+| Command                                             | Effect                                                        |
+| --------------------------------------------------- | ------------------------------------------------------------- |
+| `restore full FILE --confirm full`                  | Replace the whole server state by a full backup               |
+| `restore account ACCOUNT FILE --confirm ACCOUNT_ID` | Replace one existing account's data by its own account backup |
+
+**Preconditions.** The server is stopped: a restore takes the root lock and is refused while the
+server of this root runs; operator commands and backups are refused meanwhile (maintenance lock in
+`restore` mode). Servers of other roots that share the PostgreSQL database must be stopped by the
+operator; the restoring transaction locks every table against them. The archive is verified first
+and must be of the requested kind and dialect (no transfer between SQLite and PostgreSQL) with a
+schema revision this version knows; an older one is migrated, a newer one refused. An account
+backup restores only into the existing account with the same ID; a deleted account returns only
+with a full restore. The current database decides the rest: without one (SQLite file absent or
+empty, PostgreSQL schema without tables) nothing is backed up; an unusable one (damaged, foreign,
+another revision) is refused until the operator moves it away or the server upgraded it; otherwise
+a pre-restore backup of the same kind (origin `pre-restore`) is written to the backup directory, and
+its failure stops the restore. Free space for the working copy and the originals plus the reserve is
+checked before any change.
+
+**Working copy and activation.** The archive is loaded at its revision into a working copy
+(SQLite: `data/server.db.restore` or `data/server.db.account-restore`; PostgreSQL: a temporary schema
+in the restoring transaction), migrated to head, adjusted (below) and checked (schema, accounts,
+server identity, relations, an archived original for every instance). The originals are then
+written to `files/` as published, read-only instances. The output then states the point of no
+return. A full restore on SQLite writes `config/recovery-pending`, folds the old database's WAL into
+it and removes its side files, renames the working file over `data/server.db` and removes the
+marker; a crash after the marker is completed at the next server start, before it serves, or the next restore (a start that cannot complete it fails). Every other restore commits one transaction. A failure or crash
+before activation keeps the current state; written originals without rows are removed by the
+normal file cleanup, which also releases instances the restored state no longer references.
+
+**Restored state.** Every restored account gets generation `max(archive, current) + 1` with an empty
+feed (`feed_head = retained_after = 0`); objects keep their documents and revisions; device sync
+states, receipts, uploads and their holds are dropped, so every device gets `generation-changed` and
+reads a new snapshot. Attachment references kept only for dropped feed entries (deleted attachments)
+are dropped with them. Pairing codes are never restored, and a full restore also drops the current
+ones. A full restore keeps the archive's server identity; if the current database is usable and has
+that server identity, the devices come from it (revocations and new devices kept, devices only in the
+archive dropped, devices of accounts not in the archive dropped with their accounts). Otherwise every
+non-revoked device of the archive is restored **suspended**: it gets `401` until `device resume` or a
+new pairing. In that case the generations the devices hold are unknown, so every restored account also gets a
+new account data ID: a resumed device gets `foreign-account-data` and rebinds without old operations. An account restore replaces only that
+account's account data, objects, inventory domain rows and `attachment`/`case` references; it keeps
+the account, its profile, devices and pairing codes, reuses a published instance of the same content,
+and leaves every other account untouched.
 
 ## Local device credential
 

@@ -14,7 +14,7 @@ from contextlib import closing
 import uvicorn
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import backups, commands, sync_compaction
+from . import backups, commands, restores, sync_compaction
 from .api import Access
 from .files import FileStore
 from .transfers import TransferSlots
@@ -126,7 +126,8 @@ def run_command(args: argparse.Namespace) -> int:
         configuration = load_configuration(args, os.environ)
         commands.run(args, configuration, sys.stdout)
     except (
-        commands.Refused, commands.AccountError, backups.BackupError, OSError, ValueError, sqlite3.Error,
+        commands.Refused, commands.AccountError, backups.BackupError, restores.RestoreError, OSError, ValueError,
+        sqlite3.Error,
     ) as error:
         return commands.report(error)
     except SQLAlchemyError as error:
@@ -155,6 +156,8 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
         configure_logging(paths.logs, configuration.log_level)
         logged = True
         with hold_root_lock(paths):
+            if restores.recover_at_start(paths):
+                logger.warning("Interrupted restore completed")
             engine = create_database_engine(paths, configuration.database_url)
             try:
                 state = prepare_database(engine)

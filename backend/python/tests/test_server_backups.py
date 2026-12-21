@@ -13,12 +13,12 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from sqlalchemy import Engine, delete, insert, select, text
+from sqlalchemy import Engine, insert, select
 
 from inventory_domain.identity import new_id
 from inventory_server import accounts, backups, devices
 from inventory_server.cli import _release_backup_references
-from inventory_server.database import prepare_database, write_connection
+from inventory_server.database import head_revision, prepare_database, write_connection
 from inventory_server.files import FileStore, add_reference, remove_references
 from inventory_server.root import MaintenanceBusy, ServerPaths, hold_maintenance_lock
 from inventory_server.schema import file_instances, file_references
@@ -112,7 +112,7 @@ class BackupTests:
         manifest = backups.verify_backup(created.path)
         self.assertEqual(
             (manifest["kind"], manifest["origin"], manifest["dialect"], manifest["schema_revision"]),
-            ("full", "manual", self.dialect, "0006"),
+            ("full", "manual", self.dialect, head_revision()),
         )
         content = members(created.path)
         self.assertEqual(content[f"originals/{self.home}/{digest(b'photo')}"], b"photo")
