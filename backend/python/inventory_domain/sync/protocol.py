@@ -75,11 +75,16 @@ def negotiate(client: Mapping[str, Any], server: Mapping[str, Any]) -> dict[str,
     Both carry ``contracts`` (supported versions), ``capabilities`` and
     ``requires`` (capabilities the other side must support); the client its
     ``account_data`` binding (``{id, generation}`` or ``null`` before the first
-    connection), the server its current ``account_data`` and ``limits``.
+    connection), the server its current ``account_data``, ``limits`` and
+    ``device``: the device's sync state in the current generation after
+    registration (``last_sequence``, ``lower_bound``, ``position``; all ``0``
+    for a new registration).
 
     Returns:
         ``ok`` with the highest common contract, the common capabilities, the
-        binding state and the server limits; or an ``error`` with its code.
+        binding state, the server limits and the device state; or an ``error``
+        with its code. A device that binds anew continues at
+        ``last_sequence + 1`` and never resends operations it retired.
         ``client-update-required`` names the missing capabilities: the device
         must not apply, write or confirm server content but keeps working locally.
     """
@@ -103,7 +108,7 @@ def negotiate(client: Mapping[str, Any], server: Mapping[str, Any]) -> dict[str,
         "status": "ok", "contract": common[-1],
         "capabilities": sorted(capabilities & set(server["capabilities"])),
         "binding": "first-connection" if client.get("account_data") is None else "bound",
-        "account_data": server["account_data"], "limits": server["limits"],
+        "account_data": server["account_data"], "limits": server["limits"], "device": dict(server["device"]),
     }
 
 

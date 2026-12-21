@@ -492,15 +492,21 @@ answers with the same members plus `limits` (`max_batch_objects`,
    protects its pending work and needs a new snapshot); a newer generation
    than the server's is `unknown-generation`.
 6. Otherwise `ok` with the contract, the common capabilities, `binding`
-   (`first-connection` or `bound`), the account data and the limits. Optional
-   capabilities only one side knows are compatible. A first connection never
-   merges automatically (section 9 applies only with a confirmed base).
+   (`first-connection` or `bound`), the account data, the limits and
+   `device`. Optional capabilities only one side knows are compatible. A first
+   connection never merges automatically (section 9 applies only with a
+   confirmed base).
 
 Message: `{"contract", "contracts", "capabilities", "requires",
 "account_data"}`; the decision uses `contracts`, `contract` names the version
 the hello itself is written in. Answer: the result of the decision above with
 `contract`. An `ok` registers the device for the current account data
-generation (no operation applied yet, nothing confirmed). Limits:
+generation (no operation applied yet, nothing confirmed) and carries
+`device`: `{"last_sequence", "lower_bound", "position"}`, the device's state
+in the current generation after the registration (the last applied sequence,
+the receipt lower bound and the confirmed feed position; `0`, `0`, `0` when
+new). A device that binds anew continues at `last_sequence + 1` and never
+resends operations it retired. Limits:
 `max_batch_objects` (objects in one batch), `max_page_objects` (objects in one
 feed or snapshot page) and `max_message_bytes` (encoded size of one message).
 

@@ -107,6 +107,7 @@ class SyncTests(SyncFixture):
             "contract": 1, "status": "ok", "capabilities": [], "binding": "first-connection",
             "account_data": {"id": self.data_id, "generation": 1},
             "limits": {"max_batch_objects": 500, "max_page_objects": 1000, "max_message_bytes": SYNC_BODY_LIMIT},
+            "device": {"last_sequence": 0, "lower_bound": 0, "position": 0},
         }))
         self.assertEqual(SYNC_BODY_LIMIT, 16 * 1024 * 1024)
         self.assertEqual(self.registered(), [(self.device["id"], 1, 0, 0, 0, None)])

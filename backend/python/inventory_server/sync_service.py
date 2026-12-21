@@ -151,11 +151,12 @@ def _snapshot_id(data_id: str, generation: int, head: int) -> str:
 
 # Handshake.
 
-def server_offer(state: FeedState) -> dict[str, Any]:
-    """The server side of ``protocol.negotiate`` for the account of ``state``."""
+def server_offer(state: FeedState, device: dict[str, int]) -> dict[str, Any]:
+    """The server side of ``protocol.negotiate`` for the account of ``state`` and the device state ``device``."""
     return {
         "contracts": list(CONTRACTS), "capabilities": list(CAPABILITIES), "requires": list(REQUIRES),
         "account_data": {"id": state.data_id, "generation": state.generation}, "limits": dict(LIMITS),
+        "device": device,
     }
 
 
@@ -167,16 +168,32 @@ def hello(engine: Engine, device: Device, message: dict[str, Any]) -> Answer:
     """
     with read_connection(engine) as connection:
         state = feed_state(connection, device.account_id)
-    result = negotiate(message, server_offer(state))
+        known = device_state(connection, device.account_id, device.id, state.generation)
+    result = negotiate(message, server_offer(state, known))
     if result["status"] != "ok":
         return Answer(result)
     try:
         with account_transaction(engine, device.account_id, state.generation) as transaction:
             devices.require_device(transaction.connection, device.account_id, device.id)
             register_device(transaction.connection, device.account_id, device.id, state.generation)
+            # Read again under the account lock: an operation may have committed since the first read.
+            result["device"] = device_state(transaction.connection, device.account_id, device.id, state.generation)
     except GenerationChanged as changed:
         return error("generation-changed", generation=changed.current)
     return Answer(result)
+
+
+def device_state(connection: Connection, account_id: str, device_id: str, generation: int) -> dict[str, int]:
+    """The device's ``last_sequence``, ``lower_bound`` and confirmed ``position`` in ``generation``; zeros if unregistered."""
+    row = connection.execute(
+        select(sync_devices.c.last_sequence, sync_devices.c.lower_bound, sync_devices.c.confirmed_position).where(
+            sync_devices.c.account_id == account_id, sync_devices.c.device_id == device_id,
+            sync_devices.c.generation == generation,
+        )
+    ).first()
+    if row is None:
+        return {"last_sequence": 0, "lower_bound": 0, "position": 0}
+    return {"last_sequence": row.last_sequence, "lower_bound": row.lower_bound, "position": row.confirmed_position}
 
 
 def register_device(connection: Connection, account_id: str, device_id: str, generation: int) -> None:
