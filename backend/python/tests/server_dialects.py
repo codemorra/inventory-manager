@@ -61,14 +61,14 @@ class PostgresDatabase:
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.paths = ServerPaths(self.root)
         create_directories(self.paths)
-        self.schema = f"test_{uuid.uuid4().hex}"
+        self.schema = schema = f"test_{uuid.uuid4().hex}"
         admin = create_engine(parse_database_url(POSTGRES_URL), isolation_level="AUTOCOMMIT")
         with admin.connect() as connection:
-            connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+            connection.execute(text(f'CREATE SCHEMA "{schema}"'))
 
         def drop() -> None:
             with admin.connect() as connection:
-                connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+                connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
             admin.dispose()
 
         self.addCleanup(drop)
@@ -141,9 +141,25 @@ def add_account(engine: Engine, account: str | None = None) -> str:
     return account
 
 
+OBJECT_INSERT = (
+    "INSERT INTO objects (account_id, kind, id, revision, deleted, document, content_hash) "
+    "VALUES (:a, :k, :i, :r, :d, '{}', '" + "0" * 64 + "')"
+)
+
+
+def feed_insert(generation: int, position: int, revision: int) -> str:
+    """A feed entry insert of the item ``:i`` in account ``:a`` with placeholder documents."""
+    return (
+        "INSERT INTO feed_entries (account_id, generation, position, kind, object_id, revision, commit_start, "
+        f"after_document, committed_at) VALUES (:a, {generation}, {position}, 'item', :i, {revision}, "
+        f"{max(position, 1)}, '{{}}', '{STAMP}')"
+    )
+
+
 def add_object(engine: Engine, account: str, kind: str = "item", object_id: str | None = None) -> str:
+    """Insert an object row directly, with a placeholder document (only for schema tests)."""
     object_id = object_id or new_id()
-    run(engine, "INSERT INTO objects (account_id, kind, id, revision) VALUES (:a, :k, :i, 1)", a=account, k=kind, i=object_id)
+    run(engine, OBJECT_INSERT, a=account, k=kind, i=object_id, r=1, d=0)
     return object_id
 
 

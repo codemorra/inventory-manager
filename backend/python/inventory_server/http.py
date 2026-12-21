@@ -1,9 +1,10 @@
 """HTTP conventions of the Sync server's API under ``/api/``.
 
 Errors are ``{"detail": {"code", "message"}}`` and never repeat the input; responses are never
-cached; request bodies are limited to ``BODY_LIMIT``. Behind trusted proxies a plain listener serves
-the API only to requests the proxy forwarded as ``https``, so a credential never travels unencrypted
-between the client and the proxy.
+cached; request bodies are limited to ``BODY_LIMIT``, sync messages under ``/api/v1/sync/`` to
+``SYNC_BODY_LIMIT`` (the ``max_message_bytes`` the handshake announces). Behind trusted proxies a
+plain listener serves the API only to requests the proxy forwarded as ``https``, so a credential
+never travels unencrypted between the client and the proxy.
 """
 
 import re
@@ -14,6 +15,8 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 BODY_LIMIT = 64 * 1024
+SYNC_BODY_LIMIT = 16 * 1024 * 1024
+SYNC_PATHS = "/api/v1/sync/"
 # Upload bodies are streamed to disk with a fixed buffer (``transfers``), so they are not limited here.
 STREAMED_BODY = re.compile(r"/api/v1/uploads/[^/]+\Z")
 
@@ -49,8 +52,8 @@ class _TooLarge(Exception):
 
 
 class ApiHeaders:
-    """For ``/api/`` paths: refuse bodies over ``BODY_LIMIT`` with 413 (except streamed upload bodies) and
-    mark every response ``no-store``."""
+    """For ``/api/`` paths: refuse bodies over ``BODY_LIMIT`` (sync messages: ``SYNC_BODY_LIMIT``) with 413,
+    except streamed upload bodies, and mark every response ``no-store``."""
 
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -74,8 +77,9 @@ class ApiHeaders:
         if scope["method"] == "PATCH" and STREAMED_BODY.match(scope["path"]):
             await self.app(scope, receive, marked)
             return
+        limit = SYNC_BODY_LIMIT if scope["path"].startswith(SYNC_PATHS) else BODY_LIMIT
         declared = dict(scope["headers"]).get(b"content-length")
-        if declared is not None and (not declared.isdigit() or int(declared) > BODY_LIMIT):
+        if declared is not None and (not declared.isdigit() or int(declared) > limit):
             await error_response(413, "body_too_large", "The request body is too large.")(scope, receive, marked)
             return
         received = 0
@@ -85,7 +89,7 @@ class ApiHeaders:
             message = await receive()
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
-                if received > BODY_LIMIT:
+                if received > limit:
                     raise _TooLarge()
             return message
 

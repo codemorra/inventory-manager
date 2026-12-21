@@ -459,9 +459,17 @@ version unchanged.
 
 ## 11. Protocol decisions
 
-Vectors: `vectors/protocol.json`. Every message carries `contract`. The
-decisions below precede any data access; transport and encoding of the
-messages are left to the profiles (branch 10).
+Vectors: `vectors/protocol.json`. Every message and every answer carries
+`contract`, the version it is written in. The decisions below precede any data
+access. This section defines the message shapes independently of a transport;
+how a profile carries them (routes, query parameters, status codes) is the
+profile's choice.
+
+An answer is either a result with `status` and the members below, or a refusal
+`{"contract", "status": "error", "error": code, …details}` with a code of
+section 12. Feed positions are integers (0 before the first entry) that
+devices may read from answers; the cursor and snapshot identifiers that encode
+them are opaque.
 
 ### 11.1 Handshake
 
@@ -488,6 +496,14 @@ answers with the same members plus `limits` (`max_batch_objects`,
    capabilities only one side knows are compatible. A first connection never
    merges automatically (section 9 applies only with a confirmed base).
 
+Message: `{"contract", "contracts", "capabilities", "requires",
+"account_data"}`; the decision uses `contracts`, `contract` names the version
+the hello itself is written in. Answer: the result of the decision above with
+`contract`. An `ok` registers the device for the current account data
+generation (no operation applied yet, nothing confirmed). Limits:
+`max_batch_objects` (objects in one batch), `max_page_objects` (objects in one
+feed or snapshot page) and `max_message_bytes` (encoded size of one message).
+
 ### 11.2 Feed and cursor
 
 The feed lists the account's confirmed changes in commit order, positions
@@ -501,6 +517,17 @@ or malformed) or `cursor-expired`. After `cursor-expired` or
 `generation-changed` the device reads a complete snapshot and compares it with
 its base (section 9); entries that are gone never count as deletions.
 
+Message: `{"contract", "cursor"}`. Answer (`status` `ok`): `objects`, the
+documents of every object changed after the cursor position up to the page end
+Q (cases included, as in section 11.3), each object once with its document as
+of Q, ordered by the position of its last change; `cursor` and `position` name Q; `head` is the last position of
+the feed. A page ends after whole commits only: a device never sees part of a
+commit. It lists at most `max_page_objects` objects unless its first commit
+alone changed more. An empty `objects` with `position` = `head` means the
+device is up to date. A cursor that names the account data of another account
+is answered exactly like one of unknown account data (`foreign-account-data`).
+Cursor errors carry `head` and `retained_after` of the device's own feed.
+
 ### 11.3 Snapshots
 
 A snapshot is read from one fixed read set and delivered in pages
@@ -512,6 +539,21 @@ read set the server no longer keeps is `snapshot-expired`. In each case the
 device discards the pages and starts again; it never treats a missing object
 as deleted. The server MUST NOT hold a database transaction open across
 network pauses to serve pages.
+
+Message: `{"contract"}` starts a snapshot at the current head H and returns
+page 1; `{"contract", "snapshot", "page"}` returns a further page. Answer
+(`status` `ok`): `snapshot`, `page`, `last` and `objects`; the last page also
+carries `cursor` and `position` for H. A snapshot is the state at H: every
+object that existed at H with its document at H, tombstones and cases
+included, objects created later omitted. Objects are ordered by kind (group,
+inventory, field, option, template, item, attachment, then cases) and then by
+ID, at most `max_page_objects` per page; a page read again is identical. A
+case appears as its stored document (section 10.1), whose `kind` is a case
+kind; case kinds and object kinds never share a name. A read set is kept while
+every feed entry after H is retained; a snapshot of another account is
+answered like one of unknown account data. A page number beyond the last page
+or a malformed snapshot identifier is `invalid-message`. Snapshot errors carry
+`head` and `retained_after` of the device's own feed.
 
 ### 11.4 Operations and receipts
 

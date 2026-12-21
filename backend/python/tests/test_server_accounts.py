@@ -10,7 +10,9 @@ from inventory_server.accounts import AccountError
 from inventory_server.database import prepare_database
 from inventory_server.schema import account_data, metadata
 
-from server_dialects import PostgresDatabase, SqliteDatabase, add_object, new_id, requires_postgresql, run, STAMP
+from server_dialects import (
+    PostgresDatabase, SqliteDatabase, add_object, feed_insert, new_id, requires_postgresql, run, STAMP,
+)
 
 
 def counts(engine: Engine, account_id: str) -> dict[str, int]:
@@ -29,15 +31,20 @@ def counts(engine: Engine, account_id: str) -> dict[str, int]:
 
 
 def add_domain_rows(engine: Engine, account_id: str) -> None:
-    """An inventory with an item and an object/feed entry, written directly."""
+    """An inventory with an item, an object/feed entry and a device with sync state and receipt, written directly."""
     inventory, item = new_id(), new_id()
     run(engine, "INSERT INTO inventories (account_id, id, created_at, updated_at, name) VALUES (:a, :i, :n, :n, 'x')",
         a=account_id, i=inventory, n=STAMP)
     run(engine, "INSERT INTO inventory_items (account_id, id, created_at, updated_at, inventory_id) VALUES (:a, :i, :n, :n, :v)",
         a=account_id, i=item, n=STAMP, v=inventory)
     add_object(engine, account_id, "item", item)
-    run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", a=account_id, i=item)
+    run(engine, feed_insert(1, 1, 1), a=account_id, i=item)
     run(engine, "UPDATE account_data SET feed_head = 1 WHERE account_id = :a", a=account_id)
+    device = new_id()
+    run(engine, "INSERT INTO devices (id, account_id, name, secret_hash, created_at) VALUES (:d, :a, 'Phone', :h, :n)",
+        d=device, a=account_id, h="a" * 64, n=STAMP)
+    run(engine, "INSERT INTO sync_devices VALUES (:a, :d, 1, 1, 0, 1, :n)", a=account_id, d=device, n=STAMP)
+    run(engine, "INSERT INTO sync_receipts VALUES (:a, :d, 1, 1, :h, '{}')", a=account_id, d=device, h="b" * 64)
 
 
 class AccountTests:

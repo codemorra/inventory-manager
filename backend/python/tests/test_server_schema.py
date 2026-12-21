@@ -31,8 +31,8 @@ from inventory_server.root import ServerPaths, create_directories
 from inventory_server.schema import OBJECT_KINDS, SCHEMA_FAMILY, SQLITE_SINGLE_ACCOUNT_INDEX, metadata
 
 from server_dialects import (
-    PostgresDatabase, SqliteDatabase, add_account, add_object, new_id, reflection, requires_postgresql, run, serving,
-    snapshot, structure, STAMP,
+    OBJECT_INSERT, PostgresDatabase, SqliteDatabase, add_account, add_object, feed_insert, new_id, reflection,
+    requires_postgresql, run, serving, snapshot, structure, STAMP,
 )
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -44,6 +44,7 @@ DOMAIN_TABLES = {
 }
 ACCESS_TABLES = {"account_profiles", "devices", "pairing_codes"}
 FILE_TABLES = {"file_instances", "file_uploads", "file_references"}
+SYNC_TABLES = {"sync_devices", "sync_receipts"}
 
 
 def revision_of(engine: Engine) -> str:
@@ -68,7 +69,7 @@ class SchemaTests:
         self.assertEqual(prepare_database(engine), "initialized")
         self.assertEqual(schema_status(engine), "ok")
         with engine.connect() as connection:
-            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES)
+            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES | SYNC_TABLES)
             identity = connection.execute(text("SELECT * FROM server_identity")).all()
         self.assertEqual(len(identity), 1)
         self.assertEqual((identity[0].singleton, identity[0].schema_family), (1, SCHEMA_FAMILY))
@@ -77,15 +78,18 @@ class SchemaTests:
         self.assertEqual(prepare_database(restarted), "existing")
         self.assertEqual(snapshot(restarted), before)
 
-    def test_a_database_at_the_first_revision_is_upgraded_and_keeps_its_data(self) -> None:
+    def migrated_to(self, revision: str) -> Engine:
         engine = self.engine()
         config = Config()
         config.set_main_option("script_location", str(SCRIPTS))
         with write_connection(engine) as connection, connection.begin():
             config.attributes["connection"] = connection
-            command.upgrade(config, "0001")
-        account = add_account(engine)
-        item = add_object(engine, account, "item")
+            command.upgrade(config, revision)
+        return engine
+
+    def test_a_database_at_the_first_revision_is_upgraded_and_keeps_its_data(self) -> None:
+        engine = self.migrated_to("0001")
+        add_account(engine)
         self.assertEqual(schema_status(engine), "unsupported")
         before = snapshot(engine)
         self.assertEqual(prepare_database(self.engine()), "upgraded")
@@ -94,13 +98,55 @@ class SchemaTests:
         for table, rows in before["rows"].items():
             if table != "alembic_version":
                 self.assertEqual(after["rows"][table], rows, table)
-        self.assertEqual(set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES)
+        self.assertEqual(
+            set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES | SYNC_TABLES,
+        )
         self.assertEqual(revision_of(engine), ScriptDirectory(str(SCRIPTS)).get_current_head())
         self.assertEqual(prepare_database(self.engine()), "existing")
-        self.assertIsNotNone(item)
+
+    def add_0005_rows(self, engine: Engine) -> str:
+        """An account with profile, device, pairing code and a published original, written at revision 0005."""
+        account = add_account(engine)
+        run(engine, "INSERT INTO account_profiles VALUES (:a, 'Home', 'home', 'active', :n)", a=account, n=STAMP)
+        run(engine, "INSERT INTO devices (id, account_id, name, secret_hash, created_at) VALUES (:d, :a, 'Phone', :h, :n)",
+            d=new_id(), a=account, h="a" * 64, n=STAMP)
+        run(engine, "INSERT INTO pairing_codes VALUES (:h, :a, :n, :n)", h="b" * 64, a=account, n=STAMP)
+        run(engine, "INSERT INTO file_instances VALUES (:a, :i, :s, 3, 'published', :n)", a=account, i=new_id(), s="c" * 64, n=STAMP)
+        return account
+
+    def test_a_database_at_revision_0005_is_upgraded_and_keeps_its_data(self) -> None:
+        engine = self.migrated_to("0005")
+        self.add_0005_rows(engine)
+        before = snapshot(engine)
+        self.assertEqual(prepare_database(self.engine()), "upgraded")
+        after = snapshot(engine)
+        for table, rows in before["rows"].items():
+            if table != "alembic_version":
+                self.assertEqual(after["rows"][table], rows, table)
+        self.assertEqual(set(after["rows"]) - set(before["rows"]), SYNC_TABLES)
+        self.assertMatchesMetadata(engine)
+
+    def test_an_upgrade_stops_unchanged_when_objects_or_feed_entries_exist(self) -> None:
+        for table in ("objects", "feed_entries"):
+            with self.subTest(table):
+                self.setUpDatabase()
+                engine = self.migrated_to("0005")
+                account = self.add_0005_rows(engine)
+                item = new_id()
+                # Revision 0005 objects and feed entries have no documents yet.
+                run(engine, "INSERT INTO objects (account_id, kind, id, revision) VALUES (:a, 'item', :i, 1)", a=account, i=item)
+                if table == "feed_entries":
+                    run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", a=account, i=item)
+                before = snapshot(engine)
+                with self.assertRaisesRegex(IncompatibleDatabase, f"{table} is not empty"):
+                    prepare_database(self.engine())
+                self.assertEqual(revision_of(engine), "0005")
+                self.assertEqual(snapshot(engine), before)
 
     def test_the_migration_creates_what_the_metadata_describes(self) -> None:
-        engine = self.prepared()
+        self.assertMatchesMetadata(self.prepared())
+
+    def assertMatchesMetadata(self, engine: Engine) -> None:
         with reflection(), engine.connect() as connection:
             context = MigrationContext.configure(
                 connection, opts={"include_object": lambda obj, name, kind, *_: name != SQLITE_SINGLE_ACCOUNT_INDEX}
@@ -173,7 +219,7 @@ class SchemaTests:
         engine = self.prepared()
         account = add_account(engine)
         item = add_object(engine, account, "item")
-        insert_object = "INSERT INTO objects (account_id, kind, id, revision, deleted) VALUES (:a, :k, :i, :r, :d)"
+        insert_object = OBJECT_INSERT
         valid = {"a": account, "k": "item", "i": new_id(), "r": 1, "d": 0}
         for name, statement, parameters in (
             ("upper-case id", "INSERT INTO accounts (id, created_at) VALUES (:i, :n)", {"i": new_id().upper(), "n": STAMP}),
@@ -188,19 +234,19 @@ class SchemaTests:
             ("deleted 2", insert_object, {**valid, "d": 2}),
             ("object without account", insert_object, {**valid, "a": new_id()}),
             ("object twice", insert_object, {**valid, "i": item}),
-            ("feed entry without object", "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", {"a": account, "i": new_id()}),
-            ("feed position 0", "INSERT INTO feed_entries VALUES (:a, 1, 0, 'item', :i, 1)", {"a": account, "i": item}),
-            ("feed generation 0", "INSERT INTO feed_entries VALUES (:a, 0, 1, 'item', :i, 1)", {"a": account, "i": item}),
-            ("feed of an unknown account", "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", {"a": new_id(), "i": item}),
+            ("feed entry without object", feed_insert(1, 1, 1), {"a": account, "i": new_id()}),
+            ("feed position 0", feed_insert(1, 0, 1), {"a": account, "i": item}),
+            ("feed generation 0", feed_insert(0, 1, 1), {"a": account, "i": item}),
+            ("feed of an unknown account", feed_insert(1, 1, 1), {"a": new_id(), "i": item}),
         ):
             with self.subTest(name), self.assertRaises(IntegrityError):
                 run(engine, statement, **parameters)
         # The same rows are accepted once valid, so the rejections above are caused by the constraints.
         for kind in OBJECT_KINDS:
             add_object(engine, account, kind)
-        run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", a=account, i=item)
+        run(engine, feed_insert(1, 1, 1), a=account, i=item)
         with self.assertRaises(IntegrityError):
-            run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 2)", a=account, i=item)
+            run(engine, feed_insert(1, 1, 2), a=account, i=item)
 
     def test_account_constraints_reject_invalid_rows_on_direct_writes(self) -> None:
         engine = self.prepared()
@@ -345,10 +391,10 @@ class PostgresSchemaTests(DomainSchemaTests, SchemaTests, PostgresDatabase, unit
         for account in (first, second):
             add_object(engine, account, "item", shared)
         add_object(engine, first, "item", only_first)
-        run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", a=first, i=shared)
-        run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 1, 'item', :i, 1)", a=second, i=shared)
+        run(engine, feed_insert(1, 1, 1), a=first, i=shared)
+        run(engine, feed_insert(1, 1, 1), a=second, i=shared)
         with self.assertRaises(IntegrityError):
-            run(engine, "INSERT INTO feed_entries VALUES (:a, 1, 2, 'item', :i, 1)", a=second, i=only_first)
+            run(engine, feed_insert(1, 2, 1), a=second, i=only_first)
         with engine.connect() as connection:
             rows = connection.execute(text("SELECT account_id, object_id FROM feed_entries ORDER BY account_id")).all()
         self.assertEqual(sorted((row.account_id, row.object_id) for row in rows), sorted([(first, shared), (second, shared)]))
