@@ -6,12 +6,16 @@ the API only to requests the proxy forwarded as ``https``, so a credential never
 between the client and the proxy.
 """
 
+import re
+
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 BODY_LIMIT = 64 * 1024
+# Upload bodies are streamed to disk with a fixed buffer (``transfers``), so they are not limited here.
+STREAMED_BODY = re.compile(r"/api/v1/uploads/[^/]+\Z")
 
 
 class ApiError(Exception):
@@ -45,7 +49,8 @@ class _TooLarge(Exception):
 
 
 class ApiHeaders:
-    """For ``/api/`` paths: refuse bodies over ``BODY_LIMIT`` with 413 and mark every response ``no-store``."""
+    """For ``/api/`` paths: refuse bodies over ``BODY_LIMIT`` with 413 (except streamed upload bodies) and
+    mark every response ``no-store``."""
 
     def __init__(self, app: ASGIApp):
         self.app = app
@@ -66,6 +71,9 @@ class ApiHeaders:
                 ]
             await send(message)
 
+        if scope["method"] == "PATCH" and STREAMED_BODY.match(scope["path"]):
+            await self.app(scope, receive, marked)
+            return
         declared = dict(scope["headers"]).get(b"content-length")
         if declared is not None and (not declared.isdigit() or int(declared) > BODY_LIMIT):
             await error_response(413, "body_too_large", "The request body is too large.")(scope, receive, marked)

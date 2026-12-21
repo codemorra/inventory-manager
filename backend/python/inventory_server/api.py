@@ -19,8 +19,11 @@ from sqlalchemy import Engine
 
 from . import devices
 from .accounts import AccountError
+from .configuration import DEFAULT_MAX_TRANSFERS
 from .devices import Device, DeviceRevoked
+from .files import FileStore
 from .http import ApiError, error_response
+from .transfers import TransferSlots, add_file_routes
 
 WINDOW_SECONDS = 600
 PAIRING_FAILURES_PER_ADDRESS = 10
@@ -77,9 +80,11 @@ class AddressLimiter:
 
 @dataclass(frozen=True, slots=True)
 class Access:
-    """What the device API needs: the database and the per-address limiters."""
+    """What the device API needs: the database, the originals, transfer slots and the per-address limiters."""
 
     engine: Engine
+    files: FileStore | None = None
+    slots: TransferSlots = field(default_factory=lambda: TransferSlots(DEFAULT_MAX_TRANSFERS))
     pairing_limiter: AddressLimiter = field(default_factory=lambda: AddressLimiter(PAIRING_FAILURES_PER_ADDRESS, WINDOW_SECONDS))
     device_limiter: AddressLimiter = field(default_factory=lambda: AddressLimiter(DEVICE_FAILURES_PER_ADDRESS, WINDOW_SECONDS))
 
@@ -143,6 +148,7 @@ def device_router(access: Access) -> APIRouter:
         logger.info("Device secret rotated", extra={"account": device.account_id, "device": device.id})
         return {"credential": credential}
 
+    add_file_routes(router, access.files, access.slots, current_device)
     return router
 
 

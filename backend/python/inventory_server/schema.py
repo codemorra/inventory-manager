@@ -9,7 +9,7 @@ move in without conversion; times are UTC ISO-8601 text with milliseconds.
 
 from sqlalchemy import (
     BigInteger, CheckConstraint, Column, ForeignKeyConstraint, Index, Integer, MetaData, PrimaryKeyConstraint, String,
-    Table, Text, UniqueConstraint,
+    Table, Text, UniqueConstraint, text,
 )
 
 # Bumped only when the schema family changes incompatibly; a database of another family is refused.
@@ -263,4 +263,71 @@ pairing_codes = Table(
     ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_pairing_codes_account"),
     CheckConstraint("length(code_hash) = 64", name="ck_pairing_codes_hash"),
     Index("ix_pairing_codes_account", "account_id"),
+)
+
+
+# Originals (migration 0005): instances hold the bytes below ``data/originals/<account>/files/``,
+# uploads stage them below ``…/staging/``, references keep an instance from being released.
+
+FILE_STATES = ("pending", "published", "releasing")
+HOLDER_KINDS = ("attachment", "upload", "case", "backup")
+
+file_instances = Table(
+    "file_instances", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("id", String(36), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("byte_size", BigInteger, nullable=False),
+    Column("state", String(9), nullable=False),
+    Column("created_at", String(24), nullable=False),
+    PrimaryKeyConstraint("account_id", "id", name="pk_file_instances"),
+    ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_file_instances_account"),
+    CheckConstraint("length(id) = 36 AND id = lower(id)", name="ck_file_instances_uuid"),
+    CheckConstraint("length(sha256) = 64 AND sha256 = lower(sha256)", name="ck_file_instances_sha256"),
+    CheckConstraint("byte_size >= 0", name="ck_file_instances_size"),
+    CheckConstraint("state IN ('pending', 'published', 'releasing')", name="ck_file_instances_state"),
+    # At most one published instance per content and account; a released one may coexist with its successor.
+    Index(
+        "uq_file_instances_published", "account_id", "sha256", unique=True,
+        sqlite_where=text("state = 'published'"), postgresql_where=text("state = 'published'"),
+    ),
+    Index("ix_file_instances_state", "account_id", "state"),
+)
+
+file_uploads = Table(
+    "file_uploads", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("id", String(36), nullable=False),
+    Column("device_id", String(36), nullable=False),
+    Column("sha256", String(64), nullable=False),
+    Column("byte_size", BigInteger, nullable=False),
+    Column("received", BigInteger, nullable=False),
+    Column("created_at", String(24), nullable=False),
+    Column("expires_at", String(24), nullable=False),
+    PrimaryKeyConstraint("account_id", "id", name="pk_file_uploads"),
+    ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_file_uploads_account"),
+    ForeignKeyConstraint(["device_id"], ["devices.id"], name="fk_file_uploads_device"),
+    CheckConstraint("length(id) = 36 AND id = lower(id)", name="ck_file_uploads_uuid"),
+    CheckConstraint("length(sha256) = 64 AND sha256 = lower(sha256)", name="ck_file_uploads_sha256"),
+    CheckConstraint("received >= 0 AND received <= byte_size", name="ck_file_uploads_received"),
+    Index("ix_file_uploads_device", "account_id", "device_id"),
+    Index("ix_file_uploads_expiry", "expires_at"),
+)
+
+file_references = Table(
+    "file_references", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("instance_id", String(36), nullable=False),
+    Column("holder_kind", String(10), nullable=False),
+    Column("holder_id", String(36), nullable=False),
+    Column("expires_at", String(24)),
+    PrimaryKeyConstraint("account_id", "instance_id", "holder_kind", "holder_id", name="pk_file_references"),
+    ForeignKeyConstraint(
+        ["account_id", "instance_id"], ["file_instances.account_id", "file_instances.id"], name="fk_file_references_instance",
+    ),
+    CheckConstraint(
+        "holder_kind IN (" + ", ".join(f"'{kind}'" for kind in HOLDER_KINDS) + ")", name="ck_file_references_kind",
+    ),
+    Index("ix_file_references_holder", "account_id", "holder_kind", "holder_id"),
+    Index("ix_file_references_expiry", "expires_at"),
 )
