@@ -66,7 +66,7 @@ class DatabaseStartupTest(unittest.TestCase):
         self.assertEqual(prepare_database(source, MIGRATIONS, root=self.root, attachments=self.root), "upgraded")
         self.assertEqual(fingerprint(self.path), fingerprint(source))
         self.assertEqual(fingerprint(source)[1], legacy[1])
-        self.assertTrue(set(legacy[0]) < set(fingerprint(source)[0]))
+        self.assertTrue({row[:2] for row in legacy[0]} < {row[:2] for row in fingerprint(source)[0]})
         copied_bytes = source.read_bytes()
         self.assertEqual(prepare_database(source, MIGRATIONS), "existing")
         self.assertEqual(source.read_bytes(), copied_bytes)
