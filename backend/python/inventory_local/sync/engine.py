@@ -1,0 +1,633 @@
+"""One complete sync run of the Local backend against its bound server (contract 1).
+
+A run: hello → resend an unanswered pending operation (same sequence and payload) → read the feed
+(or a snapshot) to its head and apply it → build a batch from the marks against base or edit base →
+persist it → send it → handle the answer → read the feed → … → confirm the applied position and the
+highest answered sequence. Every step that changes local state commits in one local transaction
+together with what it describes; an interrupted run leaves either the old or the new state, and the
+next run continues from the stored state (pending operations are resent, never rebuilt).
+
+The run ends early, keeping all pending work, on a transport error or ``busy``; it pauses the
+binding (``paused`` with the error code) on a binding, device, cursor or sequence problem it cannot
+resolve itself, and locks it (``locked`` with the missing capabilities) when an update is needed.
+Local work continues in every case.
+"""
+
+import logging
+from collections.abc import Callable, Collection
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy.engine import Connection
+
+from inventory_domain.identity import timestamp
+from inventory_domain.sync.canonical import canonical_text, content_hash
+from inventory_domain.sync.projection import Document
+from inventory_domain.sync.protocol import assemble_snapshot
+
+from ..attachments import ManagedOriginals
+from ..device_credentials import CredentialError
+from ..sqlite import SqliteStore
+from . import originals as files
+from . import state
+from .apply import apply_documents, case_attachments, reconcile, unsupported
+from .client import FileRefused, SyncClient, Unauthorized
+from .originals import OriginalMissing
+from .projection import PROJECTION_PROBLEMS, project_reported
+from .transport import Transport, TransportError
+
+# Capabilities this version supports beyond contract 1.
+CAPABILITIES: tuple[str, ...] = ()
+LOCKING = ("unsupported-contract", "client-update-required", "server-update-required")
+SNAPSHOT_CODES = ("cursor-expired", "invalid-cursor")
+RESTART_CODES = ("snapshot-incomplete", "snapshot-mixed", "snapshot-expired")
+ATTEMPTS = 3
+# Bytes of a batch message besides its documents.
+ENVELOPE = 4096
+logger = logging.getLogger("inventory_local.sync")
+
+
+class Stop(Exception):
+    """End the run with ``outcome`` (``paused``, ``locked``, ``interrupted``) and the reason code."""
+
+    def __init__(self, outcome: str, code: str | None = None):
+        super().__init__(outcome, code)
+        self.outcome = outcome
+        self.code = code
+
+
+@dataclass(slots=True)
+class RunResult:
+    """How a run ended: ``synchronized``, ``unbound``, ``paused``, ``locked`` or ``interrupted``."""
+
+    outcome: str
+    code: str | None = None
+    sent: int = 0
+    applied: int = 0
+    uploaded: int = 0
+    downloaded: int = 0
+    cases: int = 0
+
+
+@dataclass(slots=True)
+class _Entry:
+    mark: state.Mark
+    document: Document
+    override: Document | None
+
+    def size(self) -> int:
+        return len(canonical_text(self.document)) + (0 if self.override is None else len(canonical_text(self.override)))
+
+
+@dataclass(slots=True)
+class _Unit:
+    entries: list[_Entry] = field(default_factory=list)
+
+    def objects(self) -> int:
+        return sum(1 + (entry.override is not None) for entry in self.entries)
+
+    def size(self) -> int:
+        return sum(entry.size() for entry in self.entries)
+
+
+def _live_attachment(document: Document) -> bool:
+    return document.get("kind") == "attachment" and document.get("deleted") is not True
+
+
+class SyncEngine:
+    """Runs sync for the Local database behind ``store`` with the originals of ``originals``.
+
+    Args:
+        transport: Requests to the bound server with the device credential.
+        device_id: The device ID of the current credential; it must equal the binding's.
+        fault: Test hook called at defined steps (``persisted``, ``answered``, ``apply``,
+            ``download``, ``upload``); an exception it raises aborts the run there.
+    """
+
+    def __init__(
+        self, store: SqliteStore, originals: ManagedOriginals, transport: Transport, device_id: str | None,
+        *, supported: Collection[str] = CAPABILITIES, fault: Callable[[str], None] | None = None,
+    ):
+        self.store = store
+        self.originals = originals
+        self.client = SyncClient(transport)
+        self.device_id = device_id
+        self.supported = tuple(supported)
+        self.fault = fault or (lambda _step: None)
+        self.result = RunResult("synchronized")
+        # Announced by the handshake of the run.
+        self.limits: dict[str, int] = {}
+
+    @property
+    def directory(self) -> Path:
+        return self.originals.directory
+
+    def _read[T](self, work: Callable[[Connection], T]) -> T:
+        with self.store.transaction() as tx:
+            return work(tx.connection)
+
+    def _write[T](self, work: Callable[[Connection], T]) -> T:
+        with self.store.transaction(write=True) as tx:
+            return work(tx.connection)
+
+    def binding(self) -> state.Binding:
+        found = self._read(state.binding)
+        if found is None:
+            raise Stop("unbound", "unbound")
+        return found
+
+    # Run
+
+    def run(self) -> RunResult:
+        """Run once; never raises for server, transport or binding problems (see ``RunResult``)."""
+        try:
+            current = self.binding()
+            if current.state != "active":
+                raise Stop(current.state, current.reason)
+            if self.device_id is None:
+                # A credential kept in memory only is gone after a restart: wait for new input.
+                raise Stop("interrupted", "no-credential")
+            if self.device_id != current.device_id:
+                self._pause("device-mismatch")
+            self._run(current)
+        except Stop as stop:
+            self.result.outcome, self.result.code = stop.outcome, stop.code
+        except Unauthorized:
+            self._end(lambda: self._pause("unauthorized"))
+        except FileRefused as refused:
+            self.result.outcome, self.result.code = "interrupted", refused.code
+        except TransportError:
+            self.result.outcome, self.result.code = "interrupted", "transport"
+        except CredentialError:
+            self.result.outcome, self.result.code = "interrupted", "no-credential"
+        except OriginalMissing:
+            self.result.outcome, self.result.code = "interrupted", "original-mismatch"
+        logger.info("Sync run ended", extra={
+            "outcome": self.result.outcome, "code": self.result.code, "sent": self.result.sent,
+            "applied": self.result.applied, "uploaded": self.result.uploaded, "downloaded": self.result.downloaded,
+            "cases": self.result.cases,
+        })
+        return self.result
+
+    def _end(self, stop: Callable[[], None]) -> None:
+        try:
+            stop()
+        except Stop as ended:
+            self.result.outcome, self.result.code = ended.outcome, ended.code
+
+    def _run(self, current: state.Binding) -> None:
+        answer = self.client.hello(list(self.supported), {"id": current.account_data_id, "generation": current.generation})
+        if answer["status"] != "ok":
+            self._refused(answer, "hello")
+        self.client.max_message_bytes = answer["limits"]["max_message_bytes"]
+        self.limits = answer["limits"]
+        self._check_sequence(current, answer["device"])
+        for pending in self._read(state.pending_operations):
+            self._send(pending)
+        self._catch_up()
+        horizon = self._read(state.clock)
+        while (built := self._build(horizon)) is not None:
+            self._send(built)
+            self._catch_up()
+        self._reconcile()
+        self._confirm()
+
+    # Refusals
+
+    def _refused(self, answer: dict[str, Any], route: str) -> None:
+        code = answer.get("error")
+        logger.info("Sync request refused", extra={
+            "route": route, "error": code, "head": answer.get("head"), "retained_after": answer.get("retained_after"),
+            "expected": answer.get("expected"), "missing": answer.get("missing"),
+        })
+        if code in LOCKING:
+            self._lock(code, answer.get("missing"))
+        if code == "busy":
+            raise Stop("interrupted", "busy")
+        self._pause(code if isinstance(code, str) else "invalid-answer")
+
+    def _pause(self, reason: str) -> None:
+        self._write(lambda connection: state.set_state(connection, "paused", reason))
+        raise Stop("paused", reason)
+
+    def _lock(self, reason: str, missing: list[str] | None) -> None:
+        self._write(lambda connection: state.set_state(connection, "locked", reason, missing))
+        raise Stop("locked", reason)
+
+    def _check_sequence(self, current: state.Binding, device: dict[str, Any]) -> None:
+        """Continue when the local counter equals the server's or the pending operation is the next one."""
+        server = device["last_sequence"]
+        if current.last_sequence == server:
+            return
+        if current.last_sequence == server + 1 and self._read(lambda c: state.operation(c, server + 1)) is not None:
+            return
+        logger.info("Sync sequence mismatch", extra={"local": current.last_sequence, "server": server})
+        self._pause("sequence-mismatch")
+
+    # Operations
+
+    def _send(self, operation: state.Operation, depth: int = 0) -> None:
+        current = self.binding()
+        message = {
+            "device_id": current.device_id, "generation": current.generation, "sequence": operation.sequence,
+            "payload_sha256": operation.payload_sha256, "payload": operation.payload,
+        }
+        for _attempt in range(ATTEMPTS):
+            answer = self.client.operation(message)
+            self.result.sent += 1
+            self.fault("answered")
+            if answer["status"] != "error":
+                self._write(lambda connection: self._answered(connection, operation, answer))
+                return
+            code = answer.get("error")
+            if code == "missing-file":
+                self._upload(operation, answer.get("files", []))
+                continue
+            if code == "cursor-expired":
+                logger.info("Sync request refused", extra={
+                    "route": "operations", "error": code, "head": answer.get("head"),
+                    "retained_after": answer.get("retained_after"),
+                })
+                # A refused operation consumed no sequence: the batch is rebuilt after a snapshot.
+                self._write(lambda connection: self._retire_refused(connection, operation))
+                self._snapshot()
+                return
+            if code == "sequence-gap" and depth == 0:
+                expected = answer.get("expected")
+                earlier = self._read(lambda c: state.operation(c, expected)) if isinstance(expected, int) else None
+                if earlier is not None and earlier.state == "pending" and expected < operation.sequence:
+                    self._send(earlier, depth + 1)
+                    continue
+            self._refused(answer, "operations")
+        raise Stop("interrupted", "missing-file")
+
+    def _answered(self, connection: Connection, operation: state.Operation, answer: dict[str, Any]) -> None:
+        connection.exec_driver_sql(
+            "UPDATE sync_operations SET state = 'answered', answer = ?, answered_at = ? WHERE sequence = ?",
+            (canonical_text(answer), timestamp(), operation.sequence),
+        )
+        proposed = {doc["id"]: doc for doc in operation.payload.get("changes", [])}
+        for kind, object_id, counter in state.operation_objects(connection, operation.sequence):
+            if not state.clear_mark(connection, kind, object_id, counter) and object_id in proposed:
+                # Changed again after the batch was built: that change was made on what was proposed.
+                state.set_edit_base(connection, kind, object_id, proposed[object_id])
+        connection.exec_driver_sql(
+            "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation' AND holder_id = ?",
+            (str(operation.sequence),),
+        )
+
+    def _retire_refused(self, connection: Connection, operation: state.Operation) -> None:
+        connection.exec_driver_sql("DELETE FROM sync_operations WHERE sequence = ?", (operation.sequence,))
+        connection.exec_driver_sql(
+            "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation' AND holder_id = ?",
+            (str(operation.sequence),),
+        )
+        connection.exec_driver_sql(
+            "UPDATE sync_binding SET last_sequence = ? WHERE last_sequence = ?", (operation.sequence - 1, operation.sequence),
+        )
+
+    def _upload(self, operation: state.Operation, hashes: list[str]) -> None:
+        attachments = {
+            doc["sha256"]: doc for doc in operation.payload.get("changes", []) if _live_attachment(doc)
+        }
+        for sha256 in hashes:
+            doc = attachments.get(sha256)
+            source = None
+            if doc is not None and files.verified(self.directory, doc["id"], sha256, doc["byte_size"]):
+                source = doc["id"]
+            elif doc is not None:
+                source = self._read(lambda c: files.local_source(c, self.directory, sha256, doc["byte_size"]))
+            if source is None:
+                self._write(lambda c: c.exec_driver_sql(
+                    """INSERT OR REPLACE INTO sync_integrity_reports (kind, object_id, problem, detail, reported_at)
+                    VALUES ('attachment', ?, 'original-missing', ?, ?)""",
+                    (doc["id"] if doc else sha256, f"The server needs original {sha256}.", timestamp()),
+                ))
+                self._pause("original-missing")
+            files.upload(self.client, self.directory, source, sha256, doc["byte_size"], self.fault)
+            self.result.uploaded += 1
+
+    # Feed, snapshot and apply
+
+    def _catch_up(self) -> None:
+        current = self.binding()
+        if current.cursor is None:
+            self._snapshot()
+            return
+        cursor = current.cursor
+        while True:
+            page = self.client.feed(cursor)
+            if page["status"] != "ok":
+                if page.get("error") in SNAPSHOT_CODES:
+                    logger.info("Sync request refused", extra={
+                        "route": "feed", "error": page["error"], "head": page.get("head"),
+                        "retained_after": page.get("retained_after"),
+                    })
+                    self._snapshot()
+                    return
+                self._refused(page, "feed")
+            if not page["objects"] and page["cursor"] == cursor:
+                return
+            self._apply(page["objects"], page["cursor"], page["position"])
+            cursor = page["cursor"]
+            if page["position"] >= page["head"]:
+                return
+
+    def _snapshot(self) -> None:
+        """Read a complete snapshot and apply it; marked objects keep their real base as edit base."""
+        for _attempt in range(ATTEMPTS):
+            first = self.client.snapshot()
+            if first["status"] != "ok":
+                if first.get("error") in RESTART_CODES:
+                    continue
+                self._refused(first, "snapshot")
+            pages = [first]
+            while pages[-1].get("last") is not True:
+                page = self.client.snapshot(first["snapshot"], len(pages) + 1)
+                if page["status"] != "ok":
+                    if page.get("error") in RESTART_CODES:
+                        break
+                    self._refused(page, "snapshot")
+                pages.append(page)
+            else:
+                assembled = assemble_snapshot(pages)
+                if assembled["status"] == "complete":
+                    self._apply(list(assembled["objects"].values()), assembled["cursor"], pages[-1]["position"])
+                    return
+        raise Stop("interrupted", "snapshot-incomplete")
+
+    def _apply(self, documents: list[Document], cursor: str, position: int) -> None:
+        missing = unsupported(documents, self.supported)
+        if missing:
+            logger.info("Sync content needs capabilities", extra={"missing": missing, "position": position})
+            self._lock("unsupported-requires", missing)
+        needed = self._read(lambda c: self._needed_originals(c, documents))
+        with self.originals.retain(needed):
+            for attachment_id, (sha256, byte_size) in needed.items():
+                source = None
+                if not files.verified(self.directory, attachment_id, sha256, byte_size):
+                    source = self._read(lambda c: files.local_source(c, self.directory, sha256, byte_size))
+                outcome = files.provide(self.client, self.directory, attachment_id, sha256, byte_size, source, self.fault)
+                self.result.downloaded += outcome == "downloaded"
+            current = self.binding()
+            account_data = {"id": current.account_data_id, "generation": current.generation}
+
+            def apply(connection: Connection) -> None:
+                applied = apply_documents(connection, documents, self.supported, account_data)
+                self.fault("apply")
+                state.set_position(connection, cursor, position)
+                self.result.applied += applied.written
+                self.result.cases += applied.cases
+
+            self._write(apply)
+
+    def _needed_originals(self, connection: Connection, documents: list[Document]) -> dict[str, tuple[str, int]]:
+        """Originals the apply needs: live attachments it writes and the attachments open cases hold."""
+        needed: dict[str, tuple[str, int]] = {}
+        for doc in documents:
+            if _live_attachment(doc) and state.mark(connection, "attachment", doc["id"]) is None:
+                needed[doc["id"]] = (doc["sha256"], doc["byte_size"])
+            elif doc.get("kind") not in state.KINDS and doc.get("status") == "open":
+                for attachment_id, held in case_attachments(doc).items():
+                    needed.setdefault(attachment_id, (held["sha256"], held["byte_size"]))
+        return needed
+
+    # Batches
+
+    def _build(self, horizon: int) -> state.Operation | None:
+        """Persist the next batch from marks up to ``horizon``, or ``None`` when nothing is left to send."""
+        candidates = self._read(lambda c: self._attachment_candidates(c, horizon))
+        verified = {
+            key for key in candidates if files.verified(self.directory, key[0], key[1], key[2])
+        }
+        return self._write(lambda c: self._persist_batch(c, horizon, verified))
+
+    def _attachment_candidates(self, connection: Connection, horizon: int) -> set[tuple[str, str, int]]:
+        found = set()
+        for mark in state.marks(connection, horizon):
+            if mark.kind != "attachment":
+                continue
+            row = connection.exec_driver_sql(
+                "SELECT sha256, byte_size FROM inventory_attachments WHERE id = ? AND deleted_at IS NULL AND item_id IS NOT NULL",
+                (mark.object_id,),
+            ).first()
+            if row is not None and row.sha256 is not None:
+                found.add((mark.object_id, row.sha256, row.byte_size))
+        return found
+
+    def _entries(self, connection: Connection, horizon: int) -> list[_Entry]:
+        entries = []
+        for mark in state.marks(connection, horizon):
+            base = mark.edit_base if mark.edit_base is not None else state.base_document(connection, mark.kind, mark.object_id)
+            real = None if base is None or base.get("absent") is True else base
+            document = project_reported(connection, mark.kind, mark.object_id, real, self.supported)
+            if document is None:
+                reported = connection.exec_driver_sql(
+                    f"""SELECT 1 FROM sync_integrity_reports WHERE kind = ? AND object_id = ?
+                    AND problem IN ({", ".join("?" * len(PROJECTION_PROBLEMS))})""",
+                    (mark.kind, mark.object_id, *PROJECTION_PROBLEMS),
+                ).first()
+                if reported is None:
+                    state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
+                continue
+            unchanged = real is not None and canonical_text(document) == canonical_text(real)
+            unknown_deleted = real is None and document.get("deleted") is True
+            if unchanged or unknown_deleted:
+                state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
+                continue
+            entries.append(_Entry(mark, document, base if mark.edit_base is not None else None))
+        return entries
+
+    def _units(self, connection: Connection, entries: list[_Entry], verified: set[tuple[str, str, int]]) -> list[_Unit]:
+        """Batch units in send order: live changes by kind (an item with its new attachments), then
+        deletions children first."""
+        live = [entry for entry in entries if entry.document.get("deleted") is not True]
+        dead = [entry for entry in entries if entry.document.get("deleted") is True]
+        items = {entry.document["id"]: _Unit([entry]) for entry in live if entry.document["kind"] == "item"}
+        units: list[_Unit] = []
+        for entry in live:
+            kind = entry.document["kind"]
+            if kind == "item":
+                units.append(items[entry.document["id"]])
+            elif kind == "attachment" and entry.document["item_id"] in items:
+                items[entry.document["item_id"]].entries.append(entry)
+            else:
+                units.append(_Unit([entry]))
+        sendable = []
+        for unit in units:
+            missing = [
+                entry for entry in unit.entries if _live_attachment(entry.document)
+                and (entry.document["id"], entry.document["sha256"], entry.document["byte_size"]) not in verified
+            ]
+            for entry in missing:
+                connection.exec_driver_sql(
+                    """INSERT OR REPLACE INTO sync_integrity_reports (kind, object_id, problem, detail, reported_at)
+                    VALUES ('attachment', ?, 'original-missing', ?, ?)""",
+                    (entry.document["id"], "The stored original is missing or does not match its hash.", timestamp()),
+                )
+            if not missing:
+                sendable.append(unit)
+        dead.sort(key=lambda entry: (-state.KINDS.index(entry.document["kind"]), entry.document["id"]))
+        return sendable + [_Unit([entry]) for entry in dead]
+
+    def _persist_batch(self, connection: Connection, horizon: int, verified: set[tuple[str, str, int]]) -> state.Operation | None:
+        current = state.binding(connection)
+        units = self._units(connection, self._entries(connection, horizon), verified)
+        limit_objects = self.limits["max_batch_objects"]
+        limit_bytes = self.limits["max_message_bytes"] - ENVELOPE
+        chosen: list[_Entry] = []
+        objects = size = 0
+        for unit in units:
+            if unit.objects() > limit_objects or unit.size() > limit_bytes:
+                for entry in unit.entries:
+                    connection.exec_driver_sql(
+                        """INSERT OR REPLACE INTO sync_integrity_reports (kind, object_id, problem, detail, reported_at)
+                        VALUES (?, ?, 'batch-limit', ?, ?)""",
+                        (entry.mark.kind, entry.mark.object_id, "The object with its attachments exceeds one batch.", timestamp()),
+                    )
+                continue
+            if objects + unit.objects() > limit_objects or size + unit.size() > limit_bytes:
+                break
+            chosen.extend(unit.entries)
+            objects += unit.objects()
+            size += unit.size()
+        if not chosen:
+            return None
+        payload: dict[str, Any] = {"type": "batch", "base_position": current.position}
+        overrides = {entry.document["id"]: entry.override for entry in chosen if entry.override is not None}
+        if overrides:
+            payload["base"] = overrides
+        payload["changes"] = [entry.document for entry in chosen]
+        sequence = current.last_sequence + 1
+        digest = content_hash(payload)
+        connection.exec_driver_sql(
+            """INSERT INTO sync_operations (sequence, payload, payload_sha256, state, created_at)
+            VALUES (?, ?, ?, 'pending', ?)""",
+            (sequence, canonical_text(payload), digest, timestamp()),
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO sync_operation_objects (sequence, kind, object_id, counter) VALUES (?, ?, ?, ?)",
+            [(sequence, entry.mark.kind, entry.mark.object_id, entry.mark.counter) for entry in chosen],
+        )
+        protected = [
+            (entry.document["id"], entry.document["sha256"], entry.document["byte_size"], str(sequence))
+            for entry in chosen if _live_attachment(entry.document)
+        ]
+        if protected:
+            connection.exec_driver_sql(
+                """INSERT INTO sync_protected_originals (attachment_id, sha256, byte_size, holder_kind, holder_id)
+                VALUES (?, ?, ?, 'operation', ?)""",
+                protected,
+            )
+        connection.exec_driver_sql("UPDATE sync_binding SET last_sequence = ?", (sequence,))
+        built = state.Operation(sequence, state.parse(canonical_text(payload)), digest, "pending", None)
+        self.fault("persisted")
+        return built
+
+    def _reconcile(self) -> None:
+        """Let objects of answered operations follow the confirmed state once the feed is applied."""
+
+        def work(connection: Connection) -> None:
+            objects = connection.exec_driver_sql(
+                """SELECT kind, object_id FROM sync_operation_objects WHERE sequence IN
+                (SELECT sequence FROM sync_operations WHERE state = 'answered')"""
+            ).all()
+            self.result.applied += reconcile(connection, [tuple(row) for row in objects], self.supported)
+
+        self._write(work)
+
+    # Confirmation
+
+    def _confirm(self) -> None:
+        current = self.binding()
+        if current.cursor is None:
+            return
+        sequence = self._read(state.highest_answered)
+        answer = self.client.confirm(current.cursor, sequence)
+        if answer["status"] != "ok":
+            self._refused(answer, "confirm")
+        self._write(lambda c: c.exec_driver_sql(
+            "DELETE FROM sync_operations WHERE state = 'answered' AND sequence <= ?", (answer["lower_bound"],),
+        ))
+
+
+def local_content(connection: Connection) -> bool:
+    """Whether the Local data holds any active synchronized object."""
+    return connection.exec_driver_sql(
+        """SELECT EXISTS (SELECT 1 FROM inventory_groups WHERE deleted_at IS NULL)
+        OR EXISTS (SELECT 1 FROM inventories WHERE deleted_at IS NULL)
+        OR EXISTS (SELECT 1 FROM inventory_templates WHERE deleted_at IS NULL)"""
+    ).scalar_one() == 1
+
+
+# Active synchronized objects of the Local data, marked for a first binding against an empty server.
+MARK_ALL = tuple(
+    f"""INSERT INTO sync_marks (kind, object_id, counter)
+    SELECT '{kind}', id, (SELECT value FROM sync_clock) FROM {table} WHERE deleted_at IS NULL{condition}"""
+    for kind, table, condition in (
+        ("group", "inventory_groups", ""), ("inventory", "inventories", ""), ("field", "inventory_fields", ""),
+        ("option", "inventory_field_options", ""), ("template", "inventory_templates", ""), ("item", "inventory_items", ""),
+        ("attachment", "inventory_attachments", " AND item_id IS NOT NULL"),
+    )
+)
+
+
+class FirstBindingRefused(Exception):
+    """A first binding is not possible here; ``code`` names why."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def bind_first(engine: SyncEngine, origin: str) -> RunResult:
+    """Bind the Local data to the server's account data when one side is empty, then run once.
+
+    Local data and empty server data: bind at the snapshot's position and propose every active local
+    object against an empty base. Empty local data: bind and apply the snapshot. Data on both sides
+    needs the first comparison of a later version and is refused.
+
+    Raises:
+        FirstBindingRefused: ``already-bound``, ``device-mismatch``, ``data-on-both-sides`` or the
+            server's refusal code of the handshake or snapshot.
+        TransportError, Unauthorized: The server could not be asked.
+    """
+    if engine._read(state.binding) is not None:
+        raise FirstBindingRefused("already-bound")
+    if engine.device_id is None:
+        raise FirstBindingRefused("device-mismatch")
+    answer = engine.client.hello(list(engine.supported), None)
+    if answer["status"] != "ok":
+        raise FirstBindingRefused(answer.get("error", "invalid-answer"))
+    engine.client.max_message_bytes = answer["limits"]["max_message_bytes"]
+    pages = [engine.client.snapshot()]
+    while pages[-1]["status"] == "ok" and pages[-1].get("last") is not True:
+        pages.append(engine.client.snapshot(pages[0]["snapshot"], len(pages) + 1))
+    if pages[-1]["status"] != "ok":
+        raise FirstBindingRefused(pages[-1].get("error", "invalid-answer"))
+    assembled = assemble_snapshot(pages)
+    if assembled["status"] != "complete":
+        raise FirstBindingRefused(assembled.get("error", "snapshot-incomplete"))
+    server_data = bool(assembled["objects"])
+    if server_data and engine._read(local_content):
+        raise FirstBindingRefused("data-on-both-sides")
+
+    def bind(connection: Connection) -> None:
+        state.create_binding(
+            connection, origin, answer["account_data"], engine.device_id, answer["device"]["last_sequence"], timestamp(),
+        )
+        if not server_data:
+            state.set_position(connection, assembled["cursor"], pages[-1]["position"])
+            connection.exec_driver_sql("UPDATE sync_clock SET value = value + 1")
+            for statement in MARK_ALL:
+                connection.exec_driver_sql(statement)
+
+    engine._write(bind)
+    logger.info("Sync binding created", extra={"server_data": server_data, "position": pages[-1]["position"]})
+    if server_data:
+        try:
+            engine._apply(list(assembled["objects"].values()), assembled["cursor"], pages[-1]["position"])
+        except Stop as stop:
+            return RunResult(stop.outcome, stop.code)
+    return engine.run()
