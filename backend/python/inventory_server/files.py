@@ -11,6 +11,12 @@ insert the instance as ``pending`` → move the verified file into ``files/`` �
 re-check the device, mark the instance ``published``, hold it for the device and drop the upload.
 :meth:`FileStore.recover` completes or discards ``pending`` instances at server start.
 
+An instance stays while a reference holds it (``file_references``: kinds ``attachment``, ``upload``,
+``case``, ``backup``), written in the holder's own transaction through :func:`add_reference` and
+:func:`remove_references`. :meth:`FileStore.cleanup` releases an instance without references in
+stages, each repeatable after a crash: mark it ``releasing`` (no new reference can target it, a new
+upload of the hash publishes a new instance) → delete its file → delete its row.
+
 Nothing here reveals another account's content: lookups are always by account, and an account
 learns only whether it holds a hash itself.
 """
@@ -22,13 +28,13 @@ import re
 import shutil
 import stat
 import threading
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import Connection, Engine, delete, func, insert, select, update
+from sqlalchemy import Connection, Engine, delete, exists, func, insert, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
@@ -37,7 +43,7 @@ from inventory_domain.identity import new_id
 from .database import write_connection
 from .devices import Device, DeviceRevoked, require_device
 from .root import ServerPaths
-from .schema import file_instances, file_references, file_uploads
+from .schema import HOLDER_KINDS, accounts, file_instances, file_references, file_uploads
 
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 UUID_TEXT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
@@ -46,6 +52,9 @@ UPLOAD_LIFETIME = timedelta(hours=24)
 HOLD_LIFETIME = timedelta(hours=24)
 UPLOADS_PER_DEVICE = 64
 MAX_BYTE_SIZE = 2**63 - 1
+# A staging file is created just before its upload row commits; younger ones are never swept.
+STAGING_GRACE = timedelta(hours=1)
+CLEANUP_INTERVAL_SECONDS = 600
 READ_BUFFER = 1024 * 1024
 logger = logging.getLogger("inventory_server.files")
 
@@ -168,6 +177,65 @@ def published(connection: Connection, account_id: str, sha256: str, lock: bool =
     return connection.execute(query.with_for_update(read=True) if lock else query).one_or_none()
 
 
+def add_reference(
+    connection: Connection, account_id: str, sha256: str, holder_kind: str, holder_id: str, byte_size: int | None = None,
+) -> str:
+    """Hold the account's published instance of ``sha256`` for a holder, inside the holder's transaction.
+
+    Adding the same reference again changes nothing.
+
+    Args:
+        byte_size: The size the holder expects, checked against the instance if given.
+
+    Returns:
+        The instance ID.
+
+    Raises:
+        FileError: ``file_not_found`` if the account has no published instance of the hash (also while
+            one is being released), ``hash_mismatch`` if its size differs.
+        ValueError: An unknown holder kind.
+    """
+    if holder_kind not in HOLDER_KINDS:
+        raise ValueError(f"Unknown holder kind {holder_kind}.")
+    instance = published(connection, account_id, sha256, lock=True)
+    if instance is None:
+        raise FileError("file_not_found", "The original is not stored on the server.")
+    if byte_size is not None and instance.byte_size != byte_size:
+        raise FileError("hash_mismatch", "The byte size does not match the stored original.")
+    statement = _upsert(connection).values(
+        account_id=account_id, instance_id=instance.id, holder_kind=holder_kind, holder_id=holder_id, expires_at=None,
+    )
+    connection.execute(statement.on_conflict_do_nothing(
+        index_elements=["account_id", "instance_id", "holder_kind", "holder_id"],
+    ))
+    return instance.id
+
+
+def remove_references(connection: Connection, account_id: str, holder_kind: str, holder_ids: Iterable[str]) -> None:
+    """Drop every reference of the given holders, inside the holders' transaction; cleanup then releases
+    instances nothing else holds."""
+    ids = list(holder_ids)
+    if ids:
+        connection.execute(delete(file_references).where(
+            file_references.c.account_id == account_id, file_references.c.holder_kind == holder_kind,
+            file_references.c.holder_id.in_(ids),
+        ))
+
+
+def remove_account_files(paths: ServerPaths, account_id: str) -> None:
+    """Delete the originals tree of a deleted account; :meth:`FileStore.cleanup` finishes an interrupted removal.
+
+    Raises:
+        ValueError: ``account_id`` is not a UUID (never a path).
+        OSError: The tree cannot be removed.
+    """
+    if not UUID_TEXT.match(account_id):
+        raise ValueError("Not an account ID.")
+    tree = paths.originals / account_id
+    if tree.exists():
+        shutil.rmtree(tree)
+
+
 class Append:
     """One upload request writing into the staging file; use through :meth:`FileStore.append`."""
 
@@ -243,6 +311,7 @@ class FileStore:
             free_space_reserve: Bytes that uploads must leave free on the originals' file system.
         """
         self.engine = engine
+        self.paths = paths
         self.originals = paths.originals
         self.free_space_reserve = free_space_reserve
         self._busy: set[tuple[str, str]] = set()
@@ -558,6 +627,125 @@ class FileStore:
             if upload is not None and not (self.staging(account_id) / instance_id).exists():
                 self._drop_upload(account_id, instance_id)
             logger.warning("Interrupted publication discarded", extra={"account": account_id, "upload": instance_id})
+
+    # Cleanup
+
+    def cleanup(self) -> None:
+        """Expire uploads and holds, release unreferenced instances and remove orphaned files.
+
+        Every stage is its own short transaction followed by file operations, so an interruption at any
+        point is finished by the next run. Uploads with a running request are left alone.
+        """
+        now = _now()
+        stamp = _text(now)
+        with self.engine.connect() as connection:
+            expired = connection.execute(select(file_uploads.c.account_id, file_uploads.c.id).where(
+                file_uploads.c.expires_at <= stamp,
+            )).all()
+        for account_id, upload_id in expired:
+            try:
+                self._claim(account_id, upload_id)
+            except FileError:
+                continue
+            try:
+                with write_connection(self.engine) as connection, connection.begin():
+                    gone = connection.execute(delete(file_uploads).where(
+                        file_uploads.c.account_id == account_id, file_uploads.c.id == upload_id,
+                        file_uploads.c.expires_at <= stamp,
+                    )).rowcount
+                if gone:
+                    (self.originals / account_id / "staging" / upload_id).unlink(missing_ok=True)
+            finally:
+                self._release(account_id, upload_id)
+        with write_connection(self.engine) as connection, connection.begin():
+            connection.execute(delete(file_references).where(
+                file_references.c.holder_kind == "upload", file_references.c.expires_at <= stamp,
+            ))
+        self._release_unreferenced()
+        self._sweep(now)
+
+    def _release_unreferenced(self) -> None:
+        referenced = exists().where(
+            file_references.c.account_id == file_instances.c.account_id, file_references.c.instance_id == file_instances.c.id,
+        )
+        with self.engine.connect() as connection:
+            candidates = connection.execute(select(file_instances.c.account_id, file_instances.c.id).where(
+                file_instances.c.state == "published", ~referenced,
+            )).all()
+        for account_id, instance_id in candidates:
+            with write_connection(self.engine) as connection, connection.begin():
+                # Lock first, then count in a new statement: on PostgreSQL that sees every reference
+                # committed by a writer that held the row before us.
+                locked = connection.execute(select(file_instances.c.id).where(
+                    file_instances.c.account_id == account_id, file_instances.c.id == instance_id,
+                    file_instances.c.state == "published",
+                ).with_for_update()).one_or_none()
+                held = connection.execute(select(func.count()).select_from(file_references).where(
+                    file_references.c.account_id == account_id, file_references.c.instance_id == instance_id,
+                )).scalar_one()
+                if locked is not None and not held:
+                    connection.execute(update(file_instances).where(
+                        file_instances.c.account_id == account_id, file_instances.c.id == instance_id,
+                    ).values(state="releasing"))
+        with self.engine.connect() as connection:
+            releasing = connection.execute(select(file_instances.c.account_id, file_instances.c.id).where(
+                file_instances.c.state == "releasing",
+            )).all()
+        for account_id, instance_id in releasing:
+            self._unlink_file(account_id, instance_id)
+            with write_connection(self.engine) as connection, connection.begin():
+                connection.execute(delete(file_instances).where(
+                    file_instances.c.account_id == account_id, file_instances.c.id == instance_id,
+                    file_instances.c.state == "releasing",
+                ))
+            logger.info("Original released", extra={"account": account_id, "instance": instance_id})
+
+    def _sweep(self, now: datetime) -> None:
+        """Remove trees of deleted accounts and files that no row describes.
+
+        Directories are listed before the rows are read: a file that exists then was described by a
+        committed row, except a new staging file, which is protected by its age.
+        """
+        def names(directory: Path) -> list[str]:
+            return sorted(os.listdir(directory)) if directory.is_dir() else []
+
+        listed = {
+            entry.name: (names(Path(entry.path, "staging")), names(Path(entry.path, "files")))
+            for entry in os.scandir(self.originals) if UUID_TEXT.match(entry.name) and entry.is_dir(follow_symlinks=False)
+        }
+        if not listed:
+            return
+        with self.engine.connect() as connection:
+            known = set(connection.execute(select(accounts.c.id)).scalars())
+            uploads = set(connection.execute(select(file_uploads.c.account_id, file_uploads.c.id)).tuples())
+            instances = set(connection.execute(select(file_instances.c.account_id, file_instances.c.id)).tuples())
+        oldest = (now - STAGING_GRACE).timestamp()
+        for account_id, (staged, stored) in listed.items():
+            if account_id not in known:
+                remove_account_files(self.paths, account_id)
+                logger.info("Originals of a deleted account removed", extra={"account": account_id})
+                continue
+            for name in staged:
+                path = self.originals / account_id / "staging" / name
+                with self._lock:
+                    busy = (account_id, name) in self._busy
+                if (account_id, name) not in uploads and not busy:
+                    try:
+                        if path.lstat().st_mtime < oldest:
+                            path.unlink()
+                    except FileNotFoundError:
+                        pass
+            for name in stored:
+                if (account_id, name) not in instances:
+                    (self.originals / account_id / "files" / name).unlink(missing_ok=True)
+
+    def maintain(self, stop: threading.Event, interval: float = CLEANUP_INTERVAL_SECONDS) -> None:
+        """Run :meth:`cleanup` every ``interval`` seconds until ``stop`` is set; a failed run is logged and retried."""
+        while not stop.wait(interval):
+            try:
+                self.cleanup()
+            except Exception:
+                logger.exception("File cleanup failed")
 
     # Downloads
 
