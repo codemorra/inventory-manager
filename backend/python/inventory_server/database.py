@@ -1,5 +1,7 @@
 """Database engines of the server and the checks and migrations that make a database usable."""
 
+import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,6 +17,8 @@ from .schema import SCHEMA_FAMILY, server_identity
 
 SCRIPTS = Path(__file__).resolve().parent / "migrations"
 LOCAL_LEDGER = "__drizzle_migrations"
+# How long a SQLite start retries switching to WAL while another connection holds the file.
+WAL_SWITCH_SECONDS = 10.0
 # Serializes concurrent first starts against one PostgreSQL database.
 POSTGRESQL_MIGRATION_LOCK = 7_240_013_001
 
@@ -131,9 +135,34 @@ def prepare_database(engine: Engine) -> str:
     if engine.dialect.name == "sqlite":
         # Only a verified server database is switched, never a refused one. The mode is stored in the
         # file; it cannot change inside a transaction, so this uses the driver connection directly.
+        _switch_to_wal(engine)
+    return state
+
+
+def _switch_to_wal(engine: Engine) -> None:
+    """Switch the SQLite file to WAL, retrying while another connection holds it.
+
+    While another connection holds a write transaction, as concurrent starts do, SQLite refuses the
+    switch at once without its busy timeout (to avoid a deadlock): with "database is locked" or by
+    answering with the unchanged mode.
+
+    Raises:
+        sqlite3.OperationalError: The file was not switched within ``WAL_SWITCH_SECONDS``, or another error.
+    """
+    deadline = time.monotonic() + WAL_SWITCH_SECONDS
+    while True:
         driver = engine.raw_connection()
         try:
-            driver.cursor().execute("PRAGMA journal_mode = WAL").close()
+            cursor = driver.cursor()
+            mode = cursor.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+            cursor.close()
+            if mode == "wal":
+                return
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                raise
         finally:
             driver.close()
-    return state
+        if time.monotonic() >= deadline:
+            raise sqlite3.OperationalError(f"The database stayed in journal mode {mode} instead of WAL.")
+        time.sleep(0.05)

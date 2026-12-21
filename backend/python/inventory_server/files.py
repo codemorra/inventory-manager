@@ -717,8 +717,8 @@ class FileStore:
             return
         with self.engine.connect() as connection:
             known = set(connection.execute(select(accounts.c.id)).scalars())
-            uploads = set(connection.execute(select(file_uploads.c.account_id, file_uploads.c.id)).tuples())
-            instances = set(connection.execute(select(file_instances.c.account_id, file_instances.c.id)).tuples())
+            uploads = {tuple(row) for row in connection.execute(select(file_uploads.c.account_id, file_uploads.c.id))}
+            instances = {tuple(row) for row in connection.execute(select(file_instances.c.account_id, file_instances.c.id))}
         oldest = (now - STAGING_GRACE).timestamp()
         for account_id, (staged, stored) in listed.items():
             if account_id not in known:
