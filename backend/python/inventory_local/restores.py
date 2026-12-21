@@ -32,7 +32,7 @@ from .backups import BackupCatalog, describe_file, sync_directory, sync_file, ve
 from .database import Migration
 from .exchange import BLOCK, create_private, finish, private_workspace
 from .paths import LocalPaths
-from .sqlite.restore import RestoreCounts, inspect_restore_database
+from .sqlite.restore import RestoreCounts, inspect_restore_database, migrate_restore_database, unbind
 
 JOURNAL = ".restore-journal.json"
 RECEIPT = ".restore-receipt.json"
@@ -336,7 +336,9 @@ def restore_fresh(archive: Path, data_directory: Path, migrations: tuple[Migrati
         workspace = Path(temporary)
         manifest = verify_backup(archive, workspace, True)
         database = workspace / "verified.db"
+        migrate_restore_database(database, migrations, manifest["files"])
         inspect_restore_database(database, migrations)
+        unbind(database)
         with closing(sqlite3.connect(database, autocommit=True)) as db:
             db.execute("PRAGMA journal_mode = DELETE")
         sync_file(database)
@@ -430,6 +432,7 @@ class Restores:
     def _check(self, workspace: Path) -> dict:
         archive = workspace / "backup.zip"
         manifest = verify_backup(archive, workspace)
+        migrate_restore_database(workspace / "verified.db", self.migrations, manifest["files"])
         counts = inspect_restore_database(workspace / "verified.db", self.migrations)
         digest = describe_file(archive, "backup.zip")["sha256"]
         restore_id = new_id()
@@ -514,7 +517,10 @@ class Restores:
             manifest = verify_backup(archive, workspace, True)
             if json_values.dumps(manifest) != json_values.dumps(session.manifest):
                 raise invalid_backup("The selected backup manifest has changed.")
+            migrate_restore_database(workspace / "verified.db", self.migrations, manifest["files"])
             inspect_restore_database(workspace / "verified.db", self.migrations)
+            # The restored data starts without a sync binding, on this and on any other installation.
+            unbind(workspace / "verified.db")
             return CheckedRestore(workspace, manifest)
         except BaseException:
             session.busy = False

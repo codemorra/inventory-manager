@@ -1,7 +1,6 @@
 """Verify v1 exchange without writing into the committed reference data."""
 
 import hashlib
-import shutil
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -15,7 +14,7 @@ from inventory_local.restores import restore_fresh
 from inventory_domain.errors import DomainError
 from inventory_local.exports import write_inventory_archive
 from inventory_local.sqlite import SqliteStore
-from test_startup import FIXTURE, MIGRATIONS, fingerprint
+from test_startup import FIXTURE, MIGRATIONS, fingerprint, head_fingerprint
 
 
 class ExchangeTest(unittest.TestCase):
@@ -26,9 +25,8 @@ class ExchangeTest(unittest.TestCase):
     def test_backup_schema_and_original_survive_archive_round_trip(self) -> None:
         backup = restore_fresh(self.fixture / "backup.zip", self.root / "data", MIGRATIONS)
         database = self.root / "data" / "inventory.db"
-        baseline = self.root / "reference.db"
-        shutil.copyfile(FIXTURE, baseline)
-        self.assertEqual(fingerprint(database), fingerprint(baseline))
+        # The 1.1.0 backup is migrated to this version's schema while it is restored.
+        self.assertEqual(fingerprint(database), head_fingerprint())
         with closing(connect(database)) as db:
             inventory_id = db.execute("SELECT id FROM inventories").fetchone()[0]
             label_id = db.execute("SELECT id FROM inventory_fields WHERE name = 'Label'").fetchone()[0]

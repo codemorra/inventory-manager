@@ -18,9 +18,10 @@ from inventory_domain.errors import DomainError
 from inventory_domain.identity import timestamp
 
 from .backups import CreatedBackup, create_backup
-from .database import Migration, connect, prepare_database
+from .database import Migration, connect
 from .exports import Exports
 from .imports import Imports
+from .migration import prepare_database
 from .paths import LocalPaths
 from .relocation import StorageLocations
 from .restores import (
@@ -204,6 +205,10 @@ class StorageOperations:
         self.cleanup = cleanup
         self.switch = switch
 
+    def _open(self, paths: LocalPaths) -> None:
+        """Open the database of ``paths`` at this version's schema, migrating it if needed."""
+        prepare_database(paths.database, self.migrations, root=self.base.root, attachments=paths.attachments)
+
     async def backup(self, request: Scope) -> CreatedBackup:
         """Publish a verified manual backup while writes and background work are held.
 
@@ -250,7 +255,7 @@ class StorageOperations:
             raise RuntimeError("SQLite checkpoint could not drain external readers.")
         publish_restore(journal)
         # Opening validates the restored schema before the activation is recorded.
-        prepare_database(self.paths.database, self.migrations)
+        self._open(self.paths)
         receipt = commit_restore(self.paths, journal)
         recover_restore(self.paths, self._log_cleanup)
         return receipt
@@ -262,7 +267,7 @@ class StorageOperations:
             if switched:
                 if not self.paths.database.is_file():
                     raise RuntimeError("Recovered database is missing.") from error
-                prepare_database(self.paths.database, self.migrations)
+                self._open(self.paths)
             if not committed:
                 return None
             receipt = read_restore_receipt(self.paths)
@@ -321,7 +326,7 @@ class StorageOperations:
     def _reopen(self, on_failure: Callable[[Exception], None]) -> None:
         """Prepare the stored locations, including a journaled move, and open their database."""
         active = prepare_storage(self.base, on_failure)
-        prepare_database(active.database, self.migrations)
+        self._open(active)
         self.switch(active)
 
     async def relocate(self, body: object, request: Scope) -> dict:

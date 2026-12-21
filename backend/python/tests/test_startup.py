@@ -29,8 +29,8 @@ from inventory_local.database import (
     apply_migrations,
     connect,
     load_migrations,
-    prepare_database,
 )
+from inventory_local.migration import prepare_database
 
 
 BACKEND = Path(__file__).resolve().parents[2]
@@ -45,16 +45,28 @@ def fingerprint(path: Path) -> tuple[list[tuple], list[tuple]]:
         return db.execute(SCHEMA_QUERY).fetchall(), db.execute(MIGRATION_HISTORY).fetchall()
 
 
+def head_fingerprint() -> tuple[list[tuple], list[tuple]]:
+    """The fingerprint of a database this version creates."""
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "inventory.db"
+        prepare_database(path, MIGRATIONS)
+        return fingerprint(path)
+
+
 class DatabaseStartupTest(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.path = self.root / "inventory.db"
 
-    def test_new_and_existing_databases_match_the_legacy_contract(self) -> None:
+    def test_new_and_migrated_databases_have_the_same_schema_and_keep_the_drizzle_ledger(self) -> None:
         self.assertEqual(prepare_database(self.path, MIGRATIONS), "initialized")
         source = self.root / "reference.db"
         shutil.copyfile(FIXTURE, source)
+        legacy = fingerprint(source)
+        self.assertEqual(prepare_database(source, MIGRATIONS, root=self.root, attachments=self.root), "upgraded")
         self.assertEqual(fingerprint(self.path), fingerprint(source))
+        self.assertEqual(fingerprint(source)[1], legacy[1])
+        self.assertTrue(set(legacy[0]) < set(fingerprint(source)[0]))
         copied_bytes = source.read_bytes()
         self.assertEqual(prepare_database(source, MIGRATIONS), "existing")
         self.assertEqual(source.read_bytes(), copied_bytes)
@@ -83,10 +95,8 @@ class DatabaseStartupTest(unittest.TestCase):
                 "INSERT INTO inventories (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)",
                 ("an-old-id", "Legacy inventory", "2026-01-01", "2026-01-01"),
             )
-        self.assertEqual(prepare_database(self.path, MIGRATIONS), "upgraded")
-        source = self.root / "reference.db"
-        shutil.copyfile(FIXTURE, source)
-        self.assertEqual(fingerprint(self.path), fingerprint(source))
+        self.assertEqual(prepare_database(self.path, MIGRATIONS, root=self.root, attachments=self.root), "upgraded")
+        self.assertEqual(fingerprint(self.path), head_fingerprint())
         with closing(connect(self.path)) as db:
             self.assertEqual(db.execute("SELECT id FROM inventories").fetchall(), [("an-old-id",)])
 

@@ -20,7 +20,7 @@ from inventory_domain.errors import DomainError, InputError
 from inventory_domain.settings import parse_backup_policy_update, parse_settings_document
 from inventory_local.automatic import AutomaticBackups, read_automatic_state, write_automatic_state
 from inventory_local.backups import BackupCatalog, create_backup
-from inventory_local.database import prepare_database
+from inventory_local.migration import prepare_database
 from inventory_local.paths import LocalPaths
 from inventory_local.settings import Settings, initialize_settings
 

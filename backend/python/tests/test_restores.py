@@ -18,7 +18,8 @@ from inventory_domain.errors import DomainError
 from inventory_domain.identity import new_id, timestamp
 from inventory_local import restores as restore_storage
 from inventory_local.backups import BackupCatalog, cleanup_backup_workspaces, create_backup, verify_backup
-from inventory_local.database import connect, prepare_database
+from inventory_local.database import connect
+from inventory_local.migration import prepare_database
 from inventory_local.paths import LocalPaths
 from inventory_local.restores import (
     JOURNAL, Restores, commit_restore, publish_restore, read_restore_receipt, recover_restore,

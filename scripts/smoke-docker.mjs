@@ -185,13 +185,13 @@ try {
   app = await start("inventory-smoke-old", old);
   const inventories = await (await api(app.origin, "/inventories")).json();
   assert.ok(inventories.length > 0, "The 1.1.0 inventories are readable.");
-  const backups = await docker(
-    "exec",
-    app.id,
-    "ls",
-    "/app/InventoryData/upgrade-backups",
-  );
+  // The root backup of the first Python start and the database backup of the schema migration.
+  const [backups, schema, ...rest] = (
+    await docker("exec", app.id, "ls", "/app/InventoryData/upgrade-backups")
+  ).split("\n");
   assert.match(backups, /^python-\d{8}T\d{6}Z-[0-9a-f]{8}$/);
+  assert.match(schema, /^schema-drizzle-0009-\d{8}T\d{6}Z-[0-9a-f]{8}$/);
+  assert.deepEqual(rest, []);
   await docker(
     "exec",
     app.id,
@@ -205,6 +205,13 @@ try {
     "test",
     "-f",
     `/app/InventoryData/upgrade-backups/${backups}/manifest.json`,
+  );
+  await docker(
+    "exec",
+    app.id,
+    "test",
+    "-f",
+    `/app/InventoryData/upgrade-backups/${schema}/inventory.db`,
   );
   await stop(app);
   console.log(

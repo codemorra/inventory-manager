@@ -17,11 +17,41 @@ uv audit --locked --python-platform x86_64-pc-windows-msvc
 
 The backend binds to `127.0.0.1` and reports the bound port as a JSON readiness
 event on standard output, together with whether SQLite was initialized,
-upgraded from a verified Drizzle prefix, or already current
+upgraded, or already current
 (`{"event": "ready", "port": 47913, "database": "existing"}`). `GET /api/health`
 answers `{"status":"ok"}` like the TypeScript backend.
-The installed migration directory contains the original Drizzle SQL and
-journal. Unexpected schemas and histories stop startup.
+
+**Database schema.** The original Drizzle SQL and journal (`backend/drizzle`,
+installed as `inventory_local/drizzle`) stay byte-exact, as does their ledger
+`__drizzle_migrations`. On top of their head, Local has its own Alembic chain in
+`inventory_local/migrations` (revision `0001` = Drizzle head, `0002` sync client
+tables) with its own `alembic_version`; its revisions are fixed SQL text, so the
+stored schema never depends on the installed Alembic or SQLAlchemy version.
+At every start the database must equal an in-memory build of a state this
+version knows: empty, a Drizzle prefix, the Drizzle head or a known Local
+revision (`sqlite_schema` type/name/table/SQL, ledger and revision). Anything
+else, a newer or unknown revision or a server database stops startup without a
+change. A database below head is migrated by `migration.py` on a working copy
+`<database>.upgrade` beside it: the copy is checked (state, `integrity_check`,
+`foreign_key_check`), migrated, and checked again (head schema, integrity, and a
+content fingerprint: SHA-256 over every row of every table that existed before
+the Local revisions, with each value's storage type, which must not change).
+Active bound attachments without hash get the hash of their stored original
+when it has the recorded size; otherwise they are listed in
+`sync_integrity_reports`. Then the unchanged database is copied to
+`upgrade-backups/schema-<from>-<UTC>-<id>/` (`inventory.db` and a hashed
+`manifest.json` with origin and head state and the content fingerprint; free
+space for size plus 10 %, at least 64 MiB; never deleted automatically), and
+only then is the live file replaced by the copy (checkpoint, no `-wal`/`-shm`/
+`-journal` left, rename, directory flush). A crash leaves the old database (the
+next start repeats the flow) or the complete new one. The log names the old and
+new state and both fingerprints. An empty database is created in place.
+
+**Way back.** Until the first sync write, the database in
+`upgrade-backups/schema-drizzle-0009-…/inventory.db` is exactly the database
+1.1.0 and the Python Local before the sync client accept: stop the application
+and copy it over the live database (together with `upgrade-backups/python-…`
+for a root last written by 1.1.0, see below).
 
 A data root last written by 1.1.0 (no `config/.python-local-runtime`) is backed up
 before anything changes: `upgrade_backup.py` copies `config/` (without the lock and
@@ -66,7 +96,7 @@ command-line option wins over its variable:
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                                               |
 | `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge, open cases and protocol decisions. Checked against `contracts/sync/vectors/`. |
 | `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness, accounts, devices, files, sync service and operator commands.                                          |
-| `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                                              |
+| `inventory_local.sqlite`                             | Port implementation on the Local schema (unchanged Drizzle tables plus Local revisions).                                                                                                          |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
 | `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
 
@@ -586,9 +616,16 @@ removes abandoned backup workspaces. A running download protects its archive
 from deletion. Archives with unreadable metadata stay listed with `null`
 metadata.
 
-A restore preview copies the stored or uploaded archive, verifies it and
-checks the database against the installed schema and the saved-data rules;
-it expires after 30 minutes. Confirming verifies the copy again, creates a
+A restore preview copies the stored or uploaded archive, verifies it,
+migrates its database (Drizzle head of 1.1.0 and earlier Python backups, or a
+known Local revision; anything newer is `invalid_backup_archive`) on the
+private copy as a start does, without upgrade backup, and checks it against the
+installed schema and the saved-data rules; it expires after 30 minutes. The
+restored data has no sync binding, on the same and on any other installation:
+binding, base, cursor, change marks and outgoing operations are retired;
+stored cases and the originals they protect stay. Besides every active
+original a backup holds every original sync protects (`attachments/<id>.blob`,
+format `version 1` unchanged), and cleanup keeps those originals. Confirming verifies the copy again, creates a
 `pre-restore` backup of the current data, stages the database and originals
 beside their targets and writes `config/.restore-journal.json`. The swap
 keeps the previous data until the activation is recorded; any failure before

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -90,6 +90,34 @@ async function checkDocumentation(origin) {
     assert.equal(response.status, 200, path);
     await response.arrayBuffer();
   }
+}
+
+/** Start on a copy of the 1.1.0 corpus database: the package migrates it after both upgrade backups. */
+async function checkUpgrade(root) {
+  await mkdir(join(root, "data/attachments"), { recursive: true });
+  await cp(join(example, "inventory.db"), join(root, "data/inventory.db"));
+  const child = spawn(binary, ["--data-root", root, "--desktop-control"], {
+    stdio: "pipe",
+    windowsHide: true,
+  });
+  const exited = once(child, "exit", { signal: AbortSignal.timeout(20000) });
+  try {
+    const ready = await controlEvent(child);
+    assert.equal(ready.event, "ready");
+    assert.equal(ready.database, "upgraded");
+    const [inventory] = await read(
+      `http://127.0.0.1:${ready.port}`,
+      "/inventories",
+    );
+    assert.equal(inventory.name, "Synthetic equipment");
+  } finally {
+    child.stdin.end();
+    assert.deepEqual(await exited, [0, null]);
+  }
+  const backups = (await readdir(join(root, "upgrade-backups"))).sort();
+  assert.equal(backups.length, 2);
+  assert.match(backups[0], /^python-/);
+  assert.match(backups[1], /^schema-drizzle-0009-/);
 }
 
 /** Qualify stoppage by closing the private stream and through real parent loss. */
@@ -306,6 +334,7 @@ try {
     ({ stdout }) => JSON.parse(stdout).event === "failed",
   );
   await checkControl(join(work, "empty"));
+  await checkUpgrade(join(work, "corpus"));
 
   const copy = join(work, "example");
   await frozen([
