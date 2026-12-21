@@ -1,11 +1,11 @@
 """Operator commands of the Sync server (``bootstrap``, ``account …``, ``device …``, ``pairing-code create``,
-``sync status``, ``backup …``).
+``sync status``, ``backup …``, ``restore …``).
 
 Commands work directly on the database through the account and device services. They take no root lock, so
 they also work while the server runs, but they refuse a Local root, a missing database and a schema
 that is not at this version's head; they never create or migrate anything. They hold the maintenance
 lock shared (a backup holds it in ``backup`` mode), so none runs while a restore replaces the
-database. No output contains a secret.
+database. ``restore`` instead needs the server stopped (see ``restores``). No output contains a secret.
 
 Exit codes: 0 done, 1 refused or failed, 2 usage error.
 """
@@ -16,14 +16,15 @@ import sys
 from pathlib import Path
 from typing import TextIO
 
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 
-from . import accounts, backups, devices, sync_service
+from . import accounts, backups, devices, restores, sync_service
 from .accounts import Account, AccountError
 from .configuration import ServerConfiguration
 from .database import create_database_engine, schema_status
 from .files import remove_account_files
 from .root import ServerPaths, check_root, hold_maintenance_lock
+from .schema import server_identity
 
 REFUSED = 1
 
@@ -66,6 +67,11 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
     revoke = device_actions.add_parser("revoke", parents=[common], help="Revoke a device at once.")
     revoke.add_argument("account", help="Account ID or name")
     revoke.add_argument("device", help="Device ID")
+    resume = device_actions.add_parser(
+        "resume", parents=[common], help="Let a device suspended by a restore authenticate again.",
+    )
+    resume.add_argument("account", help="Account ID or name")
+    resume.add_argument("device", help="Device ID")
 
     pairing = commands.add_parser("pairing-code", help="Pair devices.")
     pairing_actions = pairing.add_subparsers(dest="action", metavar="ACTION", required=True)
@@ -92,6 +98,20 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
     backup_actions.add_parser(
         "verify", parents=[common], help="Check a backup file completely; needs no database.",
     ).add_argument("file", help="Backup file")
+
+    restore = commands.add_parser("restore", help="Restore a backup; the server must be stopped.")
+    restore_actions = restore.add_subparsers(dest="kind", metavar="KIND", required=True)
+    full_restore = restore_actions.add_parser(
+        "full", parents=[common], help="Replace the whole server state; every device must read a new snapshot.",
+    )
+    full_restore.add_argument("file", help="Full backup file")
+    full_restore.add_argument("--confirm", required=True, metavar="full", help="The word full")
+    account_restore = restore_actions.add_parser(
+        "account", parents=[common], help="Replace one existing account's data; its devices stay.",
+    )
+    account_restore.add_argument("account", help="Account ID or name")
+    account_restore.add_argument("file", help="Account backup file of this account")
+    account_restore.add_argument("--confirm", required=True, metavar="ACCOUNT_ID", help="The account's ID")
 
 
 def _open(configuration: ServerConfiguration) -> Engine:
@@ -147,13 +167,18 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
             (``MaintenanceBusy``, a ``ValueError``, while a restore runs).
     """
     paths = ServerPaths(configuration.root)
+    if args.command == "restore":
+        _restore(args, configuration, stdout)
+        return
     if args.command == "backup" and args.action == "list":
         check_root(paths)
         _print_backups(backups.list_backups(_directory(args, configuration)), stdout)
         return
     engine = _open(configuration)
     try:
-        with hold_maintenance_lock(paths, "backup" if args.command == "backup" else "command"):
+        # ``account delete`` removes account backups, so no backup may write one meanwhile.
+        deleting = args.command == "account" and args.action == "delete"
+        with hold_maintenance_lock(paths, "backup" if args.command == "backup" or deleting else "command"):
             _run(args, configuration, engine, stdout)
     finally:
         engine.dispose()
@@ -186,9 +211,16 @@ def _run(args: argparse.Namespace, configuration: ServerConfiguration, engine: E
     account = accounts.find_account(engine, args.account)
     if args.command == "device":
         if args.action == "list":
-            print("id\tname\tcreated\tlast seen\trevoked", file=stdout)
+            print("id\tname\tcreated\tlast seen\trevoked\tsuspended", file=stdout)
             for item in devices.list_devices(engine, account.id):
-                print(f"{item.id}\t{item.name}\t{item.created_at}\t{item.last_seen_at or '-'}\t{item.revoked_at or '-'}", file=stdout)
+                print(
+                    f"{item.id}\t{item.name}\t{item.created_at}\t{item.last_seen_at or '-'}\t{item.revoked_at or '-'}\t"
+                    f"{item.suspended_at or '-'}",
+                    file=stdout,
+                )
+        elif args.action == "resume":
+            resumed = devices.resume(engine, account.id, args.device)
+            print(f"Resumed device {resumed.id} ({resumed.name}) of account {account.id}.", file=stdout)
         else:
             revoked = devices.revoke(engine, account.id, args.device)
             print(f"Revoked device {revoked.id} ({revoked.name}) of account {account.id}.", file=stdout)
@@ -210,10 +242,20 @@ def _run(args: argparse.Namespace, configuration: ServerConfiguration, engine: E
         case "unlock":
             result = accounts.unlock_account(engine, account.id)
         case "delete":
+            with engine.connect() as connection:
+                server_id = connection.execute(select(server_identity.c.id)).scalar_one()
             accounts.delete_account(engine, account.id, args.confirm)
             # After the commit; if this is interrupted, the server's file cleanup finishes it.
             remove_account_files(ServerPaths(configuration.root), account.id)
             print(f"Deleted account {account.id}.", file=stdout)
+            directory = backups.backup_directory(ServerPaths(configuration.root), configuration.backup_directory)
+            removed, failed = backups.remove_account_backups(directory, server_id, account.id)
+            print(f"Removed {len(removed)} account backup(s) of it from {directory}; full backups are kept.", file=stdout)
+            if failed:
+                raise Refused(
+                    "The account was deleted, but these account backups could not be removed: "
+                    + ", ".join(str(path) for path in failed)
+                )
             return
     print(_describe(result), file=stdout)
 
@@ -253,5 +295,20 @@ def _print_backups(found: list[backups.ListedBackup], stdout: TextIO) -> None:
         print(
             f"{item.path.name}\t{manifest['kind']}\t{manifest['origin']}\t{','.join(manifest['accounts']) or '-'}\t"
             f"{manifest['created_at']}\t{item.byte_size}\tcomplete",
+            file=stdout,
+        )
+
+
+def _restore(args: argparse.Namespace, configuration: ServerConfiguration, stdout: TextIO) -> None:
+    """Run ``restore full`` or ``restore account`` and report the new generations."""
+    account = args.account if args.kind == "account" else None
+    restored = restores.restore(configuration, args.kind, Path(os.path.abspath(args.file)), args.confirm, stdout, account)
+    for account_id, generation in sorted(restored.accounts.items()):
+        print(f"Restored account {account_id}: generation {generation}.", file=stdout)
+    print("Every device of a restored account reads a new snapshot before it syncs again.", file=stdout)
+    if restored.suspended:
+        print(
+            f"{restored.suspended} device(s) were restored suspended (no usable current database of this server); "
+            "resume each with 'device resume ACCOUNT DEVICE' or pair it again.",
             file=stdout,
         )

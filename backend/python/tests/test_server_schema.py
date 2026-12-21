@@ -122,7 +122,12 @@ class SchemaTests:
         after = snapshot(engine)
         for table, rows in before["rows"].items():
             if table != "alembic_version":
-                self.assertEqual(after["rows"][table], rows, table)
+                kept = after["rows"][table]
+                if table == "devices":
+                    # Revision 0007 appends ``suspended_at``, empty for every existing device.
+                    self.assertEqual({row[-1] for row in kept}, {None})
+                    kept = [row[:-1] for row in kept]
+                self.assertEqual(kept, rows, table)
         self.assertEqual(set(after["rows"]) - set(before["rows"]), SYNC_TABLES)
         self.assertMatchesMetadata(engine)
 

@@ -34,12 +34,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from alembic.script import ScriptDirectory
-from sqlalchemy import Connection, Engine, Table, and_, delete, exists, func, select, text
+from sqlalchemy import Connection, Engine, Table, and_, delete, exists, select, text
 
 from inventory_domain.identity import new_id
 
-from .database import SCRIPTS, write_connection
+from .database import known_revisions, write_connection
 from .files import READ_BUFFER, SHA256, UUID_TEXT, _fsync_directory, _upsert
 from .root import ServerPaths
 from .sync_service import read_connection
@@ -443,11 +442,6 @@ def _refuse(member: str | None, reason: str) -> BackupError:
     return BackupError(f"Member {member}: {reason}" if member else reason)
 
 
-def _known_revisions() -> list[str]:
-    """This version's migration revisions, oldest first."""
-    return [revision.revision for revision in reversed(list(ScriptDirectory(str(SCRIPTS)).walk_revisions()))]
-
-
 def _check_manifest(manifest: object) -> dict[str, Any]:
     """Validate the manifest's shape, compatibility and member list.
 
@@ -465,7 +459,7 @@ def _check_manifest(manifest: object) -> dict[str, Any]:
     require(manifest.get("dialect") in ("sqlite", "postgresql"), "unknown dialect")
     require(manifest.get("schema_family") == SCHEMA_FAMILY, "other schema family")
     revision = manifest.get("schema_revision")
-    require(revision in _known_revisions(), "newer or unknown schema revision; update the server")
+    require(revision in known_revisions(), "newer or unknown schema revision; update the server")
     require(isinstance(manifest.get("server_id"), str) and UUID_TEXT.match(manifest["server_id"]), "invalid server ID")
     listed = manifest.get("accounts")
     require(
@@ -610,3 +604,25 @@ def list_backups(directory: Path) -> list[ListedBackup]:
             manifest = None
         found.append(ListedBackup(entry, entry.stat().st_size, manifest))
     return found
+
+
+def remove_account_backups(directory: Path, server_id: str, account_id: str) -> tuple[list[Path], list[Path]]:
+    """Delete the account backups of a deleted account in ``directory``; full and damaged archives stay.
+
+    Returns:
+        The removed files and those that could not be removed.
+    """
+    removed, failed = [], []
+    for item in list_backups(directory):
+        manifest = item.manifest
+        if manifest and manifest["kind"] == "account" and manifest["accounts"] == [account_id] \
+                and manifest["server_id"] == server_id:
+            try:
+                item.path.unlink()
+                removed.append(item.path)
+            except OSError:
+                failed.append(item.path)
+    if removed:
+        _fsync_directory(directory)
+    logger.info("Account backups removed", extra={"account": account_id, "backups": [path.name for path in removed]})
+    return removed, failed

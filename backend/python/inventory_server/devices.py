@@ -12,6 +12,9 @@ working. A device of a locked account does not authenticate but stays paired. Be
 authenticated before it writes, :func:`require_device` re-checks the device inside the account write
 transaction and locks its row, so a revocation or lock committed meanwhile refuses the write and a
 later one waits until the write is committed.
+
+A device restored by a full restore without a usable current database is suspended: it does not
+authenticate or write until the operator resumes it (:func:`resume`) or it is paired again.
 """
 
 import base64
@@ -64,6 +67,7 @@ class Device:
     created_at: str
     last_seen_at: str | None
     revoked_at: str | None
+    suspended_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,7 +110,7 @@ def _normalize_code(code: str) -> str:
 
 
 def _device(row) -> Device:
-    return Device(row.id, row.account_id, row.name, row.created_at, row.last_seen_at, row.revoked_at)
+    return Device(row.id, row.account_id, row.name, row.created_at, row.last_seen_at, row.revoked_at, row.suspended_at)
 
 
 def _secret() -> str:
@@ -184,7 +188,7 @@ def authenticate(engine: Engine, authorization: str | None) -> Device | None:
             .join(account_profiles, account_profiles.c.account_id == devices.c.account_id)
             .where(devices.c.id == device_id)
         ).one_or_none()
-    if row is None or row.revoked_at is not None or row.status != "active":
+    if row is None or row.revoked_at is not None or row.suspended_at is not None or row.status != "active":
         return None
     given = check_value(secret)
     current = hmac.compare_digest(given, row.secret_hash)
@@ -258,6 +262,27 @@ def revoke(engine: Engine, account_id: str, device_id: str) -> Device:
     return _device(row)
 
 
+def resume(engine: Engine, account_id: str, device_id: str) -> Device:
+    """Let a suspended device of the account authenticate again with its existing credential.
+
+    Raises:
+        AccountError: ``device_not_found`` (also for another account's device), ``device_revoked``,
+            ``device_not_suspended``.
+    """
+    with write_connection(engine) as connection, connection.begin():
+        row = connection.execute(
+            select(devices).where(devices.c.id == device_id, devices.c.account_id == account_id)
+        ).one_or_none()
+        if row is None:
+            raise AccountError("device_not_found", "The device does not exist.")
+        if row.revoked_at is not None:
+            raise AccountError("device_revoked", "The device is revoked; pair it again instead.")
+        if row.suspended_at is None:
+            raise AccountError("device_not_suspended", "The device is not suspended.")
+        connection.execute(update(devices).where(devices.c.id == device_id).values(suspended_at=None))
+    return replace(_device(row), suspended_at=None)
+
+
 def require_device(connection: Connection, account_id: str, device_id: str) -> None:
     """Re-check inside the account write transaction that the device may still write.
 
@@ -265,13 +290,14 @@ def require_device(connection: Connection, account_id: str, device_id: str) -> N
     revocation or lock either committed before and refuses the write, or waits until it is committed.
 
     Raises:
-        DeviceRevoked: The device is revoked, belongs to another account, or its account is locked or gone.
+        DeviceRevoked: The device is revoked or suspended, belongs to another account, or its account is
+            locked or gone.
     """
     row = connection.execute(
-        select(devices.c.revoked_at, account_profiles.c.status)
+        select(devices.c.revoked_at, devices.c.suspended_at, account_profiles.c.status)
         .join(account_profiles, account_profiles.c.account_id == devices.c.account_id)
         .where(devices.c.id == device_id, devices.c.account_id == account_id)
         .with_for_update(read=True)
     ).one_or_none()
-    if row is None or row.revoked_at is not None or row.status != "active":
+    if row is None or row.revoked_at is not None or row.suspended_at is not None or row.status != "active":
         raise DeviceRevoked("The device may no longer write to this account.")
