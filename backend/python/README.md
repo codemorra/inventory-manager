@@ -123,8 +123,9 @@ PostgreSQL (any number of isolated accounts). Startup creates it in an empty dat
 known older revision and refuses everything else without changing it: a Local database, a
 database with other content, an unknown or newer revision or schema family. Every row below an
 account carries its `account_id`, and every relation is a composite key including it, so no
-reference crosses accounts, whatever writes the row. SQLite switches to WAL only after a
-database was accepted. Several server processes may share a PostgreSQL database; their first
+reference crosses accounts, whatever writes the row. Revision 0009 dropped the inventory domain
+tables of revision 0002, which no server version wrote; it refuses a database in which any of them
+holds a row. SQLite switches to WAL only after a database was accepted. Several server processes may share a PostgreSQL database; their first
 start is serialized by an advisory lock.
 
 Writes go through `inventory_server.store.account_transaction(engine, account_id, generation)`.
@@ -137,23 +138,7 @@ and generation and follow commit order. Writers that also check the device or ho
 the account data first, then the device (`devices.require_device`), then file rows. The block's
 own `connection` is available for further rows of the same transaction.
 
-## Server persistence of the domain
-
-`inventory_server.persistence.ServerStore(engine, account_id, generation)` implements the
-`Store` port of `inventory_domain` on the account schema, so the domain rules run unchanged
-on both server dialects. Every query and write is bound to the account; a missing account or
-another generation is refused before anything is read. Migration 0002 holds Local's tables and
-columns plus `account_id` in every key, with composite foreign keys so no row can reference another
-account's row. Differences to Local: ordering of text is by UTF-8 bytes on both dialects (PostgreSQL
-`COLLATE "C"`), the cell and file insertion order Local reads from `rowid` is an explicit `ordinal`,
-and configuration revisions that Local's triggers advance are advanced by the adapter, stamped with
-the operation's time instead of the database clock. Domain writes touch no sync `objects` or feed.
-An attachment with a hash holds the account's stored original (an `attachment` reference, see
-"Server files") and is refused with `FileError` `file_not_found` or `hash_mismatch` when the server
-does not hold it with that size; deleting the row drops the reference in the same transaction. The
-`storage_purged` flag keeps Local's port semantics and is not used for server files.
-Tests compare the adapters on identical operations with fixed IDs and times
-(`tests/parity.py`).
+## Server tests on PostgreSQL
 
 The PostgreSQL tests run when `INVENTORY_TEST_POSTGRES_URL` names a database they may create
 schemas in, for example with a throwaway container:
@@ -227,7 +212,7 @@ Devices synchronize with JSON messages of sync contract 1 (`contracts/sync/spec.
 under `/api/v1/sync/`, authenticated with the device bearer; the account always comes from the
 credential. The confirmed state of an account is its `objects` table: one canonical document per
 object (tombstones for deleted ones, cases as objects of kind `case`), stored byte-exactly with
-members the server does not know (migration 0006). The 06a domain tables are not written by sync.
+members the server does not know (migration 0006).
 
 | Request                                                                                                           | Answer                                                                                                                     |
 | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -355,7 +340,7 @@ and row count. Tables are JSON Lines below `tables/`, parents first, one JSON ar
 values per row ordered by primary key; values are strings, integers or `null`, so nothing is
 converted. Originals are stored as `originals/<account-id>/<sha256>`. Captured are the server
 identity and devices (full only) and per account its account and data rows, profile, objects, feed
-entries, the inventory domain tables, and the published instances held by `attachment` or `case`
+entries, and the published instances held by `attachment` or `case`
 references with those references. Uploads, `upload` holds, pairing codes, the device sync state and
 receipts are never captured.
 
@@ -398,7 +383,8 @@ server of this root runs; operator commands and backups are refused meanwhile (m
 `restore` mode). Servers of other roots that share the PostgreSQL database must be stopped by the
 operator; the restoring transaction locks every table against them. The archive is verified first
 and must be of the requested kind and dialect (no transfer between SQLite and PostgreSQL) with a
-schema revision this version knows; an older one is migrated, a newer one refused. An account
+schema revision this version knows; an older one is migrated, a newer one refused. Archives of
+revisions up to 0008 list the inventory domain tables; they restore only when those are empty. An account
 backup restores only into the existing account with the same ID; a deleted account returns only
 with a full restore. The current database decides the rest: without one (SQLite file absent or
 empty, PostgreSQL schema without tables) nothing is backed up; an unusable one (damaged, foreign,

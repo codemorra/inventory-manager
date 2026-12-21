@@ -44,8 +44,7 @@ from .root import ServerPaths
 from .sync_service import read_connection
 from .schema import (
     SCHEMA_FAMILY, account_data, account_profiles, accounts, devices, feed_entries, file_instances, file_references,
-    inventories, inventory_attachments, inventory_field_options, inventory_fields, inventory_groups,
-    inventory_item_values, inventory_items, inventory_templates, inventory_views, objects, server_identity,
+    objects, server_identity,
 )
 
 logger = logging.getLogger("inventory_server.backups")
@@ -64,9 +63,14 @@ NAME = re.compile(r"inventory-server-(full|account)-[0-9]{8}T[0-9]{9}Z-[0-9a-f]{
 CAPTURED_HOLDERS = ("attachment", "case")
 # Captured tables, parents before children (the order restores insert in).
 TABLES: tuple[Table, ...] = (
-    server_identity, accounts, account_data, account_profiles, devices, objects, feed_entries, inventory_groups,
-    inventories, inventory_fields, inventory_field_options, inventory_items, inventory_item_values,
-    inventory_templates, inventory_attachments, inventory_views, file_instances, file_references,
+    server_identity, accounts, account_data, account_profiles, devices, objects, feed_entries, file_instances,
+    file_references,
+)
+# Inventory domain tables archives of revisions up to 0008 hold; revision 0009 dropped them. Nothing ever
+# wrote them, so such a member is accepted only when it is empty.
+RETIRED_TABLES = (
+    "inventory_groups", "inventories", "inventory_fields", "inventory_field_options", "inventory_items",
+    "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
 )
 # Tables only a full backup holds.
 SERVER_TABLES = ("server_identity", "devices")
@@ -485,7 +489,11 @@ def _check_manifest(manifest: object) -> dict[str, Any]:
         if "table" in member:
             name, columns = member["table"], member.get("columns")
             require(
-                name in known_tables and name not in tables and path == f"tables/{name}.jsonl"
+                name not in RETIRED_TABLES or member.get("rows") == 0,
+                f"table {name} holds inventory domain rows, which no server version restores",
+            )
+            require(
+                (name in known_tables or name in RETIRED_TABLES) and name not in tables and path == f"tables/{name}.jsonl"
                 and (manifest["kind"] == "full" or name not in SERVER_TABLES),
                 f"unexpected table {name}",
             )
