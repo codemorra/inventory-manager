@@ -216,7 +216,7 @@ members the server does not know (migration 0006).
 
 | Request                                                                                                           | Answer                                                                                                                     |
 | ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `POST /api/v1/sync/hello` `{"contract", "contracts", …}`                                                          | Handshake (`ok` registers the device for the current generation)                                                           |
+| `POST /api/v1/sync/hello` `{"contract", "contracts", …}`                                                          | Handshake; `ok` registers the device for the current generation and carries its `device` state                             |
 | `GET /api/v1/sync/snapshot?contract=1`                                                                            | Page 1 of a snapshot at the current head: `snapshot`, `page`, `last`, `objects`                                            |
 | `GET /api/v1/sync/snapshot?contract=1&snapshot=…&page=N`                                                          | Page N of that snapshot; the last page carries `cursor` and `position`                                                     |
 | `GET /api/v1/sync/feed?contract=1&cursor=…`                                                                       | Objects changed after the cursor as of the page end: `objects`, `cursor`, `position`, `head`                               |
@@ -224,7 +224,9 @@ members the server does not know (migration 0006).
 | `POST /api/v1/sync/operations` `{"contract", "device_id", "generation", "sequence", "payload_sha256", "payload"}` | `ok` with `position`, `changed` objects and their revisions, opened or updated `cases`; a replay returns the stored answer |
 
 Limits announced in the handshake: 500 objects per batch, 1000 objects per page, 16 MiB per
-message. Message bodies are parsed strictly (duplicate members, `NaN`, nesting beyond 64 levels
+message. The `device` member of an `ok` handshake is the device's state in the current generation
+after registration: `last_sequence`, receipt `lower_bound` and confirmed `position` (all `0` when
+new); a device that binds anew continues at `last_sequence + 1`. Message bodies are parsed strictly (duplicate members, `NaN`, nesting beyond 64 levels
 are `invalid-message`); requests without a body name the contract in the query. Every answer
 carries `contract`; refusals are `{"status": "error", "error": code, …}` with `400` (fix or
 update the device), `410` (binding, cursor or snapshot no longer valid), `409` (state conflict)

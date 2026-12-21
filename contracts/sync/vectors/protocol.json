@@ -23,6 +23,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 0,
+          "lower_bound": 0,
+          "position": 0
         }
       },
       "expected": {
@@ -38,6 +43,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 0,
+          "lower_bound": 0,
+          "position": 0
         }
       }
     },
@@ -64,6 +74,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -79,6 +94,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       }
     },
@@ -105,6 +125,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -120,6 +145,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       }
     },
@@ -146,6 +176,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -161,6 +196,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       }
     },
@@ -187,6 +227,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -218,6 +263,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -249,6 +299,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -280,6 +335,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -311,6 +371,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -342,6 +407,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {
@@ -372,6 +442,11 @@
           "max_batch_objects": 500,
           "max_page_objects": 1000,
           "max_message_bytes": 1048576
+        },
+        "device": {
+          "last_sequence": 7,
+          "lower_bound": 5,
+          "position": 42
         }
       },
       "expected": {

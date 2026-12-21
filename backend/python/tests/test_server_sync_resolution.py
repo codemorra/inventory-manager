@@ -243,6 +243,11 @@ class ResolutionTests(OperationFixture):
             row = connection.execute(text("SELECT confirmed_position, lower_bound, confirmed_at FROM sync_devices")).one()
         self.assertEqual(row[:2], (3, 2))
         self.assertIsNotNone(row[2])
+        # A device that binds anew learns where it stands and continues after its last sequence.
+        status, answer = self.answer("POST", "/api/v1/sync/hello", {
+            "contract": 1, "contracts": [1], "capabilities": [], "requires": [], "account_data": None,
+        })
+        self.assertEqual((status, answer["device"]), (200, {"last_sequence": 3, "lower_bound": 2, "position": 3}))
 
     # Compaction.
 
