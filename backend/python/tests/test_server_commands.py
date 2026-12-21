@@ -58,7 +58,7 @@ class CommandTests:
         result = self.command("sync", "status", "home")
         self.assertExit(result, 0)
         self.assertEqual(result.stdout.splitlines(), [
-            "generation: 1", "head: 1", "retained after: 0",
+            "generation: 1", "head: 1", "retained after: 0", "open cases: 0",
             "device\tname\tconfirmed position\tlast sequence\tlower bound\tlast confirmation",
             f"{paired.device.id}\tPhone (revoked)\t1\t4\t2\t2026-12-21T10:00:00.000Z",
         ])

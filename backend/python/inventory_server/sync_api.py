@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from inventory_domain.sync.canonical import ContractError, parse_message
 from inventory_domain.sync.protocol import ERRORS
 
-from . import sync_operations, sync_service
+from . import sync_compaction, sync_operations, sync_service
 from .devices import Device
 from .sync_service import CONTRACTS, Answer, error
 
@@ -113,6 +113,15 @@ def add_sync_routes(router: APIRouter, engine, current_device) -> None:
         if message["contract"] not in CONTRACTS:
             return finish(device, "operations", error("unsupported-contract", contracts=list(CONTRACTS)))
         return await run(device, "operations", sync_operations.operate, engine, device, message)
+
+    @router.post("/sync/confirm")
+    async def confirm(request: Request, device: Device = Depends(current_device)) -> Response:
+        message = await _message(request)
+        if isinstance(message, Answer):
+            return finish(device, "confirm", message)
+        if message["contract"] not in CONTRACTS:
+            return finish(device, "confirm", error("unsupported-contract", contracts=list(CONTRACTS)))
+        return await run(device, "confirm", sync_compaction.confirm, engine, device, message)
 
     @router.get("/sync/feed")
     async def feed(request: Request, device: Device = Depends(current_device)) -> Response:

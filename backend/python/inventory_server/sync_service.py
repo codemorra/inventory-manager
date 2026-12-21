@@ -21,7 +21,7 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, func, insert, select, tuple_
 
-from inventory_domain.sync.canonical import canonical_text
+from inventory_domain.sync.canonical import canonical_text, parse_message
 from inventory_domain.sync.protocol import check_cursor, negotiate
 
 from . import devices
@@ -390,6 +390,7 @@ class SyncStatus:
     generation: int
     head: int
     retained_after: int
+    open_cases: int
     devices: list[DeviceSyncState]
 
 
@@ -405,7 +406,11 @@ def sync_status(engine: Engine, account_id: str) -> SyncStatus:
             .where(sync_devices.c.account_id == account_id, sync_devices.c.generation == state.generation)
             .order_by(device_rows.c.created_at, sync_devices.c.device_id)
         ).all()
-    return SyncStatus(state.generation, state.head, state.retained_after, [
+        cases = connection.execute(
+            select(objects.c.document).where(objects.c.account_id == account_id, objects.c.kind == "case")
+        ).scalars().all()
+    open_cases = sum(1 for document in cases if parse_message(document).get("status") == "open")
+    return SyncStatus(state.generation, state.head, state.retained_after, open_cases, [
         DeviceSyncState(row.device_id, row.name, row.revoked_at is not None, row.confirmed_position, row.last_sequence,
                         row.lower_bound, row.confirmed_at)
         for row in rows

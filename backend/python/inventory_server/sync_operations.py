@@ -8,6 +8,11 @@ last). A replay answers the stored response without any effect. A refusal (``inv
 ``server-update-required``, ``cursor-expired``, ``missing-file``) rolls everything back and consumes
 no sequence.
 
+A resolution (section 10.2) is decided by ``cases.resolve`` against the current confirmed state: an
+applied one publishes the changed documents and the resolved case together, holds the originals of
+attachments it makes live and drops the case's own file references. Its other answers (``confirmed``,
+``superseded`` and the decision errors) are stored as receipts like any applied operation.
+
 A batch is merged on the server (``merge.merge``) against the base the device names: the state at
 its ``base_position``, rebuilt from the current documents and the feed, overlaid by its base
 overrides. Every merged document that differs from the confirmed one is published; every case of
@@ -25,13 +30,14 @@ from sqlalchemy import Connection, Engine, insert, select, update
 
 from inventory_domain.identity import new_id
 from inventory_domain.sync.canonical import ContractError, canonical_text, content_hash, parse_message
-from inventory_domain.sync.cases import open_case
+from inventory_domain.sync.cases import choices, open_case, resolve
 from inventory_domain.sync.merge import merge
+from inventory_domain.sync.projection import UUID, valid_order_key
 from inventory_domain.sync.protocol import batch_base, check_batch, classify_operation
 
 from . import devices
 from .devices import Device
-from .files import FileError, add_reference
+from .files import FileError, add_reference, remove_references
 from .http import SYNC_BODY_LIMIT
 from .schema import account_data, objects, sync_devices, sync_receipts
 from .store import AccountTransaction, Confirmed, GenerationChanged, ObjectChange, account_transaction
@@ -83,16 +89,20 @@ def operate(engine: Engine, device: Device, message: Mapping[str, Any]) -> Answe
                 return Answer(parse_message(decision["response"]), stored=decision["response"])
             if decision["status"] != "new":
                 return Answer(decision)
-            if payload.get("type") != "batch":
+            if payload.get("type") == "batch":
+                answer = apply_batch(transaction, payload)
+            elif payload.get("type") == "resolution":
+                answer = apply_resolution(transaction, payload)
+            else:
                 raise Refused(error("invalid-message"))
-            answer = apply_batch(transaction, payload)
             _store_receipt(transaction.connection, device, generation, sequence, message["payload_sha256"], answer)
     except Refused as refused:
         return refused.answer
     except GenerationChanged as changed:
         return error("generation-changed", generation=changed.current)
     logger.info("Sync operation applied", extra={
-        "account": device.account_id, "device": device.id, "sequence": sequence, "position": answer.members["position"],
+        "account": device.account_id, "device": device.id, "sequence": sequence,
+        "outcome": answer.error or answer.members["status"], "position": answer.members.get("position"),
     })
     return answer
 
@@ -136,7 +146,7 @@ def _store_receipt(
 
 
 def _confirmed_state(transaction: AccountTransaction) -> tuple[dict[str, dict], dict[str, tuple[int, dict]]]:
-    """The account's confirmed object documents by ID, and its open cases by ID with their revisions."""
+    """The account's confirmed object documents by ID, and its cases by ID with their revisions."""
     state: dict[str, dict] = {}
     cases: dict[str, tuple[int, dict]] = {}
     rows = transaction.connection.execute(
@@ -147,9 +157,13 @@ def _confirmed_state(transaction: AccountTransaction) -> tuple[dict[str, dict], 
         document = parse_message(row.document)
         if row.kind != "case":
             state[row.id] = document
-        elif document.get("status") == "open":
+        else:
             cases[row.id] = (row.revision, document)
     return state, cases
+
+
+def _open(cases: Mapping[str, tuple[int, dict]]) -> dict[str, tuple[int, dict]]:
+    return {case_id: entry for case_id, entry in cases.items() if entry[1].get("status") == "open"}
 
 
 def listed_objects(case: Mapping[str, Any]) -> set[str]:
@@ -195,6 +209,20 @@ def hold_originals(transaction: AccountTransaction, holders: Iterable[tuple[str,
         raise Refused(error("missing-file", files=sorted(missing)))
 
 
+def _check_sizes(documents: Iterable[dict]) -> None:
+    """Refuse a document that would not fit into one message (``max_message_bytes``)."""
+    if any(len(canonical_text(doc).encode("utf-8")) > SYNC_BODY_LIMIT for doc in documents):
+        raise Refused(error("invalid-message"))
+
+
+def _attachment_holders(documents: Iterable[dict]) -> list[tuple[str, str, str, int | None]]:
+    """The originals that published live attachments hold."""
+    return [
+        (doc["sha256"], "attachment", doc["id"], doc["byte_size"])
+        for doc in documents if doc["kind"] == "attachment" and doc.get("deleted") is not True
+    ]
+
+
 def apply_batch(transaction: AccountTransaction, payload: Mapping[str, Any]) -> Answer:
     """Merge a batch onto the confirmed state and publish the result with its cases and file claims.
 
@@ -214,7 +242,8 @@ def apply_batch(transaction: AccountTransaction, payload: Mapping[str, Any]) -> 
         if decision["error"] == "cursor-expired":
             decision |= {"head": transaction.head, "retained_after": retained_after}
         raise Refused(Answer(decision))
-    confirmed, open_cases = _confirmed_state(transaction)
+    confirmed, cases = _confirmed_state(transaction)
+    open_cases = _open(cases)
     overrides = payload.get("base", {})
     for object_id, doc in overrides.items():
         known = confirmed.get(object_id)
@@ -235,19 +264,76 @@ def apply_batch(transaction: AccountTransaction, payload: Mapping[str, Any]) -> 
         doc for object_id, doc in result.documents.items()
         if object_id not in confirmed or canonical_text(doc) != canonical_text(confirmed[object_id])
     ]
-    if any(len(canonical_text(doc).encode("utf-8")) > SYNC_BODY_LIMIT for doc in changed):
-        raise Refused(error("invalid-message"))
+    _check_sizes(changed)
     published = transaction.publish([ObjectChange(doc["kind"], doc) for doc in changed])
     opened = [open_case(found, new_id()) for found in result.cases]
     case_versions = transaction.publish([ObjectChange("case", case) for case in opened])
     case_versions += touch_cases(transaction, open_cases, (doc["id"] for doc in changed))
     hold_originals(transaction, [
-        *((doc["sha256"], "attachment", doc["id"], doc["byte_size"])
-          for doc in changed if doc["kind"] == "attachment" and doc.get("deleted") is not True),
-        *((sha256, "case", case["id"], None) for case in opened for sha256 in case["files"]),
+        *_attachment_holders(changed), *((sha256, "case", case["id"], None) for case in opened for sha256 in case["files"]),
     ])
     return Answer({
         "status": "ok", "position": transaction.head,
+        "changed": [{"kind": item.kind, "id": item.id, "revision": item.revision} for item in published],
+        "cases": [{"id": item.id, "version": item.revision} for item in case_versions],
+    })
+
+
+def _resolution_shape(payload: Mapping[str, Any]) -> bool:
+    """Whether a resolution payload has the member types of spec section 10.2 (``invalid-message`` otherwise)."""
+    new_ids = payload.get("new_ids", {})
+    numbers = payload.get("numbers", {})
+    return (
+        isinstance(payload.get("case_id"), str) and _counter(payload.get("case_version"), 1)
+        and isinstance(payload.get("choice"), str) and isinstance(numbers, dict)
+        and all(isinstance(value, dict) for value in numbers.values())
+        and isinstance(new_ids, dict) and all(isinstance(value, str) and UUID.match(value) for value in new_ids.values())
+        and isinstance(payload.get("order_key", ""), str)
+    )
+
+
+def apply_resolution(transaction: AccountTransaction, payload: Mapping[str, Any]) -> Answer:
+    """Decide a resolution against the current state and publish an applied one with the resolved case.
+
+    Returns:
+        ``applied`` (``position``, ``changed``, ``cases``), ``confirmed`` or ``superseded`` (with the
+        ``resolution`` that was decided), or an error answer of the decision (``invalid-resolution``,
+        ``invalid-choice``, ``stale-case`` with ``case_version``, ``number-changed`` with ``numbers``,
+        ``number-exhausted``); every one of them is stored as the operation's receipt.
+
+    Raises:
+        Refused: ``invalid-message`` for a malformed payload or a document over the message limit,
+            ``missing-file`` if an original the result needs is not stored.
+    """
+    if not _resolution_shape(payload):
+        raise Refused(error("invalid-message"))
+    confirmed, cases = _confirmed_state(transaction)
+    stored = cases.get(payload["case_id"])
+    if stored is None:
+        return error("invalid-resolution")
+    case = stored[1]
+    new_ids = list(payload.get("new_ids", {}).values())
+    current = case.get("status") == "open" and case.get("version") == payload["case_version"]
+    if payload.get("choice") == "both" and current and "both" in choices(case) and (
+        len(set(new_ids)) != len(new_ids) or any(value in confirmed or value in cases for value in new_ids)
+        or not valid_order_key(payload.get("order_key"))
+    ):
+        return error("invalid-resolution")
+    decision = resolve(case, payload, confirmed)
+    if decision["status"] in ("confirmed", "superseded"):
+        return Answer({"status": decision["status"], "resolution": decision["resolution"]})
+    if decision["status"] == "rejected":
+        return Answer({"status": "error", **{key: value for key, value in decision.items() if key != "status"}})
+    documents, resolved = decision["documents"], decision["case"]
+    _check_sizes(documents)
+    published = transaction.publish([ObjectChange(doc["kind"], doc) for doc in documents])
+    case_versions = transaction.publish([ObjectChange("case", resolved)])
+    others = {case_id: entry for case_id, entry in _open(cases).items() if case_id != resolved["id"]}
+    case_versions += touch_cases(transaction, others, (doc["id"] for doc in documents))
+    hold_originals(transaction, _attachment_holders(documents))
+    remove_references(transaction.connection, transaction.account_id, "case", [resolved["id"]])
+    return Answer({
+        "status": "applied", "position": transaction.head,
         "changed": [{"kind": item.kind, "id": item.id, "revision": item.revision} for item in published],
         "cases": [{"id": item.id, "version": item.revision} for item in case_versions],
     })

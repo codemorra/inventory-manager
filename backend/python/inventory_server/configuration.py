@@ -10,6 +10,7 @@ misconfiguration never sends device credentials unencrypted over a network.
 
 Operating limits of file transfers: uploads must leave ``--free-space-reserve`` bytes free on the
 originals' file system (default 1 GiB), and at most ``--max-transfers`` uploads and downloads run at once.
+Sync feed entries are kept at most ``--feed-retention-days`` days (default 90).
 """
 
 import argparse
@@ -32,6 +33,8 @@ POSTGRESQL_DRIVER = "postgresql+psycopg"
 DEFAULT_FREE_SPACE_RESERVE = 1024**3
 DEFAULT_MAX_TRANSFERS = 16
 MAX_TRANSFERS_LIMIT = 1024
+DEFAULT_FEED_RETENTION_DAYS = 90
+MAX_FEED_RETENTION_DAYS = 36500
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +56,7 @@ class ServerConfiguration:
     trusted_proxies: tuple[str, ...] = ()
     free_space_reserve: int = DEFAULT_FREE_SPACE_RESERVE
     max_transfers: int = DEFAULT_MAX_TRANSFERS
+    feed_retention_days: int = DEFAULT_FEED_RETENTION_DAYS
 
     @property
     def tls(self) -> bool:
@@ -168,7 +172,7 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
 
     Args:
         args: Parsed ``data_root``, ``host``, ``port``, ``log_level``, ``tls_cert_file``, ``tls_key_file``,
-            ``free_space_reserve`` and ``max_transfers``; ``None`` when absent.
+            ``free_space_reserve``, ``max_transfers`` and ``feed_retention_days``; ``None`` when absent.
 
     Raises:
         ValueError: A required value is missing, or a value is empty, relative or invalid.
@@ -210,6 +214,11 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         transfers = _count(str(args.max_transfers), "--max-transfers", 1, MAX_TRANSFERS_LIMIT)
     elif (variable := _present(environment, "INVENTORY_MAX_TRANSFERS")) is not None:
         transfers = _count(variable, "INVENTORY_MAX_TRANSFERS", 1, MAX_TRANSFERS_LIMIT)
+    retention = DEFAULT_FEED_RETENTION_DAYS
+    if args.feed_retention_days is not None:
+        retention = _count(str(args.feed_retention_days), "--feed-retention-days", 1, MAX_FEED_RETENTION_DAYS)
+    elif (variable := _present(environment, "INVENTORY_FEED_RETENTION_DAYS")) is not None:
+        retention = _count(variable, "INVENTORY_FEED_RETENTION_DAYS", 1, MAX_FEED_RETENTION_DAYS)
     return ServerConfiguration(
         root=Path(os.path.abspath(data)),
         database_url=parse_database_url(url) if url is not None else None,
@@ -221,4 +230,5 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         trusted_proxies=parse_trusted_proxies(proxies) if proxies is not None else (),
         free_space_reserve=reserve,
         max_transfers=transfers,
+        feed_retention_days=retention,
     )

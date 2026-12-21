@@ -644,6 +644,39 @@ Answer (`status` `ok`): `position` (the head after the commit), `changed`
 and `version` of every opened or updated case). Documents arrive through the
 feed.
 
+### 11.6 Resolutions and confirmations
+
+A resolution is an operation with the payload `{"type": "resolution",
+"case_id", "case_version", "choice", "numbers", "new_ids", "order_key"}`
+(section 10.2; the last three only where used). Malformed members are
+`invalid-message`. An applied resolution answers `{"status": "applied"}` with
+`position`, `changed` and `cases` like a batch; the changed documents and the
+resolved case are one commit, the case releases its originals and every
+attachment the resolution makes live holds its original. A late decision
+answers `{"status": "confirmed" | "superseded", "resolution"}` with the
+decision that was taken; `stale-case`, `invalid-choice`,
+`invalid-resolution`, `number-changed` and `number-exhausted` are errors.
+Every one of these answers is stored as the operation's receipt and consumes
+its sequence. New IDs that are already used by any object or case are
+`invalid-resolution`.
+
+A device confirms with `{"contract", "cursor", "sequence"}`: the feed
+position it has durably applied and the highest sequence whose answer it has
+stored. Answer: `{"status": "ok", "position", "lower_bound"}`, the device's
+bounds after the confirmation. Both bounds only move forward; a cursor beyond
+the head is `invalid-cursor`, a sequence above the last applied one
+`invalid-message`. Receipts at or below the lower bound are dropped, so a
+resend of such a sequence is `sequence-compacted`.
+
+The server keeps every feed entry after `retained_after`. It advances
+`retained_after` to the lowest position confirmed by the devices that are not
+revoked and confirmed within the server's retention period, and past every
+entry older than that period. Objects, tombstones, cases and their originals
+and receipts above a device's lower bound are never dropped with the feed; an
+attachment deleted through sync releases its original once the feed entry of
+its deletion is dropped. A device whose cursor fell behind reads a snapshot and
+sends its real base in `base` (section 11.5).
+
 ## 12. Error codes
 
 Stable codes and what the receiving peer does next. Vectors list the same
