@@ -96,12 +96,15 @@ changes anything, and a second server on the same root is refused by its exclusi
 | `--log-level`                       | `INVENTORY_LOG_LEVEL`                               | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`                                         |
 | `--tls-cert-file`, `--tls-key-file` | `INVENTORY_TLS_CERT_FILE`, `INVENTORY_TLS_KEY_FILE` | PEM certificate chain and owner-only key; the server then speaks HTTPS                    |
 | —                                   | `INVENTORY_TRUSTED_PROXIES`                         | Comma-separated proxy addresses or networks whose `X-Forwarded-For`/`-Proto` are used     |
+| `--free-space-reserve`              | `INVENTORY_FREE_SPACE_RESERVE`                      | Bytes uploads leave free on the originals' file system, default 1 GiB (1073741824)        |
+| `--max-transfers`                   | `INVENTORY_MAX_TRANSFERS`                           | Uploads and downloads running at once, default 16 (1–1024)                                |
 
 The server serves HTTPS itself, or plain HTTP on a loopback address, or plain HTTP behind the
 trusted proxies; any other plain listener refuses to start. Behind proxies every `/api/` request
 must arrive forwarded as `https` (`403 https_required` otherwise), so device credentials never
 cross a network unencrypted. API responses are `Cache-Control: no-store`, request bodies are
-limited to 64 KiB and errors are `{"detail": {"code", "message"}}`.
+limited to 64 KiB (except streamed upload bodies, see "Server files") and errors are
+`{"detail": {"code", "message"}}`.
 
 The database URL has no command-line option, because arguments are visible in process listings;
 it never appears in logs, errors or readiness answers. Logs are one JSON object per line in
@@ -203,6 +206,42 @@ write transaction: a revocation or lock committed after the request was authenti
 write, and one committed later waits for it. Failed pairings (10) and device authentications (20)
 are limited per client address in 10 minutes (`429`). Logs name accounts, devices and client
 addresses, never codes, secrets or authorization headers.
+
+## Server files
+
+Originals of an account live below `data/originals/<account-id>/`: `staging/<upload-id>` (owner-only,
+written by one upload) and `files/<instance-id>` (published, read-only). The database holds the
+instances (`file_instances`, states `pending`, `published`, `releasing`), the open uploads
+(`file_uploads`) and the references that keep an instance (`file_references`). Instance IDs are
+random, never the hash, and an account has at most one published instance per SHA-256; there is no
+deduplication across accounts and no answer depends on another account's files.
+
+| Request                                                                                        | Answer                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/uploads` `{"sha256", "byte_size"}`                                               | `200 {"status": "present", "file"}` if the account holds the content, else `201 {"status": "created", "upload": {"id", "offset", "byte_size", "expires_at"}}` |
+| `PATCH /api/v1/uploads/{id}`, `Upload-Offset`, `Content-Type: application/offset+octet-stream` | `204` with the new `Upload-Offset`; `409 offset_mismatch` (with the confirmed `Upload-Offset`), `413 upload_too_large`, `507 insufficient_storage`            |
+| `HEAD /api/v1/uploads/{id}`                                                                    | `Upload-Offset` and `Upload-Length`                                                                                                                           |
+| `POST /api/v1/uploads/{id}/complete`                                                           | `200 {"file": {"sha256", "byte_size"}}`; `409 upload_incomplete`, `422 hash_mismatch` (the upload is deleted)                                                 |
+| `DELETE /api/v1/uploads/{id}`                                                                  | `204`                                                                                                                                                         |
+| `GET`/`HEAD /api/v1/files/{sha256}`                                                            | the bytes, `ETag` = quoted SHA-256; one `Range: bytes=…` gives `206` with `Content-Range`, a range outside the file `416`                                     |
+
+An upload belongs to the device that created it (others get `404 upload_not_found`) and expires 24
+hours after its last confirmed write. A `PATCH` body is streamed to disk with a fixed buffer; bytes
+received before a dropped connection are fsynced and confirmed, leftovers past the confirmed
+offset are cut before the next write, and no database transaction is open while bytes move.
+Completion re-reads the staged file and checks length and SHA-256, then publishes in a crash-safe
+order: record the instance as `pending`, move the file into `files/`, and in one transaction re-check
+the device, mark the instance `published`, hold it for the device and drop the upload. If another
+upload published the same content first, its instance is held instead. Startup finishes or discards
+`pending` instances. A held instance (reference kind `upload`, also granted by a `present` answer)
+stays for 24 hours so the device can bind it. A revoked device or locked account gets `401` on the
+next request and its publication is refused.
+
+There is no file size limit. An upload needs free space for its size plus the reserve, and writing
+stops with `507` when free space falls below the reserve or the disk is full, keeping the confirmed
+offset. At most `--max-transfers` uploads and downloads run at once, four per device, and a device
+has at most 64 open uploads; beyond that the answer is `503 busy` with `Retry-After` or `429
+too_many_uploads`.
 
 ## Local device credential
 

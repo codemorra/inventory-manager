@@ -39,6 +39,7 @@ DOMAIN_TABLES = {
     "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
 }
 ACCESS_TABLES = {"account_profiles", "devices", "pairing_codes"}
+FILE_TABLES = {"file_instances", "file_uploads", "file_references"}
 
 
 def revision_of(engine: Engine) -> str:
@@ -63,7 +64,7 @@ class SchemaTests:
         self.assertEqual(prepare_database(engine), "initialized")
         self.assertEqual(schema_status(engine), "ok")
         with engine.connect() as connection:
-            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES | ACCESS_TABLES)
+            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES)
             identity = connection.execute(text("SELECT * FROM server_identity")).all()
         self.assertEqual(len(identity), 1)
         self.assertEqual((identity[0].singleton, identity[0].schema_family), (1, SCHEMA_FAMILY))
@@ -89,7 +90,7 @@ class SchemaTests:
         for table, rows in before["rows"].items():
             if table != "alembic_version":
                 self.assertEqual(after["rows"][table], rows, table)
-        self.assertEqual(set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES | ACCESS_TABLES)
+        self.assertEqual(set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES)
         self.assertEqual(revision_of(engine), ScriptDirectory(str(SCRIPTS)).get_current_head())
         self.assertEqual(prepare_database(self.engine()), "existing")
         self.assertIsNotNone(item)

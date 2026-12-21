@@ -7,6 +7,9 @@ Exposure rule (:func:`check_exposure`): a listener serves TLS itself (certificat
 plain HTTP on a loopback address, or plain HTTP behind trusted proxies, which must then forward every
 API request as ``https`` (``http.HttpsOnly``). Any other plain listener refuses to start, so a
 misconfiguration never sends device credentials unencrypted over a network.
+
+Operating limits of file transfers: uploads must leave ``--free-space-reserve`` bytes free on the
+originals' file system (default 1 GiB), and at most ``--max-transfers`` uploads and downloads run at once.
 """
 
 import argparse
@@ -26,6 +29,9 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8000
 POSTGRESQL_DRIVER = "postgresql+psycopg"
+DEFAULT_FREE_SPACE_RESERVE = 1024**3
+DEFAULT_MAX_TRANSFERS = 16
+MAX_TRANSFERS_LIMIT = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +51,8 @@ class ServerConfiguration:
     tls_cert_file: Path | None = None
     tls_key_file: Path | None = None
     trusted_proxies: tuple[str, ...] = ()
+    free_space_reserve: int = DEFAULT_FREE_SPACE_RESERVE
+    max_transfers: int = DEFAULT_MAX_TRANSFERS
 
     @property
     def tls(self) -> bool:
@@ -66,6 +74,12 @@ def _present(environment: Mapping[str, str], name: str) -> str | None:
 def _port(value: str, name: str) -> int:
     if not re.fullmatch(r"[0-9]{1,5}", value) or int(value) > 65535:
         raise ValueError(f"{name} must be an integer from 0 to 65535.")
+    return int(value)
+
+
+def _count(value: str, name: str, low: int, high: int) -> int:
+    if not re.fullmatch(r"[0-9]{1,20}", value) or not low <= int(value) <= high:
+        raise ValueError(f"{name} must be an integer from {low} to {high}.")
     return int(value)
 
 
@@ -153,8 +167,8 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
     """Combine options and environment variables; an option wins over its variable.
 
     Args:
-        args: Parsed ``data_root``, ``host``, ``port``, ``log_level``, ``tls_cert_file`` and
-            ``tls_key_file``; ``None`` when absent.
+        args: Parsed ``data_root``, ``host``, ``port``, ``log_level``, ``tls_cert_file``, ``tls_key_file``,
+            ``free_space_reserve`` and ``max_transfers``; ``None`` when absent.
 
     Raises:
         ValueError: A required value is missing, or a value is empty, relative or invalid.
@@ -186,6 +200,16 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
     if (certificate is None) != (key is None):
         raise ValueError("TLS needs both a certificate file and a key file.")
     proxies = _present(environment, "INVENTORY_TRUSTED_PROXIES")
+    reserve = DEFAULT_FREE_SPACE_RESERVE
+    if args.free_space_reserve is not None:
+        reserve = _count(str(args.free_space_reserve), "--free-space-reserve", 0, 2**63 - 1)
+    elif (variable := _present(environment, "INVENTORY_FREE_SPACE_RESERVE")) is not None:
+        reserve = _count(variable, "INVENTORY_FREE_SPACE_RESERVE", 0, 2**63 - 1)
+    transfers = DEFAULT_MAX_TRANSFERS
+    if args.max_transfers is not None:
+        transfers = _count(str(args.max_transfers), "--max-transfers", 1, MAX_TRANSFERS_LIMIT)
+    elif (variable := _present(environment, "INVENTORY_MAX_TRANSFERS")) is not None:
+        transfers = _count(variable, "INVENTORY_MAX_TRANSFERS", 1, MAX_TRANSFERS_LIMIT)
     return ServerConfiguration(
         root=Path(os.path.abspath(data)),
         database_url=parse_database_url(url) if url is not None else None,
@@ -195,4 +219,6 @@ def load_configuration(args: argparse.Namespace, environment: Mapping[str, str])
         tls_cert_file=certificate,
         tls_key_file=key,
         trusted_proxies=parse_trusted_proxies(proxies) if proxies is not None else (),
+        free_space_reserve=reserve,
+        max_transfers=transfers,
     )

@@ -41,7 +41,7 @@ LOCAL_ROUTES = (
 def arguments(**values) -> argparse.Namespace:
     return argparse.Namespace(**{
         "data_root": None, "host": None, "port": None, "log_level": None, "tls_cert_file": None, "tls_key_file": None,
-        **values,
+        "free_space_reserve": None, "max_transfers": None, **values,
     })
 
 
@@ -62,9 +62,14 @@ class ConfigurationTest(unittest.TestCase):
         environment = {"INVENTORY_DATA_DIR": "/srv/a", "INVENTORY_PORT": "9000", "INVENTORY_HOST": "10.0.0.1"}
         defaults = load_configuration(arguments(), {"INVENTORY_DATA_DIR": "/srv/a"})
         self.assertEqual((defaults.host, defaults.port, defaults.log_level), ("127.0.0.1", DEFAULT_PORT, "INFO"))
+        self.assertEqual((defaults.free_space_reserve, defaults.max_transfers), (1024**3, 16))
         self.assertIsNone(defaults.database_url)
+        environment.update(INVENTORY_FREE_SPACE_RESERVE="0", INVENTORY_MAX_TRANSFERS="4")
         configured = load_configuration(arguments(), environment)
         self.assertEqual((configured.host, configured.port), ("10.0.0.1", 9000))
+        self.assertEqual((configured.free_space_reserve, configured.max_transfers), (0, 4))
+        limited = load_configuration(arguments(free_space_reserve=5, max_transfers=1024), environment)
+        self.assertEqual((limited.free_space_reserve, limited.max_transfers), (5, 1024))
         overridden = load_configuration(
             arguments(data_root="/srv/b", port=0, host="::1", log_level="debug"), environment
         )
@@ -93,6 +98,10 @@ class ConfigurationTest(unittest.TestCase):
             (arguments(), {**base, "INVENTORY_TRUSTED_PROXIES": "10.0.0.1,"}),
             (arguments(), {**base, "INVENTORY_TRUSTED_PROXIES": "*"}),
             (arguments(), {**base, "INVENTORY_TRUSTED_PROXIES": "10.0.0.1/8"}),
+            (arguments(), {**base, "INVENTORY_FREE_SPACE_RESERVE": "1GiB"}),
+            (arguments(free_space_reserve=-1), base),
+            (arguments(), {**base, "INVENTORY_MAX_TRANSFERS": "0"}),
+            (arguments(max_transfers=1025), base),
         ):
             with self.subTest(args=args, environment=environment), self.assertRaises(ValueError):
                 load_configuration(args, environment)
@@ -209,7 +218,7 @@ class ApplicationTest(unittest.TestCase):
         self.assertEqual(headers["cache-control"], "no-store")
         return status, json.loads(body)
 
-    def test_only_health_and_device_routes_exist(self) -> None:
+    def test_only_health_device_and_file_routes_exist(self) -> None:
         for profile in ("sync",):
             with self.subTest(profile=profile):
                 app = create_app(profile, ())
@@ -218,6 +227,9 @@ class ApplicationTest(unittest.TestCase):
                 )
                 self.assertEqual(operations, [
                     ("/api/v1/device", "get"), ("/api/v1/device/rotate", "post"), ("/api/v1/devices/pair", "post"),
+                    ("/api/v1/files/{sha256}", "get"), ("/api/v1/files/{sha256}", "head"), ("/api/v1/uploads", "post"),
+                    ("/api/v1/uploads/{upload_id}", "delete"), ("/api/v1/uploads/{upload_id}", "head"),
+                    ("/api/v1/uploads/{upload_id}", "patch"), ("/api/v1/uploads/{upload_id}/complete", "post"),
                     ("/health/live", "get"), ("/health/ready", "get"),
                 ])
                 self.assertEqual(request(app, "GET", "/health/live")[0::2], (200, b'{"status":"ok"}'))

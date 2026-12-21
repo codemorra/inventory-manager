@@ -15,6 +15,7 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from .api import Access, device_router, install_device_errors
 from .health import Check, OK, run_checks
 from .http import ApiHeaders, HttpsOnly, install_errors
+from .transfers import install_file_errors
 
 Profile = Literal["sync"]
 
@@ -26,7 +27,7 @@ def create_app(
     """Create the application for ``profile``.
 
     Args:
-        access: Database and limiters of the device API.
+        access: Database, originals, transfer slots and limiters of the device API.
         trusted_proxies: IP addresses and networks whose ``X-Forwarded-For``/``X-Forwarded-Proto`` are used.
         https_only: Refuse API requests not forwarded as ``https`` (plain listener behind proxies).
     """
@@ -48,6 +49,7 @@ def create_app(
     app.include_router(device_router(access))
     install_errors(app)
     install_device_errors(app)
+    install_file_errors(app)
     app.add_middleware(ApiHeaders)
     if https_only:
         app.add_middleware(HttpsOnly)

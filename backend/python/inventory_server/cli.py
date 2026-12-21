@@ -15,6 +15,8 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from . import commands
 from .api import Access
+from .files import FileStore
+from .transfers import TransferSlots
 from .app import Profile, create_app
 from .configuration import check_exposure, check_tls_files, load_configuration
 from .database import create_database_engine, prepare_database
@@ -80,6 +82,13 @@ def parser_for(profile: Profile) -> argparse.ArgumentParser:
     parser.add_argument("--log-level", help="DEBUG, INFO, WARNING, ERROR or CRITICAL (default: INVENTORY_LOG_LEVEL)")
     parser.add_argument("--tls-cert-file", help="TLS certificate chain, PEM (default: INVENTORY_TLS_CERT_FILE)")
     parser.add_argument("--tls-key-file", help="TLS private key, PEM, owner-only (default: INVENTORY_TLS_KEY_FILE)")
+    parser.add_argument(
+        "--free-space-reserve", type=int,
+        help="Bytes uploads leave free for the originals (default: INVENTORY_FREE_SPACE_RESERVE, else 1 GiB)",
+    )
+    parser.add_argument(
+        "--max-transfers", type=int, help="Uploads and downloads running at once (default: INVENTORY_MAX_TRANSFERS, else 16)",
+    )
     # After a command name the root option may follow again; SUPPRESS keeps a value given before it.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--data-root", default=argparse.SUPPRESS, help="Application root (default: INVENTORY_DATA_DIR)")
@@ -124,8 +133,11 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
             try:
                 state = prepare_database(engine)
                 logger.info("Database prepared", extra={"database": state})
+                files = FileStore(engine, paths, configuration.free_space_reserve)
+                files.recover()
+                access = Access(engine, files, TransferSlots(configuration.max_transfers))
                 app = create_app(
-                    profile, readiness_checks(paths, engine), Access(engine), configuration.trusted_proxies,
+                    profile, readiness_checks(paths, engine), access, configuration.trusted_proxies,
                     configuration.behind_proxy,
                 )
                 tls = {"ssl_certfile": configuration.tls_cert_file, "ssl_keyfile": configuration.tls_key_file} if configuration.tls else {}
