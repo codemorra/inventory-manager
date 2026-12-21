@@ -11,6 +11,7 @@ LOCAL_MARKERS = (
     Path("config") / ".runtime-lock.sqlite", Path("config") / ".python-local-runtime", Path("data") / "inventory.db",
 )
 LOCK_FILE = ".server-lock.sqlite"
+MAINTENANCE_LOCK = ".maintenance-lock.sqlite"
 RECOVERY_MARKER = "recovery-pending"
 
 
@@ -86,5 +87,45 @@ def hold_root_lock(paths: ServerPaths) -> Iterator[None]:
         except sqlite3.OperationalError as error:
             if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
                 raise ValueError("The data root is already in use.") from error
+            raise
+        yield
+
+
+class MaintenanceBusy(ValueError):
+    """The maintenance lock is held in a conflicting mode."""
+
+
+# SQLite lock levels of the lock file: SHARED (an open read), RESERVED (``BEGIN IMMEDIATE``), EXCLUSIVE.
+# Readers coexist with one RESERVED holder; EXCLUSIVE excludes everyone.
+_MAINTENANCE_MODES = {"command": "DEFERRED", "backup": "IMMEDIATE", "restore": "EXCLUSIVE"}
+_MAINTENANCE_BUSY = {
+    "command": "A restore is running on this data root; try again when it has finished.",
+    "backup": "Another backup or a restore is running on this data root.",
+    "restore": "An operator command, backup or restore is running on this data root.",
+}
+
+
+@contextmanager
+def hold_maintenance_lock(paths: ServerPaths, mode: str) -> Iterator[None]:
+    """Order operator commands, backups and restores of one root without waiting (independent of the root lock).
+
+    Args:
+        mode: ``command`` (shared: any number, also during a backup), ``backup`` (one at a time,
+            commands continue) or ``restore`` (alone).
+
+    Raises:
+        MaintenanceBusy: A conflicting holder exists; the message says which kind.
+        OSError, sqlite3.Error: The lock file cannot be used.
+    """
+    paths.config.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(paths.config / MAINTENANCE_LOCK, timeout=0, autocommit=True)) as lock:
+        try:
+            lock.execute(f"BEGIN {_MAINTENANCE_MODES[mode]}")
+            if mode == "command":
+                # A deferred transaction takes its shared lock with the first read.
+                lock.execute("SELECT count(*) FROM sqlite_master").fetchall()
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY:
+                raise MaintenanceBusy(_MAINTENANCE_BUSY[mode]) from error
             raise
         yield

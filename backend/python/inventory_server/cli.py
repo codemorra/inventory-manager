@@ -14,7 +14,7 @@ from contextlib import closing
 import uvicorn
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import commands, sync_compaction
+from . import backups, commands, sync_compaction
 from .api import Access
 from .files import FileStore
 from .transfers import TransferSlots
@@ -23,7 +23,7 @@ from .configuration import check_exposure, check_tls_files, load_configuration
 from .database import create_database_engine, prepare_database
 from .health import readiness_checks
 from .logs import configure_logging
-from .root import ServerPaths, check_root, create_directories, hold_root_lock
+from .root import MaintenanceBusy, ServerPaths, check_root, create_directories, hold_maintenance_lock, hold_root_lock
 
 logger = logging.getLogger("inventory_server")
 
@@ -71,6 +71,15 @@ def database_failure(error: SQLAlchemyError) -> str:
     return f"The database cannot be used ({type(driver).__name__}: {detail})."
 
 
+def _release_backup_references(engine, paths: ServerPaths) -> None:
+    """Drop references a crashed backup left, unless a backup is running now (it drops them itself)."""
+    try:
+        with hold_maintenance_lock(paths, "backup"):
+            backups.release_references(engine)
+    except MaintenanceBusy:
+        logger.info("Backup running; its references are kept")
+
+
 def parser_for(profile: Profile) -> argparse.ArgumentParser:
     """The command line: server options, optionally followed by an operator command."""
     parser = argparse.ArgumentParser(
@@ -94,9 +103,16 @@ def parser_for(profile: Profile) -> argparse.ArgumentParser:
         "--feed-retention-days", type=int,
         help="Days sync feed entries are kept at most (default: INVENTORY_FEED_RETENTION_DAYS, else 90; at least 1)",
     )
-    # After a command name the root option may follow again; SUPPRESS keeps a value given before it.
+    parser.add_argument(
+        "--backup-directory", help="Directory of server backups (default: INVENTORY_BACKUP_DIRECTORY, else <root>/backups)",
+    )
+    # After a command name the root options may follow again; SUPPRESS keeps a value given before it.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--data-root", default=argparse.SUPPRESS, help="Application root (default: INVENTORY_DATA_DIR)")
+    common.add_argument(
+        "--backup-directory", default=argparse.SUPPRESS,
+        help="Directory of server backups (default: INVENTORY_BACKUP_DIRECTORY, else <root>/backups)",
+    )
     commands.add_commands(parser, common)
     return parser
 
@@ -104,9 +120,14 @@ def parser_for(profile: Profile) -> argparse.ArgumentParser:
 def run_command(args: argparse.Namespace) -> int:
     """Run an operator command; see ``commands`` for its exit codes."""
     try:
+        if args.command == "backup" and args.action == "verify":
+            commands.verify(args.file, sys.stdout)
+            return 0
         configuration = load_configuration(args, os.environ)
         commands.run(args, configuration, sys.stdout)
-    except (commands.Refused, commands.AccountError, OSError, ValueError, sqlite3.Error) as error:
+    except (
+        commands.Refused, commands.AccountError, backups.BackupError, OSError, ValueError, sqlite3.Error,
+    ) as error:
         return commands.report(error)
     except SQLAlchemyError as error:
         return commands.report(commands.Refused(database_failure(error)))
@@ -140,6 +161,7 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 logger.info("Database prepared", extra={"database": state})
                 files = FileStore(engine, paths, configuration.free_space_reserve)
                 files.recover()
+                _release_backup_references(engine, paths)
                 files.cleanup()
                 sync_compaction.compact(engine, configuration.feed_retention_days)
                 stop_cleanup = threading.Event()

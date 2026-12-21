@@ -1,26 +1,29 @@
 """Operator commands of the Sync server (``bootstrap``, ``account …``, ``device …``, ``pairing-code create``,
-``sync status``).
+``sync status``, ``backup …``).
 
 Commands work directly on the database through the account and device services. They take no root lock, so
 they also work while the server runs, but they refuse a Local root, a missing database and a schema
-that is not at this version's head; they never create or migrate anything. No output contains a
-secret.
+that is not at this version's head; they never create or migrate anything. They hold the maintenance
+lock shared (a backup holds it in ``backup`` mode), so none runs while a restore replaces the
+database. No output contains a secret.
 
 Exit codes: 0 done, 1 refused or failed, 2 usage error.
 """
 
 import argparse
+import os
 import sys
+from pathlib import Path
 from typing import TextIO
 
 from sqlalchemy import Engine
 
-from . import accounts, devices, sync_service
+from . import accounts, backups, devices, sync_service
 from .accounts import Account, AccountError
 from .configuration import ServerConfiguration
 from .database import create_database_engine, schema_status
 from .files import remove_account_files
-from .root import ServerPaths, check_root
+from .root import ServerPaths, check_root, hold_maintenance_lock
 
 REFUSED = 1
 
@@ -76,6 +79,20 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
         "status", parents=[common], help="Show the feed bounds, open cases and every device's sync state in the current generation.",
     ).add_argument("account", help="Account ID or name")
 
+    backup = commands.add_parser("backup", help="Create, list and verify server backups.")
+    backup_actions = backup.add_subparsers(dest="action", metavar="ACTION", required=True)
+    create = backup_actions.add_parser("create", help="Write a backup while the server may run.")
+    kinds = create.add_subparsers(dest="kind", metavar="KIND", required=True)
+    full = kinds.add_parser("full", parents=[common], help="Back up every account with server identity and devices.")
+    single = kinds.add_parser("account", parents=[common], help="Back up one account's data, without its devices.")
+    single.add_argument("account", help="Account ID or name")
+    listed = backup_actions.add_parser("list", parents=[common], help="List the backups in a directory.")
+    for parser_ in (full, single, listed):
+        parser_.add_argument("--directory", help="Backup directory (default: --backup-directory, else <root>/backups)")
+    backup_actions.add_parser(
+        "verify", parents=[common], help="Check a backup file completely; needs no database.",
+    ).add_argument("file", help="Backup file")
+
 
 def _open(configuration: ServerConfiguration) -> Engine:
     """Return an engine on the server database after the root and schema checks; creates nothing."""
@@ -99,61 +116,106 @@ def _describe(account: Account) -> str:
     ))
 
 
+def _directory(args: argparse.Namespace, configuration: ServerConfiguration) -> Path:
+    if args.directory is not None:
+        return Path(os.path.abspath(args.directory))
+    return backups.backup_directory(ServerPaths(configuration.root), configuration.backup_directory)
+
+
+def verify(file: str, stdout: TextIO) -> None:
+    """Run ``backup verify``: check the archive completely and describe it.
+
+    Raises:
+        BackupError: The archive is damaged or incompatible, naming the first failing member.
+        OSError: The file cannot be read.
+    """
+    manifest = backups.verify_backup(Path(file))
+    print(
+        f"Verified {file}: {manifest['kind']} backup ({manifest['origin']}) of {len(manifest['accounts'])} account(s), "
+        f"{len(manifest['members'])} members, {manifest['dialect']}, schema {manifest['schema_revision']}, "
+        f"created {manifest['created_at']}.",
+        file=stdout,
+    )
+
+
 def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: TextIO) -> None:
     """Run the parsed operator command and print its result to ``stdout``.
 
     Raises:
-        Refused, AccountError: The command was not carried out.
-        OSError, ValueError, sqlite3.Error, SQLAlchemyError: The root or database cannot be used.
+        Refused, AccountError, BackupError: The command was not carried out.
+        OSError, ValueError, sqlite3.Error, SQLAlchemyError: The root or database cannot be used
+            (``MaintenanceBusy``, a ``ValueError``, while a restore runs).
     """
+    paths = ServerPaths(configuration.root)
+    if args.command == "backup" and args.action == "list":
+        check_root(paths)
+        _print_backups(backups.list_backups(_directory(args, configuration)), stdout)
+        return
     engine = _open(configuration)
     try:
-        if args.command == "bootstrap":
-            print(_describe(accounts.bootstrap(engine, args.name)), file=stdout)
-            return
-        if args.command == "account" and args.action == "list":
-            print("id\tname\tstatus", file=stdout)
-            for account in accounts.list_accounts(engine):
-                print(f"{account.id}\t{account.name}\t{account.status}", file=stdout)
-            return
-        if args.command == "account" and args.action == "create":
-            print(_describe(accounts.create_account(engine, args.name)), file=stdout)
-            return
-        account = accounts.find_account(engine, args.account)
-        if args.command == "device":
-            if args.action == "list":
-                print("id\tname\tcreated\tlast seen\trevoked", file=stdout)
-                for item in devices.list_devices(engine, account.id):
-                    print(f"{item.id}\t{item.name}\t{item.created_at}\t{item.last_seen_at or '-'}\t{item.revoked_at or '-'}", file=stdout)
-            else:
-                revoked = devices.revoke(engine, account.id, args.device)
-                print(f"Revoked device {revoked.id} ({revoked.name}) of account {account.id}.", file=stdout)
-            return
-        if args.command == "sync":
-            _print_sync_status(sync_service.sync_status(engine, account.id), stdout)
-            return
-        if args.command == "pairing-code":
-            created = devices.create_pairing_code(engine, account.id)
-            print(f"Pairing code for {account.name}: {created.code} (valid until {created.expires_at})", file=stdout)
-            return
-        match args.action:
-            case "show":
-                result = account
-            case "rename":
-                result = accounts.rename_account(engine, account.id, args.name)
-            case "lock":
-                result = accounts.lock_account(engine, account.id)
-            case "unlock":
-                result = accounts.unlock_account(engine, account.id)
-            case "delete":
-                accounts.delete_account(engine, account.id, args.confirm)
-                # After the commit; if this is interrupted, the server's file cleanup finishes it.
-                remove_account_files(ServerPaths(configuration.root), account.id)
-                print(f"Deleted account {account.id}.", file=stdout)
-                return
-        print(_describe(result), file=stdout)
+        with hold_maintenance_lock(paths, "backup" if args.command == "backup" else "command"):
+            _run(args, configuration, engine, stdout)
     finally:
         engine.dispose()
+
+
+def _run(args: argparse.Namespace, configuration: ServerConfiguration, engine: Engine, stdout: TextIO) -> None:
+    if args.command == "backup":
+        account_id = accounts.find_account(engine, args.account).id if args.kind == "account" else None
+        created = backups.create_backup(
+            engine, ServerPaths(configuration.root), _directory(args, configuration), args.kind, account_id,
+            free_space_reserve=configuration.free_space_reserve,
+        )
+        print(
+            f"Created {created.kind} backup {created.path} (accounts: {len(created.accounts)}, "
+            f"originals: {created.originals}, bytes: {created.byte_size}).",
+            file=stdout,
+        )
+        return
+    if args.command == "bootstrap":
+        print(_describe(accounts.bootstrap(engine, args.name)), file=stdout)
+        return
+    if args.command == "account" and args.action == "list":
+        print("id\tname\tstatus", file=stdout)
+        for account in accounts.list_accounts(engine):
+            print(f"{account.id}\t{account.name}\t{account.status}", file=stdout)
+        return
+    if args.command == "account" and args.action == "create":
+        print(_describe(accounts.create_account(engine, args.name)), file=stdout)
+        return
+    account = accounts.find_account(engine, args.account)
+    if args.command == "device":
+        if args.action == "list":
+            print("id\tname\tcreated\tlast seen\trevoked", file=stdout)
+            for item in devices.list_devices(engine, account.id):
+                print(f"{item.id}\t{item.name}\t{item.created_at}\t{item.last_seen_at or '-'}\t{item.revoked_at or '-'}", file=stdout)
+        else:
+            revoked = devices.revoke(engine, account.id, args.device)
+            print(f"Revoked device {revoked.id} ({revoked.name}) of account {account.id}.", file=stdout)
+        return
+    if args.command == "sync":
+        _print_sync_status(sync_service.sync_status(engine, account.id), stdout)
+        return
+    if args.command == "pairing-code":
+        created = devices.create_pairing_code(engine, account.id)
+        print(f"Pairing code for {account.name}: {created.code} (valid until {created.expires_at})", file=stdout)
+        return
+    match args.action:
+        case "show":
+            result = account
+        case "rename":
+            result = accounts.rename_account(engine, account.id, args.name)
+        case "lock":
+            result = accounts.lock_account(engine, account.id)
+        case "unlock":
+            result = accounts.unlock_account(engine, account.id)
+        case "delete":
+            accounts.delete_account(engine, account.id, args.confirm)
+            # After the commit; if this is interrupted, the server's file cleanup finishes it.
+            remove_account_files(ServerPaths(configuration.root), account.id)
+            print(f"Deleted account {account.id}.", file=stdout)
+            return
+    print(_describe(result), file=stdout)
 
 
 def _print_sync_status(status: sync_service.SyncStatus, stdout: TextIO) -> None:
@@ -179,3 +241,17 @@ def report(error: Exception, stderr: TextIO = sys.stderr) -> int:
     else:
         print(f"Refused: {error}", file=stderr)
     return REFUSED
+
+
+def _print_backups(found: list[backups.ListedBackup], stdout: TextIO) -> None:
+    print("file\tkind\torigin\taccounts\tcreated\tbytes\tstate", file=stdout)
+    for item in found:
+        manifest = item.manifest
+        if manifest is None:
+            print(f"{item.path.name}\t-\t-\t-\t-\t{item.byte_size}\tdamaged", file=stdout)
+            continue
+        print(
+            f"{item.path.name}\t{manifest['kind']}\t{manifest['origin']}\t{','.join(manifest['accounts']) or '-'}\t"
+            f"{manifest['created_at']}\t{item.byte_size}\tcomplete",
+            file=stdout,
+        )

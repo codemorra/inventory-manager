@@ -99,6 +99,7 @@ changes anything, and a second server on the same root is refused by its exclusi
 | `--free-space-reserve`              | `INVENTORY_FREE_SPACE_RESERVE`                      | Bytes uploads leave free on the originals' file system, default 1 GiB (1073741824)        |
 | `--max-transfers`                   | `INVENTORY_MAX_TRANSFERS`                           | Uploads and downloads running at once, default 16 (1–1024)                                |
 | `--feed-retention-days`             | `INVENTORY_FEED_RETENTION_DAYS`                     | Days sync feed entries are kept at most, default 90 (1–36500)                             |
+| `--backup-directory`                | `INVENTORY_BACKUP_DIRECTORY`                        | Absolute directory of server backups, default `<root>/backups` (see "Server backups")     |
 
 The server serves HTTPS itself, or plain HTTP on a loopback address, or plain HTTP behind the
 trusted proxies; any other plain listener refuses to start. Behind proxies every `/api/` request
@@ -199,7 +200,9 @@ python -m inventory_server.sync --data-root /srv/inventory account list
 `ACCOUNT` is an ID or a name. Commands read the same options and variables as the server, take no
 root lock (they also work while the server runs), and refuse a Local root, a missing database and
 a schema that is not current; they create and migrate nothing, so the server must have started
-once. Exit codes: 0 done, 1 refused (with the reason code on standard error), 2 usage error.
+once. They share the maintenance lock `config/.maintenance-lock.sqlite` and are refused at once
+while a restore holds it. Exit codes: 0 done, 1 refused (with the reason code on standard error),
+2 usage error.
 
 ## Devices
 
@@ -316,8 +319,7 @@ has at most 64 open uploads; beyond that the answer is `503 busy` with `Retry-Af
 too_many_uploads`.
 
 An instance stays while a reference holds it: `attachment` (a bound attachment row), `upload` (a
-device's 24-hour hold), `case` (an open sync case, branch 10) and `backup` (a server backup, branch
-11). `inventory_server.files.add_reference` and `remove_references` write them inside the holder's
+device's 24-hour hold), `case` (an open sync case) and `backup` (a running server backup, see "Server backups"). `inventory_server.files.add_reference` and `remove_references` write them inside the holder's
 own transaction; adding one needs a published instance of the hash, so it fails while the instance
 is being released. Cleanup runs at startup and every ten minutes, each stage in its own short
 transaction followed by the file operation, so the next run finishes an interrupted one: expire
@@ -327,6 +329,55 @@ hash being released publishes a new instance with a new ID, which the release ne
 same run removes staging files older than an hour without an upload, published files without an
 instance and the trees of deleted accounts. `account delete` removes the account's rows in its
 transaction and then its `data/originals/<account-id>/` tree; cleanup finishes an interrupted removal.
+
+## Server backups
+
+Server backups are written by the operator command line while the server may run; they are not
+encrypted and never offered over the API. Local backups (below) are a separate format.
+
+| Command                                           | Effect                                                                     |
+| ------------------------------------------------- | -------------------------------------------------------------------------- |
+| `backup create full [--directory DIR]`            | Every account with server identity, devices and originals                  |
+| `backup create account ACCOUNT [--directory DIR]` | One account's data and originals, without devices or server identity       |
+| `backup list [--directory DIR]`                   | File, kind, origin, accounts, creation time, size and `complete`/`damaged` |
+| `backup verify FILE`                              | Check every member; needs no data root or database                         |
+
+The directory is `--directory`, else `--backup-directory`/`INVENTORY_BACKUP_DIRECTORY`, else
+`<root>/backups`; it is created owner-only and archives are written owner-only.
+
+**Format v1.** One ZIP file (ZIP64) `inventory-server-<kind>-<UTC>-<run>.zip`. `manifest.json`, the
+last member, names format and version, kind (`full`, `account`), origin (`manual`, `scheduled`,
+`pre-restore`), dialect, Alembic schema revision and family, server identity, the accounts, the
+creation time and every member with path, byte size and SHA-256; a table member also has its columns
+and row count. Tables are JSON Lines below `tables/`, parents first, one JSON array of the column
+values per row ordered by primary key; values are strings, integers or `null`, so nothing is
+converted. Originals are stored as `originals/<account-id>/<sha256>`. Captured are the server
+identity and devices (full only) and per account its account and data rows, profile, objects, feed
+entries, the inventory domain tables, and the published instances held by `attachment` or `case`
+references with those references. Uploads, `upload` holds, pairing codes, the device sync state and
+receipts are never captured.
+
+**Capture.** All rows come from one read snapshot (PostgreSQL `REPEATABLE READ READ ONLY`, SQLite
+one read transaction under WAL), so they agree with each other while devices keep syncing. Before
+the snapshot the run holds every referenced original with a `backup` reference (holder ID = run ID)
+in a short transaction; after it, originals published in between are held too. The bytes are then
+copied and their size and SHA-256 checked outside any transaction, so cleanup cannot release an
+original the archive needs. If one was released in the short gap after the snapshot the run fails
+and is simply repeated. The archive is written as `*.partial`, flushed and renamed only when
+complete; a failed run removes it. The run's references are dropped at the end, also on failure;
+references and partial files of a crashed run are removed by the next run, and references also at
+server start while no backup runs.
+
+**Limits.** One backup at a time per root (maintenance lock in `backup` mode; operator commands
+continue). Before writing, the run checks that the target file system has the estimated size (held
+originals plus the database's size) and `--free-space-reserve` free; a full disk while writing fails
+the run without leaving an archive. Originals are read sequentially with a 1 MiB buffer.
+
+**Verify.** `backup verify` checks the manifest (format, kind, dialect, a schema revision this
+version knows, family), that the ZIP members are exactly those listed, and every member's size,
+SHA-256 and, for tables, row shape, value types, account scope and row count. It names the first
+failing member; a truncated file is refused as not a complete archive. `backup list` reads only ZIP
+directories and manifests.
 
 ## Local device credential
 
