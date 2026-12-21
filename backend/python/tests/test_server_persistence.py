@@ -459,9 +459,9 @@ class PersistenceTests:
 
     def references(self) -> list[tuple[str, str]]:
         with self.engine_.connect() as connection:
-            return sorted(connection.execute(
+            return sorted(tuple(row) for row in connection.execute(
                 select(file_references.c.holder_kind, file_references.c.holder_id).where(file_references.c.account_id == self.account)
-            ).tuples())
+            ))
 
     def test_attachments_hold_their_stored_originals_until_their_row_is_deleted(self) -> None:
         with self.store.transaction(write=True) as tx:

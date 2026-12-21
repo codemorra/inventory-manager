@@ -3,12 +3,15 @@
 import http.client
 import json
 import shutil
+import sqlite3
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
+from unittest import mock
 
 from alembic import command
 from alembic.autogenerate import compare_metadata
@@ -20,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 
 from inventory_local.database import IncompatibleDatabase as LocalIncompatibleDatabase
 from inventory_local.database import load_migrations, prepare_database as prepare_local_database
+from inventory_server import database
 from inventory_server.database import (
     SCRIPTS, IncompatibleDatabase, create_database_engine, prepare_database, schema_status, write_connection,
 )
@@ -264,6 +268,20 @@ class DomainSchemaTests:
 
 
 class SqliteSchemaTests(DomainSchemaTests, SchemaTests, SqliteDatabase, unittest.TestCase):
+    def test_the_wal_switch_waits_for_a_write_transaction_of_another_connection(self) -> None:
+        with closing(sqlite3.connect(self.paths.database, autocommit=True, check_same_thread=False)) as holder:
+            holder.execute("CREATE TABLE t (x)")
+            # Hold the write lock with a read, the state in which SQLite refuses a journal switch at once.
+            holder.execute("BEGIN IMMEDIATE")
+            holder.execute("SELECT * FROM t").fetchall()
+            engine = self.engine()
+            with mock.patch.object(database, "WAL_SWITCH_SECONDS", 0), self.assertRaises(sqlite3.OperationalError):
+                database._switch_to_wal(engine)
+            threading.Timer(0.3, holder.execute, ("COMMIT",)).start()
+            database._switch_to_wal(engine)
+        with closing(sqlite3.connect(self.paths.database)) as fresh:
+            self.assertEqual(fresh.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+
     def test_every_connection_enforces_foreign_keys_and_waits_for_locks(self) -> None:
         engine = self.prepared()
         with engine.connect() as connection:
