@@ -25,7 +25,7 @@ answers `{"status":"ok"}` like the TypeScript backend.
 installed as `inventory_local/drizzle`) stay byte-exact, as does their ledger
 `__drizzle_migrations`. On top of their head, Local has its own Alembic chain in
 `inventory_local/migrations` (revision `0001` = Drizzle head, `0002` sync client
-tables) with its own `alembic_version`; its revisions are fixed SQL text, so the
+tables, `0003` order keys and change capture) with its own `alembic_version`; its revisions are fixed SQL text, so the
 stored schema never depends on the installed Alembic or SQLAlchemy version.
 At every start the database must equal an in-memory build of a state this
 version knows: empty, a Drizzle prefix, the Drizzle head or a known Local
@@ -35,7 +35,8 @@ change. A database below head is migrated by `migration.py` on a working copy
 `<database>.upgrade` beside it: the copy is checked (state, `integrity_check`,
 `foreign_key_check`), migrated, and checked again (head schema, integrity, and a
 content fingerprint: SHA-256 over every row of every table that existed before
-the Local revisions, with each value's storage type, which must not change).
+the Local revisions, over its previous columns, with each value's storage type,
+which must not change).
 Active bound attachments without hash get the hash of their stored original
 when it has the recorded size; otherwise they are listed in
 `sync_integrity_reports`. Then the unchanged database is copied to

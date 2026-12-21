@@ -15,6 +15,7 @@ from .groups import SqliteGroups
 from .inventories import SqliteInventories
 from .items import SqliteItems
 from .options import SqliteOptions
+from .ordering import settle_order
 from .templates import SqliteTemplates
 from .views import SqliteViews
 
@@ -52,12 +53,15 @@ class SqliteStore:
     def transaction(self, *, write: bool = False) -> Iterator[SqliteTransaction]:
         """Hold a consistent read, or acquire SQLite's writer slot before reading revisions.
 
-        Commits on normal exit and rolls back on any exception.
+        A write transaction gives inserted and moved rows their order keys before it commits
+        (``ordering.settle_order``). Commits on normal exit and rolls back on any exception.
         """
         with self.engine.connect() as db:
             db.exec_driver_sql("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield SqliteTransaction(db)
+                if write:
+                    settle_order(db)
                 db.exec_driver_sql("COMMIT")
             except BaseException:
                 db.exec_driver_sql("ROLLBACK")
