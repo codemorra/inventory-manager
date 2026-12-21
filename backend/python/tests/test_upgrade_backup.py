@@ -222,8 +222,10 @@ class UpgradeBackupProcessTest(unittest.TestCase):
                     process.communicate(timeout=30)
                 self.assertEqual(process.returncode, 0)
                 backups = sorted((root / BACKUP_DIRECTORY).iterdir())
-                self.assertEqual(len(backups), 1, attempt)
+                # The root backup of the first Python start and the database backup of the schema migration.
+                self.assertEqual([path.name.split("-")[0] for path in backups], ["python", "schema"], attempt)
             self.assertEqual(dump(backups[0] / "data" / "inventory.db"), original)
+            self.assertEqual(dump(backups[1] / "inventory.db"), original)
             self.assertEqual(
                 json.loads((root / "config" / MARKER).read_text())["upgrade_backup"], backups[0].name,
             )

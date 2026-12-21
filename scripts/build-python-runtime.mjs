@@ -80,6 +80,13 @@ export async function prepareRuntime() {
         `${version}:inventory_local`,
         "--add-data",
         `${join(root, "backend/python/inventory_local/docs")}:inventory_local/docs`,
+        // Alembic reads the Local revisions as files; its environment imports these modules at run time.
+        "--add-data",
+        `${join(root, "backend/python/inventory_local/migrations")}:inventory_local/migrations`,
+        "--hidden-import",
+        "alembic.context",
+        "--hidden-import",
+        "alembic.op",
         "--hidden-import",
         "uvicorn.loops.asyncio",
         "--hidden-import",

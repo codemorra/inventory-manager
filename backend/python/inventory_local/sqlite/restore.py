@@ -9,11 +9,15 @@ from typing import TypedDict
 from inventory_domain import json_values
 from inventory_domain.backups import invalid_backup
 from inventory_domain.exchange import read_snapshot
+from inventory_domain.identity import timestamp
 from inventory_domain.templates import parse_template_create
 from inventory_domain.validation import name_value
 from inventory_domain.views import parse_view_preferences
 
-from ..database import IncompatibleDatabase, Migration, connect, validate_schema
+from ..database import (
+    HashSource, IncompatibleDatabase, Migration, Upgraded, connect, head_state, inspect_schema, open_schema,
+    upgrade_connection,
+)
 from .store import SqliteStore
 
 INVALID_REVISION = """SELECT 1 FROM inventories WHERE deleted_at IS NULL AND (typeof(configuration_revision) != 'integer' OR configuration_revision < 1 OR configuration_revision > 9007199254740991)
@@ -47,10 +51,23 @@ def _check_integrity(db: sqlite3.Connection, message: str) -> None:
         raise invalid_backup(message)
 
 
+ACTIVE_FILES = "SELECT id, byte_size, sha256 FROM inventory_attachments WHERE deleted_at IS NULL"
+# Originals sync keeps for a pending operation or a case, also of deleted or unknown attachments.
+PROTECTED_FILES = """SELECT attachment_id, byte_size, sha256 FROM sync_protected_originals
+WHERE attachment_id NOT IN (SELECT id FROM inventory_attachments WHERE deleted_at IS NULL)
+GROUP BY attachment_id"""
+# The sync state a restore retires (the binding ends); cases and their originals stay.
+UNBIND = (
+    "DELETE FROM sync_operation_objects", "DELETE FROM sync_operations", "DELETE FROM sync_marks",
+    "DELETE FROM sync_base", "DELETE FROM sync_binding",
+    "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation'",
+)
+
+
 def database_files(path: Path) -> list[tuple[str, int, str | None]]:
     """Read the managed files a checked snapshot requires, ordered by identity.
 
-    Unclaimed uploads are included, deleted files are not.
+    Unclaimed uploads and originals protected by sync are included, other deleted files are not.
 
     Raises:
         DomainError: ``invalid_backup_archive`` when integrity or foreign-key checks fail.
@@ -58,13 +75,67 @@ def database_files(path: Path) -> list[tuple[str, int, str | None]]:
     """
     with closing(connect(path, read_only=True)) as db:
         _check_integrity(db, "The backup database failed its integrity checks.")
-        return db.execute(
-            "SELECT id, byte_size, sha256 FROM inventory_attachments WHERE deleted_at IS NULL ORDER BY id"
-        ).fetchall()
+        protected = db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sync_protected_originals'"
+        ).fetchone()
+        query = f"{ACTIVE_FILES} UNION ALL {PROTECTED_FILES}" if protected else ACTIVE_FILES
+        return db.execute(f"SELECT * FROM ({query}) ORDER BY 1").fetchall()
+
+
+def manifest_hashes(files: list[dict]) -> HashSource:
+    """Hashes of the verified archive members ``attachments/<id>.blob`` with the recorded size."""
+    members = {file["path"]: file for file in files}
+
+    def hashes(attachment_id: str, byte_size: int) -> str | None:
+        file = members.get(f"attachments/{attachment_id}.blob")
+        return file["sha256"] if file is not None and file["byte_size"] == byte_size else None
+    return hashes
+
+
+def migrate_restore_database(path: Path, migrations: tuple[Migration, ...], files: list[dict]) -> Upgraded | None:
+    """Bring an extracted backup database (a private copy) to this version's schema.
+
+    Accepted are the Drizzle head without Local revisions (1.1.0 and earlier Python backups) and
+    every known Local revision; the copy is migrated with the checks of a start, without backup.
+
+    Returns:
+        The migration outcome, or ``None`` when the database already is at head.
+
+    Raises:
+        DomainError: ``invalid_backup_archive`` for another schema state, a newer or unknown
+            revision, failed integrity checks or a failed migration.
+    """
+    try:
+        with open_schema(path) as (connection, driver):
+            state = inspect_schema(driver, migrations)
+            if state.drizzle != len(migrations):
+                raise IncompatibleDatabase("A backup database must be at the Drizzle head or a Local revision.")
+            if state == head_state(migrations):
+                return None
+            return upgrade_connection(connection, migrations, manifest_hashes(files), timestamp())
+    except IncompatibleDatabase as error:
+        raise invalid_backup("The backup database schema is incompatible with this application.") from error
+
+
+def unbind(path: Path) -> None:
+    """Retire the sync binding of a restore candidate: the restored data starts unbound.
+
+    Binding, base, cursor, marks and outgoing operations go; stored cases and the originals they
+    protect stay as local conflict records. Local data is not changed.
+    """
+    with closing(connect(path)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in UNBIND:
+                db.execute(statement)
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
 
 
 def inspect_restore_database(path: Path, migrations: tuple[Migration, ...]) -> RestoreCounts:
-    """Validate an extracted restore database against the installed schema and saved rules.
+    """Validate an extracted and migrated restore database against the installed schema and saved rules.
 
     Returns:
         Active inventory, row and file counts for the restore preview.
@@ -76,7 +147,8 @@ def inspect_restore_database(path: Path, migrations: tuple[Migration, ...]) -> R
     """
     with closing(connect(path, read_only=True)) as db:
         try:
-            validate_schema(db, migrations, integrity=False)
+            if inspect_schema(db, migrations) != head_state(migrations):
+                raise IncompatibleDatabase("The restore database is not at this version's schema.")
         except IncompatibleDatabase as error:
             raise invalid_backup("The backup database schema is incompatible with this application.") from error
         _check_integrity(db, "The restore database failed its integrity checks.")

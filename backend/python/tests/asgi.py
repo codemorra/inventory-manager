@@ -5,7 +5,8 @@ import logging
 from pathlib import Path
 
 from inventory_local.backups import cleanup_backup_workspaces
-from inventory_local.database import load_migrations, prepare_database
+from inventory_local.database import load_migrations
+from inventory_local.migration import prepare_database
 from inventory_local.http import create_app
 from inventory_local.paths import LocalPaths
 from inventory_local.storage import prepare_storage

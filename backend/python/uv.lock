@@ -108,6 +108,7 @@ source = { virtual = "." }
 
 [package.optional-dependencies]
 local = [
+    { name = "alembic" },
     { name = "fastapi" },
     { name = "pydantic" },
     { name = "sqlalchemy" },
@@ -129,6 +130,7 @@ package = [
 
 [package.metadata]
 requires-dist = [
+    { name = "alembic", marker = "extra == 'local'" },
     { name = "alembic", marker = "extra == 'server'" },
     { name = "fastapi", marker = "extra == 'local'" },
     { name = "fastapi", marker = "extra == 'server'" },

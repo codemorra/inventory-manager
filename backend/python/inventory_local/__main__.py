@@ -21,13 +21,14 @@ from inventory_domain.errors import DomainError
 from .attachments import ManagedOriginals
 from .backups import cleanup_backup_workspaces
 from .configuration import load_configuration
-from .database import Migration, hold_storage_lock, load_migrations, prepare_database
+from .database import Migration, hold_storage_lock, load_migrations
 from .device_credentials import CredentialError, CredentialStore, DesktopStore, FileStore
 from .example import prepare_example
 from .exchange import inspect_archive
 from .exports import write_inventory_archive
 from .http import create_app
 from .logs import configure_logging
+from .migration import prepare_database
 from .paths import LocalPaths
 from .restores import restore_fresh
 from .sqlite import SqliteStore
@@ -222,7 +223,7 @@ def main() -> int:
             ensure_python_runtime(base)
             paths = prepare_storage(base, report)
             cleanup_backup_workspaces(paths)
-            state = prepare_database(paths.database, migrations)
+            state = prepare_database(paths.database, migrations, root=root, attachments=paths.attachments)
             serve(
                 paths, base, configuration.host, configuration.port, configuration.public_port, state, token,
                 migrations, frontend, parent_closed, credentials, configuration.server_ca_file,

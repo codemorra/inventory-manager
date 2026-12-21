@@ -22,7 +22,8 @@ from sqlalchemy import Engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from inventory_local.database import IncompatibleDatabase as LocalIncompatibleDatabase
-from inventory_local.database import load_migrations, prepare_database as prepare_local_database
+from inventory_local.database import load_migrations
+from inventory_local.migration import prepare_database as prepare_local_database
 from inventory_server import database
 from inventory_server.database import (
     SCRIPTS, IncompatibleDatabase, create_database_engine, prepare_database, schema_status, write_connection,

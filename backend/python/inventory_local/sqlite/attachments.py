@@ -92,8 +92,10 @@ class SqliteAttachments:
         )
 
     def unpurged_deleted(self) -> list[str]:
+        """Deleted attachments whose original may go: none that sync still protects."""
         return list(self.db.exec_driver_sql(
-            "SELECT id FROM inventory_attachments WHERE storage_purged = 0 AND deleted_at IS NOT NULL"
+            """SELECT id FROM inventory_attachments WHERE storage_purged = 0 AND deleted_at IS NOT NULL
+            AND id NOT IN (SELECT attachment_id FROM sync_protected_originals)"""
         ).scalars())
 
     def mark_purged(self, attachment_id: str) -> None:
@@ -102,6 +104,9 @@ class SqliteAttachments:
         )
 
     def known(self, attachment_id: str) -> bool:
+        """Whether an attachment record or a sync protection references the original."""
         return self.db.exec_driver_sql(
-            "SELECT 1 FROM inventory_attachments WHERE id = ?", (attachment_id,)
+            """SELECT 1 FROM inventory_attachments WHERE id = ?
+            UNION ALL SELECT 1 FROM sync_protected_originals WHERE attachment_id = ?""",
+            (attachment_id, attachment_id),
         ).first() is not None

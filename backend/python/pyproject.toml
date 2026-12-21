@@ -4,7 +4,7 @@ version = "1.1.0"
 requires-python = ">=3.14,<3.15"
 
 [project.optional-dependencies]
-local = ["fastapi", "pydantic", "sqlalchemy", "uvicorn"]
+local = ["alembic", "fastapi", "pydantic", "sqlalchemy", "uvicorn"]
 server = ["alembic", "fastapi", "psycopg[binary]", "pydantic", "sqlalchemy", "uvicorn"]
 
 [dependency-groups]
