@@ -18,6 +18,7 @@ from . import accounts, devices
 from .accounts import Account, AccountError
 from .configuration import ServerConfiguration
 from .database import create_database_engine, schema_status
+from .files import remove_account_files
 from .root import ServerPaths, check_root
 
 REFUSED = 1
@@ -136,6 +137,8 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
                 result = accounts.unlock_account(engine, account.id)
             case "delete":
                 accounts.delete_account(engine, account.id, args.confirm)
+                # After the commit; if this is interrupted, the server's file cleanup finishes it.
+                remove_account_files(ServerPaths(configuration.root), account.id)
                 print(f"Deleted account {account.id}.", file=stdout)
                 return
         print(_describe(result), file=stdout)

@@ -143,6 +143,10 @@ account's row. Differences to Local: ordering of text is by UTF-8 bytes on both 
 `COLLATE "C"`), the cell and file insertion order Local reads from `rowid` is an explicit `ordinal`,
 and configuration revisions that Local's triggers advance are advanced by the adapter, stamped with
 the operation's time instead of the database clock. Domain writes touch no sync `objects` or feed.
+An attachment with a hash holds the account's stored original (an `attachment` reference, see
+"Server files") and is refused with `FileError` `file_not_found` or `hash_mismatch` when the server
+does not hold it with that size; deleting the row drops the reference in the same transaction. The
+`storage_purged` flag keeps Local's port semantics and is not used for server files.
 Tests compare the adapters on identical operations with fixed IDs and times
 (`tests/parity.py`).
 
@@ -183,7 +187,7 @@ python -m inventory_server.sync --data-root /srv/inventory account list
 | `account create NAME`                                 | Further account (PostgreSQL only)                   |
 | `account rename ACCOUNT NAME`                         | Change the name                                     |
 | `account lock ACCOUNT`, `account unlock ACCOUNT`      | Block or allow sync of its devices; data stays      |
-| `account delete ACCOUNT --confirm NAME`               | Delete the account and all its data                 |
+| `account delete ACCOUNT --confirm NAME`               | Delete the account, all its data and originals      |
 | `pairing-code create ACCOUNT`                         | Single-use pairing code, valid for ten minutes      |
 | `device list ACCOUNT`, `device revoke ACCOUNT DEVICE` | Devices with ID, name and times; revoke one at once |
 
@@ -242,6 +246,19 @@ stops with `507` when free space falls below the reserve or the disk is full, ke
 offset. At most `--max-transfers` uploads and downloads run at once, four per device, and a device
 has at most 64 open uploads; beyond that the answer is `503 busy` with `Retry-After` or `429
 too_many_uploads`.
+
+An instance stays while a reference holds it: `attachment` (a bound attachment row), `upload` (a
+device's 24-hour hold), `case` (an open sync case, branch 10) and `backup` (a server backup, branch
+11). `inventory_server.files.add_reference` and `remove_references` write them inside the holder's
+own transaction; adding one needs a published instance of the hash, so it fails while the instance
+is being released. Cleanup runs at startup and every ten minutes, each stage in its own short
+transaction followed by the file operation, so the next run finishes an interrupted one: expire
+uploads (not while a request writes them) and holds; mark an unreferenced instance `releasing`
+(after locking it and counting its references); delete its file, then its row. A new upload of a
+hash being released publishes a new instance with a new ID, which the release never touches. The
+same run removes staging files older than an hour without an upload, published files without an
+instance and the trees of deleted accounts. `account delete` removes the account's rows in its
+transaction and then its `data/originals/<account-id>/` tree; cleanup finishes an interrupted removal.
 
 ## Local device credential
 

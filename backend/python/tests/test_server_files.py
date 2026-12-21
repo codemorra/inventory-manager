@@ -14,6 +14,7 @@ import unittest
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import timedelta
 from unittest import mock
 
 from sqlalchemy import select, text
@@ -21,8 +22,9 @@ from sqlalchemy import select, text
 from inventory_server import accounts, devices, files
 from inventory_server.api import Access
 from inventory_server.app import create_app
-from inventory_server.database import prepare_database
-from inventory_server.files import FileStore
+from inventory_server.cli import main as server_main
+from inventory_server.database import prepare_database, write_connection
+from inventory_server.files import FileStore, add_reference, remove_references
 from inventory_server.schema import file_instances, file_references, file_uploads
 from inventory_server.transfers import TransferSlots
 
@@ -369,6 +371,100 @@ class FileTests:
             self.create(self.phone, b"b")
             self.assertEqual(self.create(self.phone, b"c")[1]["detail"]["code"], "too_many_uploads")
 
+    def reference(self, kind: str, holder: str, sha256: str = digest(CONTENT), remove: bool = False) -> None:
+        with write_connection(self.db) as connection, connection.begin():
+            if remove:
+                remove_references(connection, self.home.id, kind, [holder])
+            else:
+                add_reference(connection, self.home.id, sha256, kind, holder)
+
+    def later(self, hours: int = 25):
+        """Run cleanup as if ``hours`` had passed."""
+        return mock.patch.object(files, "_now", return_value=files._now() + timedelta(hours=hours))
+
+    def test_an_original_stays_while_any_reference_holds_it(self) -> None:
+        stored = self.upload(self.laptop)
+        self.assertEqual(self.create(self.phone)[1]["status"], "present")
+        holders = [("attachment", str(uuid.uuid4())), ("case", str(uuid.uuid4())), ("backup", str(uuid.uuid4()))]
+        for kind, holder in holders:
+            self.reference(kind, holder)
+        self.reference(*holders[0])
+        with self.later():
+            self.files.cleanup()
+        self.assertEqual(sorted(row.holder_kind for row in self.rows(file_references)), ["attachment", "backup", "case"])
+        for kind, holder in holders:
+            self.files.cleanup()
+            self.assertEqual(self.published_files(), [stored["id"]], kind)
+            self.reference(kind, holder, remove=True)
+        self.files.cleanup()
+        self.assertEqual((self.rows(file_instances), self.published_files()), ([], []))
+        self.assertEqual(self.call("GET", f"/api/v1/files/{digest(CONTENT)}", self.laptop)[0], 404)
+        with self.assertRaises(files.FileError) as refused:
+            self.reference("attachment", str(uuid.uuid4()))
+        self.assertEqual(refused.exception.code, "file_not_found")
+        with self.assertRaises(ValueError):
+            self.reference("view", str(uuid.uuid4()))
+
+    def test_a_new_upload_during_a_release_keeps_the_new_instance(self) -> None:
+        old = self.upload(self.laptop)["id"]
+        unlink = FileStore._unlink_file
+        uploaded = []
+
+        def upload_meanwhile(store, account_id: str, instance_id: str) -> None:
+            if not uploaded:
+                self.assertEqual(self.create(self.phone)[1]["status"], "created")
+                uploaded.append(self.upload(self.phone)["id"])
+            unlink(store, account_id, instance_id)
+
+        with self.later(), mock.patch.object(FileStore, "_unlink_file", upload_meanwhile):
+            self.files.cleanup()
+        self.assertNotEqual(uploaded[0], old)
+        self.assertEqual([(row.id, row.state) for row in self.rows(file_instances)], [(uploaded[0], "published")])
+        self.assertEqual(self.published_files(), [uploaded[0]])
+        self.assertEqual(self.call("GET", f"/api/v1/files/{digest(CONTENT)}", self.laptop)[0::2], (200, CONTENT))
+
+    def test_every_release_stage_is_finished_by_the_next_cleanup(self) -> None:
+        old = self.upload(self.laptop)["id"]
+        with self.later(), mock.patch.object(FileStore, "_unlink_file", side_effect=OSError("crash")), self.assertRaises(OSError):
+            self.files.cleanup()
+        self.assertEqual([row.state for row in self.rows(file_instances)], ["releasing"])
+        self.assertEqual(self.published_files(), [old])
+        with self.assertRaises(files.FileError):
+            self.reference("attachment", str(uuid.uuid4()))
+        self.assertEqual(self.call("GET", f"/api/v1/files/{digest(CONTENT)}", self.laptop)[0], 404)
+        self.files.cleanup()
+        self.assertEqual((self.rows(file_instances), self.published_files()), ([], []))
+        # Crash after the file was removed but before its row was.
+        other = self.upload(self.laptop, b"other")["id"]
+        with write_connection(self.db) as connection, connection.begin():
+            connection.execute(text("UPDATE file_references SET expires_at = '2000-01-01T00:00:00.000Z'"))
+            connection.execute(text("UPDATE file_instances SET state = 'releasing'"))
+        (self.paths.originals / self.home.id / "files" / other).unlink()
+        self.files.cleanup()
+        self.assertEqual((self.rows(file_instances), self.rows(file_references)), ([], []))
+
+    def test_expired_uploads_and_files_without_rows_are_removed(self) -> None:
+        expired = self.create(self.laptop)[1]["upload"]["id"]
+        self.patch(self.laptop, expired, 0, CONTENT[:10])
+        running = self.create(self.laptop, b"running")[1]["upload"]["id"]
+        self.files._claim(self.home.id, running)
+        staging = self.paths.originals / self.home.id / "staging"
+        stored = self.paths.originals / self.home.id / "files"
+        stored.mkdir(exist_ok=True)
+        (staging / "orphan-old").write_bytes(b"x")
+        os.utime(staging / "orphan-old", (time.time() - 7200, time.time() - 7200))
+        (staging / "orphan-new").write_bytes(b"x")
+        (stored / str(uuid.uuid4())).write_bytes(b"x")
+        self.files.cleanup()
+        self.assertEqual(sorted(os.listdir(staging)), sorted([expired, running, "orphan-new"]))
+        self.assertEqual(os.listdir(stored), [])
+        with self.later():
+            self.files.cleanup()
+        self.assertEqual(sorted(os.listdir(staging)), sorted([running]))
+        self.assertEqual([row.id for row in self.rows(file_uploads)], [running])
+        self.files._release(self.home.id, running)
+        self.assertEqual(self.code(self.call("HEAD", f"/api/v1/uploads/{expired}", self.laptop))[0], 404)
+
     def test_an_interrupted_transfer_resumes_against_a_running_server_without_holding_locks(self) -> None:
         data = os.urandom(4 * 1024 * 1024)
         with serving("sync", self.root, self.environment()) as ready:
@@ -431,6 +527,27 @@ class PostgresFileTests(FileTests, PostgresDatabase, unittest.TestCase):
         with self.db.connect() as connection:
             accounts_with_files = connection.execute(text("SELECT DISTINCT account_id FROM file_instances")).scalars().all()
         self.assertEqual(accounts_with_files, [self.home.id])
+
+    def test_deleting_an_account_removes_its_originals_also_after_an_interruption(self) -> None:
+        for name in ("other", "third"):
+            account = accounts.create_account(self.db, name)
+            device = self.pair("Device", account.id)
+            self.upload(device)
+            self.create(device, b"open")
+        with mock.patch.dict(os.environ, self.environment()), mock.patch("sys.stdout"):
+            other = accounts.find_account(self.db, "other")
+            code = server_main("sync", ["--data-root", str(self.root), "account", "delete", "other", "--confirm", "other"])
+        self.assertEqual(code, 0)
+        self.assertFalse((self.paths.originals / other.id).exists())
+        third = accounts.find_account(self.db, "third")
+        accounts.delete_account(self.db, third.id, "third")
+        self.assertTrue((self.paths.originals / third.id).exists())
+        self.files.cleanup()
+        self.assertFalse((self.paths.originals / third.id).exists())
+        with self.db.connect() as connection:
+            for table in ("file_instances", "file_uploads", "file_references"):
+                owners = set(connection.execute(text(f"SELECT account_id FROM {table}")).scalars())
+                self.assertEqual(owners & {other.id, third.id}, set(), table)
 
 
 if __name__ == "__main__":

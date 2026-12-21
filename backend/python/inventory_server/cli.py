@@ -7,6 +7,7 @@ import os
 import socket
 import sqlite3
 import sys
+import threading
 from collections.abc import Sequence
 from contextlib import closing
 
@@ -135,6 +136,11 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 logger.info("Database prepared", extra={"database": state})
                 files = FileStore(engine, paths, configuration.free_space_reserve)
                 files.recover()
+                files.cleanup()
+                stop_cleanup = threading.Event()
+                threading.Thread(
+                    target=files.maintain, args=(stop_cleanup,), name="file-cleanup", daemon=True,
+                ).start()
                 access = Access(engine, files, TransferSlots(configuration.max_transfers))
                 app = create_app(
                     profile, readiness_checks(paths, engine), access, configuration.trusted_proxies,
@@ -148,7 +154,10 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                         app, port=listener.getsockname()[1], proxy_headers=False, access_log=False, loop="asyncio",
                         http="h11", ws="none", log_config=None, **tls,
                     )
-                    ReadyServer(config, profile, state).run(sockets=[listener])
+                    try:
+                        ReadyServer(config, profile, state).run(sockets=[listener])
+                    finally:
+                        stop_cleanup.set()
             finally:
                 engine.dispose()
     except (OSError, ValueError, sqlite3.Error) as error:

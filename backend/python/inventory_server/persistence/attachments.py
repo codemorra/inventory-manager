@@ -1,4 +1,9 @@
-"""Managed file metadata rows of one account (references only; the bytes and their checks belong to branch 09)."""
+"""Managed file metadata rows of one account.
+
+An attachment with a hash holds the account's stored original through an ``attachment`` reference
+(``inventory_server.files``), written and dropped in the same transaction as the row; an attachment
+whose original the server does not hold is refused.
+"""
 
 from collections.abc import Iterable
 
@@ -6,6 +11,7 @@ from sqlalchemy import Connection, case, insert, select, update
 
 from inventory_domain.records import Attachment
 
+from ..files import add_reference, remove_references
 from ..schema import inventory_attachments as attachments
 from .common import binary, next_ordinal
 
@@ -25,8 +31,10 @@ class ServerAttachments:
         return (attachments.c.account_id == self.account, *conditions)
 
     def _remove(self, deleted_at: str, *conditions) -> None:
-        # Clearing the metadata keeps tombstones free of user content; the purge flag stays unset so storage
-        # cleanup can still find and remove the original.
+        removed = self.db.execute(select(attachments.c.id).where(*self._where(*conditions))).scalars().all()
+        remove_references(self.db, self.account, "attachment", removed)
+        # Clearing the metadata keeps tombstones free of user content; the purge flag stays unset as in Local,
+        # whose port contract it is; on the server the dropped reference lets file cleanup release the original.
         self.db.execute(
             update(attachments).where(*self._where(*conditions)).values(
                 filename="", media_type="", byte_size=0, sha256=None, updated_at=deleted_at, deleted_at=deleted_at
@@ -49,6 +57,13 @@ class ServerAttachments:
         return tuple(Attachment(**row._mapping) for row in rows)
 
     def add(self, attachment: Attachment) -> Attachment:
+        """Insert the row and hold its original.
+
+        Raises:
+            FileError: ``file_not_found`` or ``hash_mismatch`` when the server does not hold the original.
+        """
+        if attachment.sha256 is not None:
+            add_reference(self.db, self.account, attachment.sha256, "attachment", attachment.id, attachment.byte_size)
         self.db.execute(insert(attachments).values(
             account_id=self.account, id=attachment.id, inventory_id=attachment.inventory_id,
             field_id=attachment.field_id, item_id=attachment.item_id, filename=attachment.filename,

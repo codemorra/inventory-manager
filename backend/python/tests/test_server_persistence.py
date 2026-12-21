@@ -23,7 +23,11 @@ from inventory_domain.views import list_views, read_view, update_view
 from inventory_domain.options import create_option, delete_option, rename_option
 from inventory_domain.records import Group, Inventory, Option, Template
 from inventory_domain.templates import create_template, delete_template, instantiate_template, update_template
-from inventory_server.database import prepare_database
+from sqlalchemy import insert, select
+
+from inventory_server.database import prepare_database, write_connection
+from inventory_server.files import FileError
+from inventory_server.schema import file_instances, file_references
 from inventory_server.persistence import ServerStore
 from inventory_server.root import ServerPaths
 from inventory_server.store import GenerationChanged, UnknownAccount
@@ -34,6 +38,21 @@ from parity import (
 from server_dialects import PostgresDatabase, SqliteDatabase, add_account, new_id, requires_postgresql
 
 STAMP = "2026-01-01T00:00:00.000Z"
+STAGED_FILES = range(1, 5)
+
+
+def staged_hash(number: int) -> str:
+    return f"{number:02x}" * 32
+
+
+def store_originals(engine, account: str) -> None:
+    """Record the originals the staged test files refer to as published, as an upload would."""
+    with write_connection(engine) as connection, connection.begin():
+        for number in STAGED_FILES:
+            connection.execute(insert(file_instances).values(
+                account_id=account, id=new_id(), sha256=staged_hash(number), byte_size=10 * number, state="published",
+                created_at=STAMP,
+            ))
 
 
 def group_inventory_template_operations() -> list:
@@ -165,7 +184,7 @@ def item_file_view_operations() -> list:
 
     def stage(number: int):
         return lambda tx: stage_attachment(
-            tx, s["inv"].id, s["file"].id, file_id(number), f"f{number}.txt", "text/plain", 10 * number, "ab" * 32
+            tx, s["inv"].id, s["file"].id, file_id(number), f"f{number}.txt", "text/plain", 10 * number, staged_hash(number)
         )
 
     return [
@@ -403,6 +422,7 @@ class PersistenceTests:
         self.engine_ = self.engine()
         prepare_database(self.engine_)
         self.account = add_account(self.engine_)
+        store_originals(self.engine_, self.account)
         self.store = ServerStore(self.engine_, self.account, 1)
 
     def test_groups_inventories_and_templates_match_the_local_adapter(self) -> None:
@@ -436,6 +456,35 @@ class PersistenceTests:
         errors = [entry["error"] for entry in actual if isinstance(entry, dict) and set(entry) == {"error"}]
         self.assertIn("inventory_item_conflict", errors)
         self.assertGreaterEqual(len(errors), 4)
+
+    def references(self) -> list[tuple[str, str]]:
+        with self.engine_.connect() as connection:
+            return sorted(connection.execute(
+                select(file_references.c.holder_kind, file_references.c.holder_id).where(file_references.c.account_id == self.account)
+            ).tuples())
+
+    def test_attachments_hold_their_stored_originals_until_their_row_is_deleted(self) -> None:
+        with self.store.transaction(write=True) as tx:
+            inventory = create_inventory(tx, {"name": "Stock", "description": None, "group_id": None})
+            files = create_field(tx, inventory.id, field("File", "attachment"))
+            first, second = (
+                stage_attachment(tx, inventory.id, files.id, new_id(), "a.txt", "text/plain", 10, staged_hash(1)).id
+                for _ in range(2)
+            )
+        self.assertEqual(self.references(), sorted([("attachment", first), ("attachment", second)]))
+        for size, sha256, code in ((10, "ee" * 32, "file_not_found"), (11, staged_hash(1), "hash_mismatch")):
+            with self.subTest(code=code):
+                with self.assertRaises(FileError) as refused, self.store.transaction(write=True) as tx:
+                    stage_attachment(tx, inventory.id, files.id, new_id(), "b.txt", "text/plain", size, sha256)
+                self.assertEqual(refused.exception.code, code)
+                with self.store.transaction() as tx:
+                    self.assertEqual(len(tx.attachments.for_inventory(inventory.id)), 2)
+        with self.store.transaction(write=True) as tx:
+            discard_attachment(tx, inventory.id, files.id, first)
+        self.assertEqual(self.references(), [("attachment", second)])
+        with self.store.transaction(write=True) as tx:
+            delete_field(tx, inventory.id, files.id)
+        self.assertEqual(self.references(), [])
 
     def prepared_rows(self) -> dict:
         """An inventory with a number field, an automatic ID field and one row."""
@@ -629,6 +678,11 @@ class PostgresPersistenceTests(PersistenceTests, PostgresDatabase, unittest.Test
             self.assertEqual(tx.groups.list(), [])
             self.assertEqual(tx.inventories.list()[0].group_id, None)
 
+    def account_with_originals(self) -> str:
+        account = add_account(self.engine_)
+        store_originals(self.engine_, account)
+        return account
+
     def test_the_same_operations_in_two_accounts_give_equal_results_and_no_cross_effects(self) -> None:
         # Deterministic IDs make every external ID equal in both accounts of a pair.
         for operations in (
@@ -636,7 +690,7 @@ class PostgresPersistenceTests(PersistenceTests, PostgresDatabase, unittest.Test
             configuration_operations, item_file_view_operations,
         ):
             with self.subTest(operations.__name__):
-                first_store, second_store = (ServerStore(self.engine_, add_account(self.engine_), 1) for _ in range(2))
+                first_store, second_store = (ServerStore(self.engine_, self.account_with_originals(), 1) for _ in range(2))
                 self.assertEqual(observe(first_store, operations()), observe(second_store, operations()))
         first_store, second_store = (ServerStore(self.engine_, add_account(self.engine_), 1) for _ in range(2))
         observe(first_store, group_inventory_template_operations())
