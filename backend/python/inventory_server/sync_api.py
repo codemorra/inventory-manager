@@ -1,0 +1,126 @@
+"""Sync routes of the device API under ``/api/v1/sync/``.
+
+JSON messages of sync contract 1 (``contracts/sync/spec.md`` section 11): every request authenticates
+with the device bearer and works on the device's own account only. A message body is read completely
+before any database work and parsed strictly (``parse_message``); requests without a body name the
+contract in the query. Answers carry ``contract``; a refusal is ``{"status": "error", "error": code, …}``
+with an HTTP status by what the device does next. Authentication and revocation keep the device API's
+``401``.
+"""
+
+import logging
+import sqlite3
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import Response
+from sqlalchemy.exc import OperationalError
+from starlette.concurrency import run_in_threadpool
+
+from inventory_domain.sync.canonical import ContractError, parse_message
+from inventory_domain.sync.protocol import ERRORS
+
+from . import sync_service
+from .devices import Device
+from .sync_service import CONTRACTS, Answer, error
+
+logger = logging.getLogger("inventory_server.sync")
+# HTTP status by the next step of an error code (``protocol.ERRORS``): the device must fix or update
+# itself (400), its binding, cursor or read set is no longer valid (410), the confirmed state
+# conflicts with the request (409), or the server is busy (503).
+STATUS_BY_ACTION = {
+    "fix": 400, "update": 400, "rebind": 410, "snapshot": 410, "restart-snapshot": 410, "retry": 503,
+}
+CONFLICT = 409
+RETRY_SECONDS = 1
+# PostgreSQL states of a lock wait or serialization conflict that a retry resolves.
+BUSY_STATES = {"55P03", "40001", "40P01"}
+
+
+def respond(answer: Answer) -> Response:
+    code = answer.error
+    status = 200 if code is None else STATUS_BY_ACTION.get(ERRORS.get(code, ""), CONFLICT)
+    headers = {"Retry-After": str(RETRY_SECONDS)} if code == "busy" else None
+    return Response(answer.body(), status_code=status, media_type="application/json", headers=headers)
+
+
+def _busy(failure: OperationalError) -> bool:
+    driver = failure.orig
+    if isinstance(driver, sqlite3.OperationalError):
+        return driver.sqlite_errorcode & 0xFF == sqlite3.SQLITE_BUSY
+    return getattr(driver, "sqlstate", None) in BUSY_STATES
+
+
+async def _message(request: Request) -> dict | Answer:
+    """The parsed message body, or the refusal of a malformed one or an unsupported contract."""
+    try:
+        message = parse_message(await request.body())
+    except ContractError:
+        return error("invalid-message")
+    if not isinstance(message, dict):
+        return error("invalid-message")
+    contract = message.get("contract")
+    if not isinstance(contract, int) or isinstance(contract, bool) or contract < 1:
+        return error("invalid-message")
+    return message
+
+
+def _contract(request: Request) -> Answer | None:
+    """Refuse a body-less request whose ``contract`` query parameter is missing or unsupported."""
+    value = request.query_params.get("contract")
+    if value is None or not value.isdigit() or len(value) > 16:
+        return error("invalid-message")
+    if int(value) not in CONTRACTS:
+        return error("unsupported-contract", contracts=list(CONTRACTS))
+    return None
+
+
+def add_sync_routes(router: APIRouter, engine, current_device) -> None:
+    """Add the sync routes to the device ``router``.
+
+    Args:
+        engine: The server database.
+        current_device: The dependency that authenticates the device bearer.
+    """
+
+    def finish(device: Device, route: str, answer: Answer) -> Response:
+        if answer.error is not None:
+            logger.info(
+                "Sync request refused", extra={"account": device.account_id, "device": device.id, "route": route, "error": answer.error},
+            )
+        return respond(answer)
+
+    async def run(device: Device, route: str, work, *args) -> Response:
+        try:
+            answer = await run_in_threadpool(work, *args)
+        except OperationalError as failure:
+            if not _busy(failure):
+                raise
+            answer = error("busy")
+        return finish(device, route, answer)
+
+    @router.post("/sync/hello")
+    async def hello(request: Request, device: Device = Depends(current_device)) -> Response:
+        message = await _message(request)
+        if isinstance(message, Answer):
+            return finish(device, "hello", message)
+        return await run(device, "hello", sync_service.hello, engine, device, message)
+
+    @router.get("/sync/feed")
+    async def feed(request: Request, device: Device = Depends(current_device)) -> Response:
+        refused = _contract(request)
+        if refused is not None:
+            return finish(device, "feed", refused)
+        return await run(device, "feed", sync_service.feed_page, engine, device.account_id, request.query_params.get("cursor"))
+
+    @router.get("/sync/snapshot")
+    async def snapshot(request: Request, device: Device = Depends(current_device)) -> Response:
+        refused = _contract(request)
+        page = request.query_params.get("page", "1")
+        if refused is None and (not page.isdigit() or len(page) > 9 or int(page) < 1):
+            refused = error("invalid-message")
+        if refused is not None:
+            return finish(device, "snapshot", refused)
+        return await run(
+            device, "snapshot", sync_service.snapshot_page, engine, device.account_id, request.query_params.get("snapshot"),
+            int(page),
+        )

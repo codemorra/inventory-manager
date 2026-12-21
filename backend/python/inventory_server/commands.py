@@ -1,4 +1,5 @@
-"""Operator commands of the Sync server (``bootstrap``, ``account …``, ``device …``, ``pairing-code create``).
+"""Operator commands of the Sync server (``bootstrap``, ``account …``, ``device …``, ``pairing-code create``,
+``sync status``).
 
 Commands work directly on the database through the account and device services. They take no root lock, so
 they also work while the server runs, but they refuse a Local root, a missing database and a schema
@@ -14,7 +15,7 @@ from typing import TextIO
 
 from sqlalchemy import Engine
 
-from . import accounts, devices
+from . import accounts, devices, sync_service
 from .accounts import Account, AccountError
 from .configuration import ServerConfiguration
 from .database import create_database_engine, schema_status
@@ -67,6 +68,12 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
     pairing_actions = pairing.add_subparsers(dest="action", metavar="ACTION", required=True)
     pairing_actions.add_parser(
         "create", parents=[common], help="Create a single-use pairing code, valid for ten minutes.",
+    ).add_argument("account", help="Account ID or name")
+
+    sync = commands.add_parser("sync", help="Inspect the sync state of an account.")
+    sync_actions = sync.add_subparsers(dest="action", metavar="ACTION", required=True)
+    sync_actions.add_parser(
+        "status", parents=[common], help="Show the feed bounds and every device's sync state in the current generation.",
     ).add_argument("account", help="Account ID or name")
 
 
@@ -122,6 +129,9 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
                 revoked = devices.revoke(engine, account.id, args.device)
                 print(f"Revoked device {revoked.id} ({revoked.name}) of account {account.id}.", file=stdout)
             return
+        if args.command == "sync":
+            _print_sync_status(sync_service.sync_status(engine, account.id), stdout)
+            return
         if args.command == "pairing-code":
             created = devices.create_pairing_code(engine, account.id)
             print(f"Pairing code for {account.name}: {created.code} (valid until {created.expires_at})", file=stdout)
@@ -144,6 +154,20 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
         print(_describe(result), file=stdout)
     finally:
         engine.dispose()
+
+
+def _print_sync_status(status: sync_service.SyncStatus, stdout: TextIO) -> None:
+    print(
+        f"generation: {status.generation}\nhead: {status.head}\nretained after: {status.retained_after}", file=stdout,
+    )
+    print("device\tname\tconfirmed position\tlast sequence\tlower bound\tlast confirmation", file=stdout)
+    for device in status.devices:
+        name = f"{device.name} (revoked)" if device.revoked else device.name
+        print(
+            f"{device.device_id}\t{name}\t{device.confirmed_position}\t{device.last_sequence}\t{device.lower_bound}\t"
+            f"{device.confirmed_at or '-'}",
+            file=stdout,
+        )
 
 
 def report(error: Exception, stderr: TextIO = sys.stderr) -> int:

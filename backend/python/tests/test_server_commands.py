@@ -7,8 +7,10 @@ import unittest
 
 from sqlalchemy import text
 
-from inventory_server import accounts
+from inventory_server import accounts, devices
 from inventory_server.database import prepare_database
+from inventory_server.store import ObjectChange, account_transaction
+from inventory_server.sync_service import register_device
 
 from server_dialects import PYTHON, PostgresDatabase, SqliteDatabase, requires_postgresql, run, serving
 
@@ -43,6 +45,24 @@ class CommandTests:
             self.assertExit(self.command("account", "rename", "home", "main"), 0, "name: main")
             self.assertExit(self.command("account", "lock", "main"), 0, "status: locked")
             self.assertExit(self.command("account", "unlock", "main"), 0, "status: active")
+
+    def test_sync_status_shows_the_feed_bounds_and_each_devices_sync_state(self) -> None:
+        home = accounts.bootstrap(self.db, "Home")
+        paired = devices.redeem(self.db, devices.create_pairing_code(self.db, home.id).code, "Phone")
+        with account_transaction(self.db, home.id, 1) as transaction:
+            register_device(transaction.connection, home.id, paired.device.id, 1)
+            transaction.publish([ObjectChange("group", {"kind": "group", "id": paired.device.id, "name": "g"})])
+        run(self.db, "UPDATE sync_devices SET last_sequence = 4, lower_bound = 2, confirmed_position = 1, confirmed_at = :n",
+            n="2026-12-21T10:00:00.000Z")
+        devices.revoke(self.db, home.id, paired.device.id)
+        result = self.command("sync", "status", "home")
+        self.assertExit(result, 0)
+        self.assertEqual(result.stdout.splitlines(), [
+            "generation: 1", "head: 1", "retained after: 0",
+            "device\tname\tconfirmed position\tlast sequence\tlower bound\tlast confirmation",
+            f"{paired.device.id}\tPhone (revoked)\t1\t4\t2\t2026-12-21T10:00:00.000Z",
+        ])
+        self.assertExit(self.command("sync", "status", "nobody"), 1, "account_not_found")
 
     def test_usage_errors_exit_with_2_and_change_nothing(self) -> None:
         self.assertExit(self.command("account", "delete", "x"), 2, "--confirm")

@@ -14,7 +14,8 @@ from sqlalchemy import (
 
 # Bumped only when the schema family changes incompatibly; a database of another family is refused.
 SCHEMA_FAMILY = 1
-OBJECT_KINDS = ("group", "inventory", "field", "option", "template", "item", "attachment")
+# Object kinds in their business order; ``case`` holds the open and resolved cases of the merge (migration 0006).
+OBJECT_KINDS = ("group", "inventory", "field", "option", "template", "item", "attachment", "case")
 SQLITE_SINGLE_ACCOUNT_INDEX = "uq_accounts_single_account"
 
 metadata = MetaData()
@@ -57,6 +58,9 @@ account_data = Table(
     CheckConstraint("retained_after >= 0 AND retained_after <= feed_head", name="ck_account_data_retained"),
 )
 
+# The confirmed state of an account (migration 0006): one canonical document per object, its content
+# hash and revision; deleted objects keep a tombstone document. Every confirmed change is one feed
+# entry with the documents before and after it; ``commit_start`` is the first position of its commit.
 objects = Table(
     "objects", metadata,
     Column("account_id", String(36), nullable=False),
@@ -64,12 +68,15 @@ objects = Table(
     Column("id", String(36), nullable=False),
     Column("revision", Integer, nullable=False),
     Column("deleted", Integer, nullable=False, server_default="0"),
+    Column("document", Text, nullable=False),
+    Column("content_hash", String(64), nullable=False),
     PrimaryKeyConstraint("account_id", "kind", "id", name="pk_objects"),
     ForeignKeyConstraint(["account_id"], ["accounts.id"], name="fk_objects_account"),
     CheckConstraint("length(id) = 36 AND id = lower(id)", name="ck_objects_uuid"),
     CheckConstraint("kind IN (" + ", ".join(f"'{kind}'" for kind in OBJECT_KINDS) + ")", name="ck_objects_kind"),
     CheckConstraint("revision >= 1", name="ck_objects_revision"),
     CheckConstraint("deleted IN (0, 1)", name="ck_objects_deleted"),
+    CheckConstraint("length(content_hash) = 64", name="ck_objects_hash"),
 )
 
 feed_entries = Table(
@@ -80,6 +87,10 @@ feed_entries = Table(
     Column("kind", String(16), nullable=False),
     Column("object_id", String(36), nullable=False),
     Column("revision", Integer, nullable=False),
+    Column("commit_start", Integer, nullable=False),
+    Column("before_document", Text),
+    Column("after_document", Text, nullable=False),
+    Column("committed_at", String(24), nullable=False),
     PrimaryKeyConstraint("account_id", "generation", "position", name="pk_feed_entries"),
     ForeignKeyConstraint(["account_id"], ["account_data.account_id"], name="fk_feed_entries_account_data"),
     ForeignKeyConstraint(
@@ -89,8 +100,9 @@ feed_entries = Table(
     CheckConstraint("generation >= 1", name="ck_feed_entries_generation"),
     CheckConstraint("position >= 1", name="ck_feed_entries_position"),
     CheckConstraint("revision >= 1", name="ck_feed_entries_revision"),
+    CheckConstraint("commit_start >= 1 AND commit_start <= position", name="ck_feed_entries_commit"),
+    Index("ix_feed_entries_object", "account_id", "generation", "kind", "object_id", "position"),
 )
-
 
 # Inventory domain (migration 0002): Local's tables with ``account_id`` in every key.
 
@@ -330,4 +342,42 @@ file_references = Table(
     ),
     Index("ix_file_references_holder", "account_id", "holder_kind", "holder_id"),
     Index("ix_file_references_expiry", "expires_at"),
+)
+
+
+# Sync state of a device per account data generation (migration 0006): the last applied operation
+# sequence, the receipt lower bound and the feed position the device confirmed it applied.
+sync_devices = Table(
+    "sync_devices", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("device_id", String(36), nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("last_sequence", BigInteger, nullable=False),
+    Column("lower_bound", BigInteger, nullable=False),
+    Column("confirmed_position", Integer, nullable=False),
+    Column("confirmed_at", String(24)),
+    PrimaryKeyConstraint("account_id", "device_id", "generation", name="pk_sync_devices"),
+    ForeignKeyConstraint(["account_id"], ["account_data.account_id"], name="fk_sync_devices_account_data"),
+    ForeignKeyConstraint(["device_id"], ["devices.id"], name="fk_sync_devices_device"),
+    CheckConstraint("generation >= 1", name="ck_sync_devices_generation"),
+    CheckConstraint("lower_bound >= 0 AND lower_bound <= last_sequence", name="ck_sync_devices_sequence"),
+    CheckConstraint("confirmed_position >= 0", name="ck_sync_devices_position"),
+)
+
+# The stored response of every applied device operation above the device's lower bound.
+sync_receipts = Table(
+    "sync_receipts", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("device_id", String(36), nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("sequence", BigInteger, nullable=False),
+    Column("payload_sha256", String(64), nullable=False),
+    Column("response", Text, nullable=False),
+    PrimaryKeyConstraint("account_id", "device_id", "generation", "sequence", name="pk_sync_receipts"),
+    ForeignKeyConstraint(
+        ["account_id", "device_id", "generation"],
+        ["sync_devices.account_id", "sync_devices.device_id", "sync_devices.generation"], name="fk_sync_receipts_device",
+    ),
+    CheckConstraint("sequence >= 1", name="ck_sync_receipts_sequence"),
+    CheckConstraint("length(payload_sha256) = 64", name="ck_sync_receipts_hash"),
 )

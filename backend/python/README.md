@@ -65,7 +65,7 @@ command-line option wins over its variable:
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `inventory_domain`                                   | Typed records, input rules, numbering, ordering and revision rules, persistence ports (`ports.py`). No SQL, files or process state.                                                               |
 | `inventory_domain.sync`                              | Sync contract rules (`contracts/sync/spec.md`): canonical bytes, content hashes, object documents, three-way merge, open cases and protocol decisions. Checked against `contracts/sync/vectors/`. |
-| `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness, accounts and operator commands.                                                                        |
+| `inventory_server`                                   | Sync server: configuration, root checks and lock, structured logs, liveness and readiness, accounts, devices, files, sync service and operator commands.                                          |
 | `inventory_local.sqlite`                             | Port implementation on the unchanged Drizzle schema.                                                                                                                                              |
 | `inventory_local.routes`, `inventory_local.contract` | FastAPI routes and the Express HTTP conventions.                                                                                                                                                  |
 | `inventory_local` (other modules)                    | Root lock, configuration, migrations, managed originals, v1 exchange, backups, restore, automatic backups, settings, storage relocation, update checks, logs and process control.                 |
@@ -103,8 +103,8 @@ The server serves HTTPS itself, or plain HTTP on a loopback address, or plain HT
 trusted proxies; any other plain listener refuses to start. Behind proxies every `/api/` request
 must arrive forwarded as `https` (`403 https_required` otherwise), so device credentials never
 cross a network unencrypted. API responses are `Cache-Control: no-store`, request bodies are
-limited to 64 KiB (except streamed upload bodies, see "Server files") and errors are
-`{"detail": {"code", "message"}}`.
+limited to 64 KiB (sync messages to 16 MiB, streamed upload bodies not at all, see "Server files")
+and errors are `{"detail": {"code", "message"}}` (sync answers have their own shape, see "Sync service").
 
 The database URL has no command-line option, because arguments are visible in process listings;
 it never appears in logs, errors or readiness answers. Logs are one JSON object per line in
@@ -126,11 +126,14 @@ database was accepted. Several server processes may share a PostgreSQL database;
 start is serialized by an advisory lock.
 
 Writes go through `inventory_server.store.account_transaction(engine, account_id, generation)`.
-It locks the account's data row (a row lock on PostgreSQL, the write lock on SQLite), rejects a wrong
-generation (`generation-changed`), checks the expected revision of every object (`precondition-failed`
-names each difference, and nothing is written), assigns new object revisions and the next feed
-positions in commit order, and commits or rolls back everything together; the block's own
-`connection` is available for the domain rows that branch 06a writes in the same transaction.
+It locks the account's data row (a row lock on PostgreSQL, the write lock on SQLite) and rejects a
+wrong generation (`generation-changed`). `publish` stores each new object document as canonical
+text with its content hash and next revision in `objects` and appends a feed entry with the
+documents before and after it at the next position; all entries of one transaction form one
+commit. Everything commits or rolls back together, so feed positions are contiguous per account
+and generation and follow commit order. Writers that also check the device or hold originals lock
+the account data first, then the device (`devices.require_device`), then file rows. The block's
+own `connection` is available for further rows of the same transaction.
 
 ## Server persistence of the domain
 
@@ -190,6 +193,7 @@ python -m inventory_server.sync --data-root /srv/inventory account list
 | `account delete ACCOUNT --confirm NAME`               | Delete the account, all its data and originals      |
 | `pairing-code create ACCOUNT`                         | Single-use pairing code, valid for ten minutes      |
 | `device list ACCOUNT`, `device revoke ACCOUNT DEVICE` | Devices with ID, name and times; revoke one at once |
+| `sync status ACCOUNT`                                 | Feed bounds and each device's sync state            |
 
 `ACCOUNT` is an ID or a name. Commands read the same options and variables as the server, take no
 root lock (they also work while the server runs), and refuse a Local root, a missing database and
@@ -210,6 +214,37 @@ write transaction: a revocation or lock committed after the request was authenti
 write, and one committed later waits for it. Failed pairings (10) and device authentications (20)
 are limited per client address in 10 minutes (`429`). Logs name accounts, devices and client
 addresses, never codes, secrets or authorization headers.
+
+## Sync service
+
+Devices synchronize with JSON messages of sync contract 1 (`contracts/sync/spec.md` section 11)
+under `/api/v1/sync/`, authenticated with the device bearer; the account always comes from the
+credential. The confirmed state of an account is its `objects` table: one canonical document per
+object (tombstones for deleted ones, cases as objects of kind `case`), stored byte-exactly with
+members the server does not know (migration 0006). The 06a domain tables are not written by sync.
+
+| Request                                                  | Answer                                                                                       |
+| -------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| `POST /api/v1/sync/hello` `{"contract", "contracts", …}` | Handshake (`ok` registers the device for the current generation)                             |
+| `GET /api/v1/sync/snapshot?contract=1`                   | Page 1 of a snapshot at the current head: `snapshot`, `page`, `last`, `objects`              |
+| `GET /api/v1/sync/snapshot?contract=1&snapshot=…&page=N` | Page N of that snapshot; the last page carries `cursor` and `position`                       |
+| `GET /api/v1/sync/feed?contract=1&cursor=…`              | Objects changed after the cursor as of the page end: `objects`, `cursor`, `position`, `head` |
+
+Limits announced in the handshake: 500 objects per batch, 1000 objects per page, 16 MiB per
+message. Message bodies are parsed strictly (duplicate members, `NaN`, nesting beyond 64 levels
+are `invalid-message`); requests without a body name the contract in the query. Every answer
+carries `contract`; refusals are `{"status": "error", "error": code, …}` with `400` (fix or
+update the device), `410` (binding, cursor or snapshot no longer valid), `409` (state conflict)
+or `503 busy` with `Retry-After`; a missing or revoked credential stays `401`. Cursor and
+snapshot errors carry `head` and `retained_after`. Feed pages end after whole commits and hold at
+most 1000 objects unless one commit changed more. A snapshot is the state at a fixed head,
+rebuilt per page from the current documents and the feed entries after that head, each page in
+its own short read transaction; it expires (`snapshot-expired`) once entries after its head are
+compacted. Feed and snapshot of another account's data are answered like unknown data.
+
+`sync status ACCOUNT` shows the generation, the feed head, `retained_after` and, per device of
+the current generation, the confirmed position, last sequence, receipt lower bound and last
+confirmation. Logs name account, device and error code, never credentials or content.
 
 ## Server files
 

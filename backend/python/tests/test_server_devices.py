@@ -156,7 +156,7 @@ class DeviceTests:
                 with self.assertRaises(DeviceRevoked):
                     with account_transaction(self.db, self.home.id, 1) as transaction:
                         devices.require_device(transaction.connection, self.home.id, device.id)
-                        transaction.publish([ObjectChange("item", new_id(), None)])
+                        transaction.publish([ObjectChange("group", {"kind": "group", "id": new_id(), "name": "g"})])
                 with self.db.connect() as connection:
                     self.assertEqual(connection.execute(text("SELECT count(*) FROM objects")).scalar_one(), 0)
                 if restart:
@@ -164,7 +164,7 @@ class DeviceTests:
         device = devices.authenticate(self.db, f"Bearer {paired['credential']}")
         with account_transaction(self.db, self.home.id, 1) as transaction:
             devices.require_device(transaction.connection, self.home.id, device.id)
-            transaction.publish([ObjectChange("item", new_id(), None)])
+            transaction.publish([ObjectChange("group", {"kind": "group", "id": new_id(), "name": "g"})])
 
     def test_failed_pairings_and_device_logins_are_limited_per_address(self) -> None:
         for _ in range(PAIRING_FAILURES_PER_ADDRESS):
@@ -264,7 +264,7 @@ class PostgresDeviceTests(DeviceTests, PostgresDatabase, unittest.TestCase):
                 connection.execute(text("SET LOCAL lock_timeout = '200ms'"))
                 with self.assertRaises(OperationalError):
                     connection.execute(text("UPDATE devices SET revoked_at = 'x' WHERE id = :d"), {"d": device.id})
-            transaction.publish([ObjectChange("item", new_id(), None)])
+            transaction.publish([ObjectChange("group", {"kind": "group", "id": new_id(), "name": "g"})])
         devices.revoke(other, self.home.id, device.id)
         self.assertIsNone(devices.authenticate(self.db, f"Bearer {paired['credential']}"))
 

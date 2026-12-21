@@ -1,7 +1,7 @@
 """Device API of the Sync server under ``/api/v1/``.
 
 A device pairs anonymously with a pairing code from the operator CLI and then uses only the device
-routes with ``Authorization: Bearer <device-id>.<secret>``. The account comes only from the verified
+routes (file transfers in ``transfers``, sync in ``sync_api``) with ``Authorization: Bearer <device-id>.<secret>``. The account comes only from the verified
 device credential, re-read on every request. Failed pairings and device authentications are limited
 per client address (a forwarded one only from a trusted proxy). Errors and headers follow ``http``.
 """
@@ -23,6 +23,7 @@ from .configuration import DEFAULT_MAX_TRANSFERS
 from .devices import Device, DeviceRevoked
 from .files import FileStore
 from .http import ApiError, error_response
+from .sync_api import add_sync_routes
 from .transfers import TransferSlots, add_file_routes
 
 WINDOW_SECONDS = 600
@@ -149,6 +150,7 @@ def device_router(access: Access) -> APIRouter:
         return {"credential": credential}
 
     add_file_routes(router, access.files, access.slots, current_device)
+    add_sync_routes(router, access.engine, current_device)
     return router
 
 
