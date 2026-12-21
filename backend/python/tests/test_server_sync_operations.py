@@ -55,8 +55,8 @@ def batch(base_position: int, *changes: dict, base: dict | None = None, **member
     return payload
 
 
-class OperationTests(SyncFixture):
-    """Operation rules of both dialects; mixed with a database class."""
+class OperationFixture(SyncFixture):
+    """A registered device that sends operations; mixed with a database class."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -105,6 +105,10 @@ class OperationTests(SyncFixture):
         device = self.pair(self.home.id)
         self.assertEqual(self.hello(device=device)[0], 200)
         return device
+
+
+class OperationTests(OperationFixture):
+    """Operation rules of both dialects; mixed with a database class."""
 
     # Receipts.
 

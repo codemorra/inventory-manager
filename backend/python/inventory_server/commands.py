@@ -73,7 +73,7 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
     sync = commands.add_parser("sync", help="Inspect the sync state of an account.")
     sync_actions = sync.add_subparsers(dest="action", metavar="ACTION", required=True)
     sync_actions.add_parser(
-        "status", parents=[common], help="Show the feed bounds and every device's sync state in the current generation.",
+        "status", parents=[common], help="Show the feed bounds, open cases and every device's sync state in the current generation.",
     ).add_argument("account", help="Account ID or name")
 
 
@@ -158,7 +158,9 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
 
 def _print_sync_status(status: sync_service.SyncStatus, stdout: TextIO) -> None:
     print(
-        f"generation: {status.generation}\nhead: {status.head}\nretained after: {status.retained_after}", file=stdout,
+        f"generation: {status.generation}\nhead: {status.head}\nretained after: {status.retained_after}\n"
+        f"open cases: {status.open_cases}",
+        file=stdout,
     )
     print("device\tname\tconfirmed position\tlast sequence\tlower bound\tlast confirmation", file=stdout)
     for device in status.devices:

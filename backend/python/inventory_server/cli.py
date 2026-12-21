@@ -14,7 +14,7 @@ from contextlib import closing
 import uvicorn
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import commands
+from . import commands, sync_compaction
 from .api import Access
 from .files import FileStore
 from .transfers import TransferSlots
@@ -90,6 +90,10 @@ def parser_for(profile: Profile) -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-transfers", type=int, help="Uploads and downloads running at once (default: INVENTORY_MAX_TRANSFERS, else 16)",
     )
+    parser.add_argument(
+        "--feed-retention-days", type=int,
+        help="Days sync feed entries are kept at most (default: INVENTORY_FEED_RETENTION_DAYS, else 90; at least 1)",
+    )
     # After a command name the root option may follow again; SUPPRESS keeps a value given before it.
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--data-root", default=argparse.SUPPRESS, help="Application root (default: INVENTORY_DATA_DIR)")
@@ -137,9 +141,14 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 files = FileStore(engine, paths, configuration.free_space_reserve)
                 files.recover()
                 files.cleanup()
+                sync_compaction.compact(engine, configuration.feed_retention_days)
                 stop_cleanup = threading.Event()
                 threading.Thread(
                     target=files.maintain, args=(stop_cleanup,), name="file-cleanup", daemon=True,
+                ).start()
+                threading.Thread(
+                    target=sync_compaction.maintain, args=(engine, configuration.feed_retention_days, stop_cleanup),
+                    name="feed-compaction", daemon=True,
                 ).start()
                 access = Access(engine, files, TransferSlots(configuration.max_transfers))
                 app = create_app(

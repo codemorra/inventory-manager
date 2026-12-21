@@ -304,7 +304,7 @@ class SyncTests(SyncFixture):
         self.hello()
         self.publish(group(new_id()))
         status = sync_service.sync_status(self.db, self.home.id)
-        self.assertEqual((status.generation, status.head, status.retained_after), (1, 1, 0))
+        self.assertEqual((status.generation, status.head, status.retained_after, status.open_cases), (1, 1, 0, 0))
         self.assertEqual(
             [(d.device_id, d.name, d.revoked, d.confirmed_position, d.last_sequence, d.lower_bound, d.confirmed_at)
              for d in status.devices],

@@ -98,6 +98,7 @@ changes anything, and a second server on the same root is refused by its exclusi
 | —                                   | `INVENTORY_TRUSTED_PROXIES`                         | Comma-separated proxy addresses or networks whose `X-Forwarded-For`/`-Proto` are used     |
 | `--free-space-reserve`              | `INVENTORY_FREE_SPACE_RESERVE`                      | Bytes uploads leave free on the originals' file system, default 1 GiB (1073741824)        |
 | `--max-transfers`                   | `INVENTORY_MAX_TRANSFERS`                           | Uploads and downloads running at once, default 16 (1–1024)                                |
+| `--feed-retention-days`             | `INVENTORY_FEED_RETENTION_DAYS`                     | Days sync feed entries are kept at most, default 90 (1–36500)                             |
 
 The server serves HTTPS itself, or plain HTTP on a loopback address, or plain HTTP behind the
 trusted proxies; any other plain listener refuses to start. Behind proxies every `/api/` request
@@ -229,6 +230,7 @@ members the server does not know (migration 0006). The 06a domain tables are not
 | `GET /api/v1/sync/snapshot?contract=1`                                                                            | Page 1 of a snapshot at the current head: `snapshot`, `page`, `last`, `objects`                                            |
 | `GET /api/v1/sync/snapshot?contract=1&snapshot=…&page=N`                                                          | Page N of that snapshot; the last page carries `cursor` and `position`                                                     |
 | `GET /api/v1/sync/feed?contract=1&cursor=…`                                                                       | Objects changed after the cursor as of the page end: `objects`, `cursor`, `position`, `head`                               |
+| `POST /api/v1/sync/confirm` `{"contract", "cursor", "sequence"}`                                                  | `ok` with the device's confirmed `position` and receipt `lower_bound`                                                      |
 | `POST /api/v1/sync/operations` `{"contract", "device_id", "generation", "sequence", "payload_sha256", "payload"}` | `ok` with `position`, `changed` objects and their revisions, opened or updated `cases`; a replay returns the stored answer |
 
 Limits announced in the handshake: 500 objects per batch, 1000 objects per page, 16 MiB per
@@ -257,7 +259,23 @@ attachments stay until compaction. Refused operations (`invalid-message`, `serve
 `cursor-expired`, `missing-file`, `busy`) write nothing and consume no sequence. The merge loads
 the account's complete state per batch.
 
-`sync status ACCOUNT` shows the generation, the feed head, `retained_after` and, per device of
+A resolution (`type: resolution`, `case_id`, `case_version`, `choice`, and `numbers`, `new_ids`,
+`order_key` where used) is decided against the current state: `applied` publishes the changed
+documents and the resolved case in one commit, holds the originals of attachments it makes live
+(a copied row's attachments reuse the stored original) and drops the case's file references;
+`confirmed`, `superseded`, `stale-case`, `invalid-choice`, `invalid-resolution`, `number-changed`
+and `number-exhausted` are answered as the contract says. All of them are stored as receipts.
+
+A device confirms the cursor it durably applied and the highest sequence whose answer it stored;
+both bounds only move forward and receipts up to the sequence are dropped. Compaction runs at
+startup and every ten minutes, one short transaction per account: `retained_after` advances to the
+lowest confirmed position of the devices that are not revoked and confirmed within
+`--feed-retention-days` (default 90), and past every entry older than that; entries up to it are
+deleted. A deleted attachment releases its original when its deletion entry goes. Objects and
+tombstones, cases with their originals and unconfirmed receipts stay; receipts of revoked devices
+are deleted. A device whose cursor expired reads a snapshot and sends its real base as overrides.
+
+`sync status ACCOUNT` shows the generation, the feed head, `retained_after`, the open cases and, per device of
 the current generation, the confirmed position, last sequence, receipt lower bound and last
 confirmation. Logs name account, device and error code, never credentials or content.
 
