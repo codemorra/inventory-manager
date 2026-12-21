@@ -275,6 +275,40 @@ class RestoreTests:
         self.assertIsNotNone(devices.authenticate(self.db, f"Bearer {paired.credential}"))
         self.assertEqual(len(table_rows(self.db)["objects"]), 1)
 
+    def test_an_archive_of_revision_0008_restores_only_with_empty_domain_tables(self) -> None:
+        self.write(self.home, "tools")
+        archive = self.backup()
+
+        def at_0008(path: Path, group_rows: list[list]) -> Path:
+            """The archive as revision 0008 wrote it: with domain table members, ``inventory_groups`` holding rows."""
+            with zipfile.ZipFile(archive) as source, zipfile.ZipFile(path, "w") as target:
+                manifest = json.loads(source.read(backups.MANIFEST))
+                manifest["schema_revision"] = "0008"
+                for member in manifest["members"]:
+                    target.writestr(member["path"], source.read(member["path"]))
+                for table in backups.RETIRED_TABLES:
+                    rows = group_rows if table == "inventory_groups" else []
+                    data = "".join(json.dumps(row) + "\n" for row in rows).encode()
+                    member = {
+                        "path": f"tables/{table}.jsonl", "bytes": len(data), "sha256": digest(data), "table": table,
+                        "columns": ["account_id", "id"], "rows": len(rows),
+                    }
+                    manifest["members"].append(member)
+                    target.writestr(member["path"], data)
+                target.writestr(backups.MANIFEST, json.dumps(manifest))
+            return path
+
+        with_rows = at_0008(self.root / "rows.zip", [[self.home, new_id()]])
+        before = table_rows(self.db)
+        with self.assertRaisesRegex(backups.BackupError, "inventory_groups holds inventory domain rows"):
+            self.restore("full", with_rows)
+        self.assertEqual(table_rows(self.db), before)
+        restored = self.restore("full", at_0008(self.root / "empty.zip", []))
+        self.assertEqual(restored.accounts, {self.home: 2})
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(), head_revision())
+        self.assertEqual(table_rows(self.db)["objects"], before["objects"])
+
     def test_a_deleted_attachment_keeps_no_original_after_the_restore(self) -> None:
         holder = new_id()
         with account_transaction(self.db, self.home, 1) as transaction:
@@ -370,7 +404,7 @@ class RestoreTests:
         self.assertEqual(restored.accounts, {self.home: 2})
         self.assertEqual(restored.pre_restore.name.split("-")[2], "account")
         rows = table_rows(self.db)
-        for table in ("objects", "inventory_groups", "inventories", "inventory_items"):
+        for table in ("objects",):
             self.assertEqual(rows[table], expected[table], table)
         for table, content in kept.items():
             self.assertEqual(rows[table], content, table)

@@ -51,7 +51,7 @@ from .database import (
 from .files import READ_BUFFER, _fsync_directory, verify
 from .root import ServerPaths, check_root, create_directories, hold_maintenance_lock, hold_root_lock
 from .schema import (
-    account_data, accounts, backup_schedule, devices, feed_entries, file_instances, file_references, file_uploads, inventory_attachments,
+    account_data, accounts, backup_schedule, devices, feed_entries, file_instances, file_references, file_uploads,
     metadata, objects, pairing_codes, server_identity, sync_devices, sync_receipts,
 )
 
@@ -251,13 +251,7 @@ def _apply_rules(work: Connection, kind: str, current: Current | None, credentia
         objects.c.account_id == file_references.c.account_id, objects.c.kind == "attachment",
         objects.c.id == file_references.c.holder_id, objects.c.deleted == 1,
     )
-    bound_attachment = exists().where(
-        inventory_attachments.c.account_id == file_references.c.account_id,
-        inventory_attachments.c.id == file_references.c.holder_id, inventory_attachments.c.deleted_at.is_(None),
-    )
-    work.execute(delete(file_references).where(
-        file_references.c.holder_kind == "attachment", deleted_attachment, ~bound_attachment,
-    ))
+    work.execute(delete(file_references).where(file_references.c.holder_kind == "attachment", deleted_attachment))
     work.execute(delete(file_instances).where(~exists().where(
         file_references.c.account_id == file_instances.c.account_id, file_references.c.instance_id == file_instances.c.id,
     )))

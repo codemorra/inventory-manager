@@ -30,13 +30,9 @@ def counts(engine: Engine, account_id: str) -> dict[str, int]:
     return result
 
 
-def add_domain_rows(engine: Engine, account_id: str) -> None:
-    """An inventory with an item, an object/feed entry and a device with sync state and receipt, written directly."""
-    inventory, item = new_id(), new_id()
-    run(engine, "INSERT INTO inventories (account_id, id, created_at, updated_at, name) VALUES (:a, :i, :n, :n, 'x')",
-        a=account_id, i=inventory, n=STAMP)
-    run(engine, "INSERT INTO inventory_items (account_id, id, created_at, updated_at, inventory_id) VALUES (:a, :i, :n, :n, :v)",
-        a=account_id, i=item, n=STAMP, v=inventory)
+def add_account_rows(engine: Engine, account_id: str) -> None:
+    """An object with a feed entry and a device with sync state and receipt, written directly."""
+    item = new_id()
     add_object(engine, account_id, "item", item)
     run(engine, feed_insert(1, 1, 1), a=account_id, i=item)
     run(engine, "UPDATE account_data SET feed_head = 1 WHERE account_id = :a", a=account_id)
@@ -104,7 +100,7 @@ class AccountTests:
 
     def test_lock_keeps_data_unlock_restores_and_deletion_needs_the_exact_name(self) -> None:
         first = accounts.bootstrap(self.db, "home")
-        add_domain_rows(self.db, first.id)
+        add_account_rows(self.db, first.id)
         before = counts(self.db, first.id)
         self.assertEqual(accounts.lock_account(self.db, first.id).status, "locked")
         self.assertEqual(counts(self.db, first.id), before)
@@ -145,8 +141,8 @@ class PostgresAccountTests(AccountTests, PostgresDatabase, unittest.TestCase):
     def test_deletion_removes_every_row_of_the_account_and_nothing_else(self) -> None:
         first = accounts.bootstrap(self.db, "home")
         user = accounts.create_account(self.db, "user")
-        add_domain_rows(self.db, first.id)
-        add_domain_rows(self.db, user.id)
+        add_account_rows(self.db, first.id)
+        add_account_rows(self.db, user.id)
         before = counts(self.db, first.id)
         accounts.delete_account(self.db, user.id, "user")
         self.assertEqual(set(counts(self.db, user.id).values()), {0})
@@ -159,7 +155,7 @@ class PostgresAccountTests(AccountTests, PostgresDatabase, unittest.TestCase):
     def test_a_failing_deletion_changes_nothing(self) -> None:
         accounts.bootstrap(self.db, "home")
         user = accounts.create_account(self.db, "user")
-        add_domain_rows(self.db, user.id)
+        add_account_rows(self.db, user.id)
         before = counts(self.db, user.id)
         original = accounts.delete
 

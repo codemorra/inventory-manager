@@ -38,6 +38,7 @@ from server_dialects import (
 BACKEND = Path(__file__).resolve().parents[2]
 FIXTURE = BACKEND / "test" / "fixtures" / "compatibility-1.1.0" / "inventory.db"
 TABLES = {"alembic_version", "server_identity", "accounts", "account_data", "objects", "feed_entries"}
+# Revision 0002 created them, revision 0009 drops them.
 DOMAIN_TABLES = {
     "inventory_groups", "inventories", "inventory_fields", "inventory_field_options", "inventory_items",
     "inventory_item_values", "inventory_templates", "inventory_attachments", "inventory_views",
@@ -70,7 +71,7 @@ class SchemaTests:
         self.assertEqual(prepare_database(engine), "initialized")
         self.assertEqual(schema_status(engine), "ok")
         with engine.connect() as connection:
-            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES | SYNC_TABLES | SCHEDULE_TABLES)
+            self.assertEqual(set(inspect(connection).get_table_names()), TABLES | ACCESS_TABLES | FILE_TABLES | SYNC_TABLES | SCHEDULE_TABLES)
             identity = connection.execute(text("SELECT * FROM server_identity")).all()
         self.assertEqual(len(identity), 1)
         self.assertEqual((identity[0].singleton, identity[0].schema_family), (1, SCHEMA_FAMILY))
@@ -100,7 +101,7 @@ class SchemaTests:
             if table != "alembic_version":
                 self.assertEqual(after["rows"][table], rows, table)
         self.assertEqual(
-            set(after["rows"]) - set(before["rows"]), DOMAIN_TABLES | ACCESS_TABLES | FILE_TABLES | SYNC_TABLES | SCHEDULE_TABLES,
+            set(after["rows"]) - set(before["rows"]), ACCESS_TABLES | FILE_TABLES | SYNC_TABLES | SCHEDULE_TABLES,
         )
         self.assertEqual(revision_of(engine), ScriptDirectory(str(SCRIPTS)).get_current_head())
         self.assertEqual(prepare_database(self.engine()), "existing")
@@ -121,8 +122,9 @@ class SchemaTests:
         before = snapshot(engine)
         self.assertEqual(prepare_database(self.engine()), "upgraded")
         after = snapshot(engine)
+        self.assertEqual(set(before["rows"]) - set(after["rows"]), DOMAIN_TABLES)
         for table, rows in before["rows"].items():
-            if table != "alembic_version":
+            if table != "alembic_version" and table not in DOMAIN_TABLES:
                 kept = after["rows"][table]
                 if table == "devices":
                     # Revision 0007 appends ``suspended_at``, empty for every existing device.
@@ -147,6 +149,33 @@ class SchemaTests:
                 with self.assertRaisesRegex(IncompatibleDatabase, f"{table} is not empty"):
                     prepare_database(self.engine())
                 self.assertEqual(revision_of(engine), "0005")
+                self.assertEqual(snapshot(engine), before)
+
+    def test_revision_0009_drops_the_empty_domain_tables_and_stops_unchanged_on_any_row(self) -> None:
+        engine = self.migrated_to("0008")
+        self.add_0005_rows(engine)
+        self.assertEqual(prepare_database(self.engine()), "upgraded")
+        with engine.connect() as connection:
+            self.assertFalse(DOMAIN_TABLES & set(inspect(connection).get_table_names()))
+        for table in ("inventory_groups", "inventory_templates", "inventory_views"):
+            with self.subTest(table):
+                self.setUpDatabase()
+                engine = self.migrated_to("0008")
+                account = self.add_0005_rows(engine)
+                if table == "inventory_templates":
+                    insert_domain(engine, table, account, name="t", fields="[]")
+                elif table == "inventory_groups":
+                    insert_domain(engine, table, account, name="g")
+                else:
+                    # The view's inventory is not empty either; the views are checked first.
+                    inventory = new_id()
+                    insert_domain(engine, "inventories", account, id=inventory, name="i")
+                    run(engine, "INSERT INTO inventory_views (account_id, inventory_id, preferences) VALUES (:a, :i, '{}')",
+                        a=account, i=inventory)
+                before = snapshot(engine)
+                with self.assertRaisesRegex(IncompatibleDatabase, f"{table} is not empty"):
+                    prepare_database(self.engine())
+                self.assertEqual(revision_of(engine), "0008")
                 self.assertEqual(snapshot(engine), before)
 
     def test_the_migration_creates_what_the_metadata_describes(self) -> None:
@@ -276,50 +305,7 @@ def insert_domain(engine: Engine, table: str, account: str, **values) -> None:
     run(engine, f"INSERT INTO {table} ({names}) VALUES ({marks})", account_id=account, **columns)
 
 
-class DomainSchemaTests:
-    """Constraints of the domain tables, hit with direct writes that bypass the adapter."""
-
-    def test_domain_rows_need_their_parents_in_the_same_account_and_valid_flags(self) -> None:
-        engine = self.prepared()
-        account = add_account(engine)
-        group, inventory, field, item = new_id(), new_id(), new_id(), new_id()
-        insert_domain(engine, "inventory_groups", account, id=group, name="g")
-        insert_domain(engine, "inventories", account, id=inventory, name="i", group_id=group)
-        insert_domain(engine, "inventory_fields", account, id=field, inventory_id=inventory, name="f", field_type="text", position=0)
-        insert_domain(engine, "inventory_items", account, id=item, inventory_id=inventory)
-        for name, table, values in (
-            ("unknown account", "inventory_groups", {"name": "x", "_account": new_id()}),
-            ("missing group", "inventories", {"name": "x", "group_id": new_id()}),
-            ("missing inventory", "inventory_fields", {"inventory_id": new_id(), "name": "x", "field_type": "text", "position": 0}),
-            ("bad flag", "inventory_fields", {"inventory_id": inventory, "name": "x", "field_type": "text", "position": 0, "is_required": 2}),
-            ("missing item", "inventory_item_values", {"item_id": new_id(), "field_id": field, "ordinal": 1}),
-            ("missing field", "inventory_item_values", {"item_id": item, "field_id": new_id(), "ordinal": 1}),
-            ("revision 0", "inventory_items", {"inventory_id": inventory, "revision": 0}),
-            ("template revision 0", "inventory_templates", {"name": "x", "fields": "[]", "revision": 0}),
-            ("bad purged flag", "inventory_attachments", {"inventory_id": inventory, "field_id": field, "filename": "f", "media_type": "m", "byte_size": 1, "ordinal": 1, "storage_purged": 3}),
-        ):
-            with self.subTest(name), self.assertRaises(IntegrityError):
-                values = dict(values)
-                insert_domain(engine, table, values.pop("_account", account), **values)
-        insert_domain(engine, "inventory_item_values", account, item_id=item, field_id=field, ordinal=1)
-        with self.assertRaises(IntegrityError):
-            insert_domain(engine, "inventory_item_values", account, item_id=item, field_id=field, ordinal=1)
-        insert_domain(engine, "inventory_attachments", account, inventory_id=inventory, field_id=field, filename="f", media_type="m", byte_size=2**40, ordinal=1)
-        with self.assertRaises(IntegrityError):
-            insert_domain(engine, "inventory_attachments", account, inventory_id=inventory, field_id=field, filename="g", media_type="m", byte_size=1, ordinal=1)
-
-    def test_deleting_an_inventory_removes_its_saved_view(self) -> None:
-        engine = self.prepared()
-        account = add_account(engine)
-        inventory = new_id()
-        insert_domain(engine, "inventories", account, id=inventory, name="i")
-        run(engine, "INSERT INTO inventory_views (account_id, inventory_id, preferences) VALUES (:a, :i, '{}')", a=account, i=inventory)
-        run(engine, "DELETE FROM inventories WHERE id = :i", i=inventory)
-        with engine.connect() as connection:
-            self.assertEqual(connection.execute(text("SELECT count(*) FROM inventory_views")).scalar_one(), 0)
-
-
-class SqliteSchemaTests(DomainSchemaTests, SchemaTests, SqliteDatabase, unittest.TestCase):
+class SqliteSchemaTests(SchemaTests, SqliteDatabase, unittest.TestCase):
     def test_the_wal_switch_waits_for_a_write_transaction_of_another_connection(self) -> None:
         with closing(sqlite3.connect(self.paths.database, autocommit=True, check_same_thread=False)) as holder:
             holder.execute("CREATE TABLE t (x)")
@@ -379,7 +365,7 @@ class SqliteSchemaTests(DomainSchemaTests, SchemaTests, SqliteDatabase, unittest
 
 
 @requires_postgresql
-class PostgresSchemaTests(DomainSchemaTests, SchemaTests, PostgresDatabase, unittest.TestCase):
+class PostgresSchemaTests(SchemaTests, PostgresDatabase, unittest.TestCase):
     def test_the_structure_equals_the_sqlite_structure(self) -> None:
         postgres = self.prepared()
         folder = Path(self.enterContext(TemporaryDirectory()))
@@ -404,23 +390,6 @@ class PostgresSchemaTests(DomainSchemaTests, SchemaTests, PostgresDatabase, unit
         with engine.connect() as connection:
             rows = connection.execute(text("SELECT account_id, object_id FROM feed_entries ORDER BY account_id")).all()
         self.assertEqual(sorted((row.account_id, row.object_id) for row in rows), sorted([(first, shared), (second, shared)]))
-
-    def test_a_domain_row_cannot_reference_a_parent_of_another_account(self) -> None:
-        engine = self.prepared()
-        first, second = add_account(engine), add_account(engine)
-        group, inventory = new_id(), new_id()
-        insert_domain(engine, "inventory_groups", first, id=group, name="g")
-        insert_domain(engine, "inventories", first, id=inventory, name="i", group_id=group)
-        # The same IDs are fine in another account, but only with their own parents.
-        insert_domain(engine, "inventory_groups", second, id=group, name="g")
-        insert_domain(engine, "inventories", second, id=inventory, name="i", group_id=group)
-        other_group = new_id()
-        insert_domain(engine, "inventory_groups", first, id=other_group, name="h")
-        with self.assertRaises(IntegrityError):
-            insert_domain(engine, "inventories", second, name="x", group_id=other_group)
-        insert_domain(engine, "inventory_items", second, inventory_id=inventory)
-        with self.assertRaises(IntegrityError):
-            run(engine, "UPDATE inventories SET group_id = :g WHERE account_id = :a AND id = :i", g=other_group, a=second, i=inventory)
 
     def test_account_data_of_another_account_cannot_be_hijacked(self) -> None:
         engine = self.prepared()
