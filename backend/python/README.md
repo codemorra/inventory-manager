@@ -223,12 +223,13 @@ credential. The confirmed state of an account is its `objects` table: one canoni
 object (tombstones for deleted ones, cases as objects of kind `case`), stored byte-exactly with
 members the server does not know (migration 0006). The 06a domain tables are not written by sync.
 
-| Request                                                  | Answer                                                                                       |
-| -------------------------------------------------------- | -------------------------------------------------------------------------------------------- |
-| `POST /api/v1/sync/hello` `{"contract", "contracts", …}` | Handshake (`ok` registers the device for the current generation)                             |
-| `GET /api/v1/sync/snapshot?contract=1`                   | Page 1 of a snapshot at the current head: `snapshot`, `page`, `last`, `objects`              |
-| `GET /api/v1/sync/snapshot?contract=1&snapshot=…&page=N` | Page N of that snapshot; the last page carries `cursor` and `position`                       |
-| `GET /api/v1/sync/feed?contract=1&cursor=…`              | Objects changed after the cursor as of the page end: `objects`, `cursor`, `position`, `head` |
+| Request                                                                                                           | Answer                                                                                                                     |
+| ----------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/sync/hello` `{"contract", "contracts", …}`                                                          | Handshake (`ok` registers the device for the current generation)                                                           |
+| `GET /api/v1/sync/snapshot?contract=1`                                                                            | Page 1 of a snapshot at the current head: `snapshot`, `page`, `last`, `objects`                                            |
+| `GET /api/v1/sync/snapshot?contract=1&snapshot=…&page=N`                                                          | Page N of that snapshot; the last page carries `cursor` and `position`                                                     |
+| `GET /api/v1/sync/feed?contract=1&cursor=…`                                                                       | Objects changed after the cursor as of the page end: `objects`, `cursor`, `position`, `head`                               |
+| `POST /api/v1/sync/operations` `{"contract", "device_id", "generation", "sequence", "payload_sha256", "payload"}` | `ok` with `position`, `changed` objects and their revisions, opened or updated `cases`; a replay returns the stored answer |
 
 Limits announced in the handshake: 500 objects per batch, 1000 objects per page, 16 MiB per
 message. Message bodies are parsed strictly (duplicate members, `NaN`, nesting beyond 64 levels
@@ -241,6 +242,20 @@ most 1000 objects unless one commit changed more. A snapshot is the state at a f
 rebuilt per page from the current documents and the feed entries after that head, each page in
 its own short read transaction; it expires (`snapshot-expired`) once entries after its head are
 compacted. Feed and snapshot of another account's data are answered like unknown data.
+
+An operation is decided and applied in one account transaction (account data, then device, then
+file rows): the device is re-checked, the operation classified against its stored sequence and
+receipts, applied, its answer stored as receipt and its sequence advanced. A replay of an applied
+sequence returns the stored answer without effect, whatever the data looks like now. A batch
+(`base_position`, optional `base` overrides, `changes`) is merged on the server against the state
+at `base_position` overlaid by the overrides (`contracts/sync/spec.md` section 11.5); every merged
+document that differs is published, every merge case is opened with a new UUID, and open cases
+that list a changed object get their next version. New live attachments hold their original
+(`attachment` reference) and opened cases every original they list (`case` reference); if one is
+missing the batch is refused with `missing-file` and the hashes to upload. References of deleted
+attachments stay until compaction. Refused operations (`invalid-message`, `server-update-required`,
+`cursor-expired`, `missing-file`, `busy`) write nothing and consume no sequence. The merge loads
+the account's complete state per batch.
 
 `sync status ACCOUNT` shows the generation, the feed head, `retained_after` and, per device of
 the current generation, the confirmed position, last sequence, receipt lower bound and last

@@ -11,7 +11,9 @@ from inventory_domain.sync.canonical import (
 )
 from inventory_domain.sync.cases import open_case, resolve
 from inventory_domain.sync.merge import merge
-from inventory_domain.sync.protocol import ERRORS, assemble_snapshot, check_cursor, classify_operation, negotiate
+from inventory_domain.sync.protocol import (
+    ERRORS, assemble_snapshot, batch_base, check_batch, check_cursor, classify_operation, negotiate,
+)
 from inventory_domain.sync.projection import (
     attachment_document, field_document, group_document, inventory_document, item_document,
     option_document, template_document, tombstone_document, valid_order_key,
@@ -179,6 +181,8 @@ class ProtocolVectorsTest(unittest.TestCase):
             ("cursors", lambda case: check_cursor(case["cursor"], case["feed"])),
             ("snapshots", lambda case: assemble_snapshot(case["pages"])),
             ("operations", lambda case: classify_operation(case["operation"], case["device"])),
+            ("bases", lambda case: batch_base(case["current"], case["later"], case["overrides"])),
+            ("batches", lambda case: check_batch(case["payload"], case["server"])),
         )
         for group, decide in groups:
             for case in content[group]:

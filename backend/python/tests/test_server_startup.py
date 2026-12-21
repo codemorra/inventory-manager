@@ -228,7 +228,7 @@ class ApplicationTest(unittest.TestCase):
                 self.assertEqual(operations, [
                     ("/api/v1/device", "get"), ("/api/v1/device/rotate", "post"), ("/api/v1/devices/pair", "post"),
                     ("/api/v1/files/{sha256}", "get"), ("/api/v1/files/{sha256}", "head"), ("/api/v1/sync/feed", "get"),
-                    ("/api/v1/sync/hello", "post"), ("/api/v1/sync/snapshot", "get"), ("/api/v1/uploads", "post"),
+                    ("/api/v1/sync/hello", "post"), ("/api/v1/sync/operations", "post"), ("/api/v1/sync/snapshot", "get"), ("/api/v1/uploads", "post"),
                     ("/api/v1/uploads/{upload_id}", "delete"), ("/api/v1/uploads/{upload_id}", "head"),
                     ("/api/v1/uploads/{upload_id}", "patch"), ("/api/v1/uploads/{upload_id}/complete", "post"),
                     ("/health/live", "get"), ("/health/ready", "get"),

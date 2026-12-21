@@ -1,8 +1,9 @@
 """Deterministic protocol decisions of sync contract 1 (``contracts/sync/spec.md`` section 11).
 
 Message shapes and the decisions a peer takes on them: version and
-capability negotiation, cursor validity, snapshot completeness and replay of
-device operations. No transport, storage or clock.
+capability negotiation, cursor validity, snapshot completeness, replay of
+device operations, the checks of a batch and the base it is merged against.
+No transport, storage or clock.
 """
 
 import re
@@ -10,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .merge import Document
+from .projection import document_problem, valid_requires
 
 
 CAPABILITY = re.compile(r"[a-z][a-z0-9-]*(\.[a-z0-9-]+)*\Z")
@@ -39,6 +41,7 @@ ERRORS: dict[str, str] = {
     "number-exhausted": "decide",
     "precondition-failed": "merge",
     "busy": "retry",
+    "missing-file": "upload",
 }
 
 
@@ -205,3 +208,83 @@ def classify_operation(operation: Mapping[str, Any], device: Mapping[str, Any]) 
     if sequence > device["last_sequence"]:
         return _error("sequence-gap", expected=device["last_sequence"] + 1)
     raise AssertionError(f"Receipt {sequence} above the lower bound is missing.")
+
+
+def batch_base(
+    current: Mapping[str, Document], later: Sequence[Mapping[str, Any]], overrides: Mapping[str, Document],
+) -> dict[str, Document]:
+    """The base a batch is merged against: the state at its ``base_position``, overlaid by its overrides.
+
+    Args:
+        current: The confirmed state now, by object ID.
+        later: The feed entries after ``base_position`` in feed order, each with ``id`` and ``before``
+            (the object's document before that entry, ``None`` if the entry created it).
+        overrides: The batch's ``base``: per object ID the device's base document, a tombstone, or
+            ``{"kind", "id", "absent": true}`` for an object its base lacks.
+
+    Returns:
+        By object ID: the document before the object's first later entry if it has one (objects
+        created later are omitted), else its current document; then each override replaces the
+        object's entry, and an absent marker removes it.
+    """
+    state = dict(current)
+    seen: set[str] = set()
+    for entry in later:
+        if entry["id"] in seen:
+            continue
+        seen.add(entry["id"])
+        if entry["before"] is None:
+            state.pop(entry["id"], None)
+        else:
+            state[entry["id"]] = entry["before"]
+    for object_id, doc in overrides.items():
+        if doc.get("absent") is True:
+            state.pop(object_id, None)
+        else:
+            state[object_id] = doc
+    return state
+
+
+def check_batch(payload: Mapping[str, Any], server: Mapping[str, Any]) -> dict[str, Any]:
+    """Decide whether the server may merge a batch, before it reads any document.
+
+    A batch payload is ``{"type": "batch", "base_position", "base"?, "changes", "requires"?}``.
+
+    Args:
+        server: ``capabilities``, ``max_batch_objects``, the feed's ``head`` and ``retained_after``.
+
+    Returns:
+        ``ok``, or an error: ``invalid-message`` (malformed members, more than
+        ``max_batch_objects`` base and changed objects together, an object changed twice, a base key
+        that is not its document's ID, a structurally invalid document, a base position beyond the
+        head), ``server-update-required`` with the ``missing`` capabilities of the payload and its
+        documents, or ``cursor-expired`` when the base position is no longer retained.
+    """
+    position, base, changes = payload.get("base_position"), payload.get("base", {}), payload.get("changes")
+    if (
+        payload.get("type") != "batch" or not isinstance(position, int) or isinstance(position, bool) or position < 0
+        or not isinstance(base, dict) or not isinstance(changes, list)
+        or ("requires" in payload and not valid_requires(payload["requires"]))
+    ):
+        return _error("invalid-message")
+    if len(base) + len(changes) > server["max_batch_objects"]:
+        return _error("invalid-message")
+    documents = [*base.values(), *changes]
+    required = set(payload.get("requires", []))
+    for doc in documents:
+        if isinstance(doc, dict) and "requires" in doc:
+            if not valid_requires(doc["requires"]):
+                return _error("invalid-message")
+            required.update(doc["requires"])
+    missing = sorted(required - set(server["capabilities"]))
+    if missing:
+        return _error("server-update-required", missing=missing)
+    if any(document_problem(doc, absent=True) or key != doc["id"] for key, doc in base.items()):
+        return _error("invalid-message")
+    if any(document_problem(doc) for doc in changes) or len({doc["id"] for doc in changes}) != len(changes):
+        return _error("invalid-message")
+    if position > server["head"]:
+        return _error("invalid-message")
+    if position < server["retained_after"]:
+        return _error("cursor-expired")
+    return {"status": "ok"}
