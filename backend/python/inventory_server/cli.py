@@ -14,7 +14,7 @@ from contextlib import closing
 import uvicorn
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import backups, commands, restores, sync_compaction
+from . import backups, commands, restores, schedule, sync_compaction
 from .api import Access
 from .files import FileStore
 from .transfers import TransferSlots
@@ -174,6 +174,10 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 threading.Thread(
                     target=sync_compaction.maintain, args=(engine, configuration.feed_retention_days, stop_cleanup),
                     name="feed-compaction", daemon=True,
+                ).start()
+                threading.Thread(
+                    target=schedule.maintain, args=(engine, paths, configuration, stop_cleanup),
+                    name="backup-schedule", daemon=True,
                 ).start()
                 access = Access(engine, files, TransferSlots(configuration.max_transfers))
                 app = create_app(

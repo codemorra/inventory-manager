@@ -148,8 +148,8 @@ def verify(path: Path, sha256: str, byte_size: int) -> bool:
     return digest.hexdigest() == sha256
 
 
-def _upsert(connection: Connection):
-    return (postgresql if connection.dialect.name == "postgresql" else sqlite).insert(file_references)
+def _upsert(connection: Connection, table=file_references):
+    return (postgresql if connection.dialect.name == "postgresql" else sqlite).insert(table)
 
 
 def hold(connection: Connection, account_id: str, instance_id: str, device_id: str, now: datetime) -> None:

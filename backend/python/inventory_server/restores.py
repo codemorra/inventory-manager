@@ -51,7 +51,7 @@ from .database import (
 from .files import READ_BUFFER, _fsync_directory, verify
 from .root import ServerPaths, check_root, create_directories, hold_maintenance_lock, hold_root_lock
 from .schema import (
-    account_data, accounts, devices, feed_entries, file_instances, file_references, file_uploads, inventory_attachments,
+    account_data, accounts, backup_schedule, devices, feed_entries, file_instances, file_references, file_uploads, inventory_attachments,
     metadata, objects, pairing_codes, server_identity, sync_devices, sync_receipts,
 )
 
@@ -78,6 +78,7 @@ class Current:
     server_id: str
     generations: dict[str, int]
     devices: list[dict[str, Any]] = field(default_factory=list)
+    schedule: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -262,6 +263,10 @@ def _apply_rules(work: Connection, kind: str, current: Current | None, credentia
     )))
     if kind != "full":
         return 0
+    # Server settings are no archive content: the current ones stay (none without a current database).
+    work.execute(delete(backup_schedule))
+    if current is not None and current.schedule:
+        work.execute(insert(backup_schedule), current.schedule)
     if credentials_from_current:
         work.execute(delete(devices))
         rows = [row for row in current.devices if row["account_id"] in generations]
@@ -363,7 +368,8 @@ def _current(connection: Connection) -> Current:
     server_id = connection.execute(select(server_identity.c.id)).scalar_one()
     generations = dict(connection.execute(select(account_data.c.account_id, account_data.c.generation)).all())
     rows = [dict(row._mapping) for row in connection.execute(select(devices).order_by(devices.c.id))]
-    return Current(server_id, generations, rows)
+    settings = [dict(row._mapping) for row in connection.execute(select(backup_schedule))]
+    return Current(server_id, generations, rows, settings)
 
 
 @contextmanager

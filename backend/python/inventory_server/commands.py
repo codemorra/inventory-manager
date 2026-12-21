@@ -13,12 +13,13 @@ Exit codes: 0 done, 1 refused or failed, 2 usage error.
 import argparse
 import os
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
 from sqlalchemy import Engine, select
 
-from . import accounts, backups, devices, restores, sync_service
+from . import accounts, backups, devices, restores, schedule, sync_service
 from .accounts import Account, AccountError
 from .configuration import ServerConfiguration
 from .database import create_database_engine, schema_status
@@ -98,6 +99,21 @@ def add_commands(parser: argparse.ArgumentParser, common: argparse.ArgumentParse
     backup_actions.add_parser(
         "verify", parents=[common], help="Check a backup file completely; needs no database.",
     ).add_argument("file", help="Backup file")
+    scheduled = backup_actions.add_parser("schedule", help="Scheduled full backups run by the server.")
+    schedule_actions = scheduled.add_subparsers(dest="schedule_action", metavar="ACTION", required=True)
+    schedule_actions.add_parser("show", parents=[common], help="Show the settings, the next run and the last result.")
+    schedule_actions.add_parser("enable", parents=[common], help="Run scheduled backups.")
+    schedule_actions.add_parser("disable", parents=[common], help="Stop scheduled backups; existing ones stay.")
+    settings = schedule_actions.add_parser("set", parents=[common], help="Change settings; others stay.")
+    settings.add_argument("--interval", choices=schedule.FREQUENCIES, help="daily, weekly or hours")
+    settings.add_argument("--hours", type=int, help="Hours between runs for --interval hours (1-168)")
+    settings.add_argument("--time", help="Local time of day HH:MM for daily and weekly runs")
+    settings.add_argument("--weekday", choices=schedule.WEEKDAYS, help="Day of weekly runs")
+    target = settings.add_mutually_exclusive_group()
+    target.add_argument("--directory", help="Absolute directory of scheduled backups")
+    target.add_argument("--default-directory", action="store_true", help="Use the server's backup directory")
+    settings.add_argument("--max-count", type=int, help="Scheduled backups kept at most (0: no limit)")
+    settings.add_argument("--max-age-days", type=int, help="Days scheduled backups are kept at most (0: no limit)")
 
     restore = commands.add_parser("restore", help="Restore a backup; the server must be stopped.")
     restore_actions = restore.add_subparsers(dest="kind", metavar="KIND", required=True)
@@ -178,13 +194,17 @@ def run(args: argparse.Namespace, configuration: ServerConfiguration, stdout: Te
     try:
         # ``account delete`` removes account backups, so no backup may write one meanwhile.
         deleting = args.command == "account" and args.action == "delete"
-        with hold_maintenance_lock(paths, "backup" if args.command == "backup" or deleting else "command"):
+        backing_up = args.command == "backup" and args.action == "create"
+        with hold_maintenance_lock(paths, "backup" if backing_up or deleting else "command"):
             _run(args, configuration, engine, stdout)
     finally:
         engine.dispose()
 
 
 def _run(args: argparse.Namespace, configuration: ServerConfiguration, engine: Engine, stdout: TextIO) -> None:
+    if args.command == "backup" and args.action == "schedule":
+        _schedule(args, configuration, engine, stdout)
+        return
     if args.command == "backup":
         account_id = accounts.find_account(engine, args.account).id if args.kind == "account" else None
         created = backups.create_backup(
@@ -312,3 +332,61 @@ def _restore(args: argparse.Namespace, configuration: ServerConfiguration, stdou
             "resume each with 'device resume ACCOUNT DEVICE' or pair it again.",
             file=stdout,
         )
+
+
+def _schedule(args: argparse.Namespace, configuration: ServerConfiguration, engine: Engine, stdout: TextIO) -> None:
+    """Run ``backup schedule show|set|enable|disable`` and print the resulting schedule.
+
+    Raises:
+        Refused: Invalid settings; nothing was stored.
+    """
+    changes: dict[str, object] = {}
+    if args.schedule_action in ("enable", "disable"):
+        changes["enabled"] = args.schedule_action == "enable"
+    elif args.schedule_action == "set":
+        if args.interval is not None:
+            changes["frequency"] = args.interval
+        for option, name in (("hours", "hours"), ("time", "time_of_day")):
+            if getattr(args, option) is not None:
+                changes[name] = getattr(args, option)
+        if args.weekday is not None:
+            changes["weekday"] = schedule.WEEKDAYS.index(args.weekday)
+        if args.directory is not None:
+            changes["directory"] = os.path.abspath(args.directory)
+        if args.default_directory:
+            changes["directory"] = None
+        for name in ("max_count", "max_age_days"):
+            if getattr(args, name) is not None:
+                changes[name] = getattr(args, name) or None
+    if changes:
+        try:
+            schedule.update_settings(engine, **changes)
+        except ValueError as error:
+            raise Refused(str(error)) from None
+    _print_schedule(schedule.load(engine), ServerPaths(configuration.root), configuration, stdout)
+
+
+def _print_schedule(
+    current: schedule.Schedule, paths: ServerPaths, configuration: ServerConfiguration, stdout: TextIO,
+) -> None:
+    if current.frequency == "hours":
+        interval = f"every {current.hours} hours"
+    elif current.frequency == "weekly":
+        weekday = schedule.WEEKDAYS[current.weekday] if current.weekday is not None else "?"
+        interval = f"weekly on {weekday} at {current.time_of_day} (local time)"
+    else:
+        interval = f"daily at {current.time_of_day} (local time)"
+    directory = schedule.directory_of(current, paths, configuration)
+    due = schedule.next_due(current, datetime.now(UTC))
+    lines = [
+        f"enabled: {'yes' if current.enabled else 'no'}",
+        f"interval: {interval}",
+        f"directory: {directory}{'' if current.directory else ' (backup directory)'}",
+        f"max count: {current.max_count or '-'}",
+        f"max age days: {current.max_age_days or '-'}",
+        f"next run: {schedule._text(due) if due else '-'}",
+        f"last run: {current.last_run_at or '-'}{f' ({current.last_result})' if current.last_result else ''}",
+        f"last error: {current.last_error or '-'}",
+        f"last success: {current.last_success_at or '-'}{f' ({current.last_backup})' if current.last_backup else ''}",
+    ]
+    print("\n".join(lines), file=stdout)
