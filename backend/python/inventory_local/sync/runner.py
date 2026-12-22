@@ -4,6 +4,7 @@ At most one run per data root at a time. A run is tracked background work of the
 it does not start while an exclusive storage operation (restore, relocation, backup) runs or after
 storage became unavailable, and such an operation waits until a running run has finished. The
 comparison of ``control.SyncControl`` runs its network and binding work the same way.
+``worker.SyncWorker`` decides when runs start.
 """
 
 import asyncio
@@ -31,6 +32,9 @@ class SyncBusy(Exception):
 class SyncRunner:
     """Start sync runs for one Local data root.
 
+    ``data_version`` grows whenever sync work wrote server data or cases into the Local data, so
+    open pages can refresh what they show.
+
     Args:
         transport: Builds the transport for an origin; by default HTTPS with the stored credential.
     """
@@ -45,6 +49,7 @@ class SyncRunner:
         self.credentials = credentials
         self.transport = transport or (lambda origin: HttpsTransport(origin, credentials, ca_file))
         self._lock = threading.Lock()
+        self.data_version = 0
 
     def engine(self, origin: str, **options) -> SyncEngine:
         """An engine for ``origin`` with the device ID of the current credential."""
@@ -69,7 +74,11 @@ class SyncRunner:
 
         def guarded() -> T:
             try:
-                return work()
+                result = work()
+                if isinstance(result, RunResult) and (result.applied or result.cases):
+                    # Serialized by the lock: only one sync work runs at a time.
+                    self.data_version += 1
+                return result
             finally:
                 self._lock.release()
 

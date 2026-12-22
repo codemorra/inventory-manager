@@ -5,7 +5,8 @@ kept here for 30 minutes and can be confirmed once. A confirmation runs as a bac
 a time, whose phase and result the status shows. Network and binding work runs as sync work of the
 runner (never beside a sync run or an exclusive storage operation); "take server" replaces the Local
 data in an exclusive storage operation after a Local backup, "take local" replaces the server's
-(``replacement.py``). Disconnecting and dismissing earlier conflicts are handled here too.
+(``replacement.py``). Disconnecting, pausing and resuming automatic sync, "sync now" and dismissing
+earlier conflicts are handled here too; ``worker.SyncWorker`` starts the runs.
 """
 
 import asyncio
@@ -34,6 +35,7 @@ from .engine import FirstBindingRefused, RunResult, SyncEngine, bind_merged, bin
 from .originals import OriginalMissing
 from .runner import SyncBusy, SyncRunner
 from .transport import TransportError
+from .worker import SyncWorker
 
 PREVIEW_LIFETIME = 30 * 60
 # Waiting for the server to back up and activate a replacement.
@@ -112,16 +114,19 @@ class SyncControl:
     """Status, comparison and confirmation for one Local data root.
 
     Args:
+        worker: Starts the runs; without it (tests) nothing runs automatically.
         clock: Monotonic seconds, for the preview lifetime.
     """
 
     def __init__(
         self, runner: SyncRunner, operations: StorageOperations, credentials: CredentialStore,
-        clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], Any] = asyncio.sleep,
+        worker: SyncWorker | None = None, clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], Any] = asyncio.sleep,
     ):
         self.runner = runner
         self.operations = operations
         self.credentials = credentials
+        self.worker = worker
         self.clock = clock
         self.sleep = sleep
         self._preview: comparison.Preview | None = None
@@ -163,6 +168,10 @@ class SyncControl:
         device_id = None if credential is None else credential.device_id
         counts = await asyncio.to_thread(self._read, lambda connection: self._counts(connection, device_id))
         preview = self._current()
+        binding = counts["binding"]
+        enabled = counts["replacement"] is not None or (
+            binding is not None and binding["state"] == "active" and not binding["rejoin"]
+        )
         return {
             "credential": {
                 "storage": store.kind, "persistent": store.persistent, "protected": store.protected,
@@ -172,6 +181,8 @@ class SyncControl:
             **counts,
             "preview": None if preview is None else {"id": preview.id, "expires_at": preview.expires_at},
             "job": None if self.job is None else self.job.public(),
+            "automatic": None if self.worker is None else self.worker.status(enabled),
+            "data_version": self.runner.data_version,
         }
 
     # Comparison
@@ -291,6 +302,9 @@ class SyncControl:
             result: RunResult = await work()
             job.run = asdict(result)
             job.state = "succeeded"
+            if self.worker is not None:
+                # The job's run counts as the run after a comparison: it sets the next periodic run or the backoff.
+                self.worker.record(result)
         except Exception as error:
             answer = refusal(error)
             if answer is None:
@@ -405,6 +419,73 @@ class SyncControl:
             delay = min(delay * 2, POLL_MAX)
         job.phase = "synchronizing"
         return await self.runner.call(engine.run)
+
+    # Automatic sync
+
+    async def _change(self, work: Callable[[Connection, state.Binding], None], run: bool = False) -> dict[str, Any]:
+        """Apply ``work`` to the binding, optionally request a run, and answer the status."""
+        device_id = None if (credential := self.credentials.current()) is None else credential.device_id
+
+        def change() -> None:
+            with self.runner.store.transaction(write=True) as tx:
+                current = state.binding(tx.connection)
+                if current is None:
+                    raise SyncRefused(409, "sync_not_bound", "This device is not connected to a server.")
+                if _rejoin(current, device_id):
+                    raise SyncRefused(409, "sync_rejoin_needed", "Compare the data to connect again.")
+                work(tx.connection, current)
+
+        await asyncio.to_thread(change)
+        if run and self.worker is not None:
+            self.worker.request()
+        return await self.status()
+
+    async def pause(self) -> dict[str, Any]:
+        """Stop automatic sync until ``resume``; a running run finishes. Persists as ``paused``/``user``.
+
+        Raises:
+            SyncRefused: No binding, a rejoin is needed, or sync is stopped for another reason.
+        """
+
+        def pause(connection: Connection, current: state.Binding) -> None:
+            if current.state == "paused" and current.reason == "user":
+                return
+            if current.state != "active":
+                raise SyncRefused(409, "sync_not_active", "Synchronization is stopped already.")
+            state.set_state(connection, "paused", "user")
+
+        answer = await self._change(pause)
+        logger.info("Automatic sync paused by the user")
+        return answer
+
+    async def resume(self) -> dict[str, Any]:
+        """Set the binding active and run now: after a user pause, and as "retry" after a stop that
+        needs no comparison (``unauthorized``, ``original-missing``, internal errors, update locks).
+
+        Raises:
+            SyncRefused: No binding, or only a comparison resumes it (``sync_rejoin_needed``).
+        """
+
+        def resume(connection: Connection, current: state.Binding) -> None:
+            if current.state != "active":
+                state.set_state(connection, "active")
+
+        answer = await self._change(resume, run=True)
+        logger.info("Automatic sync resumed")
+        return answer
+
+    async def run_now(self) -> dict[str, Any]:
+        """Start a run at once, regardless of the backoff.
+
+        Raises:
+            SyncRefused: No binding, a rejoin is needed, or the binding is paused or locked.
+        """
+
+        def check(_connection: Connection, current: state.Binding) -> None:
+            if current.state != "active":
+                raise SyncRefused(409, "sync_not_active", "Synchronization is stopped; resume it first.")
+
+        return await self._change(check, run=True)
 
     # Disconnect and earlier conflicts
 

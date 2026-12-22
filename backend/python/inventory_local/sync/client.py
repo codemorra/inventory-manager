@@ -19,6 +19,16 @@ SMALL_ANSWER = 64 * 1024
 # Feed and snapshot pages may exceed ``max_message_bytes`` by the page envelope; their documents fit it.
 DEFAULT_MESSAGE_BYTES = 16 * 1024 * 1024
 JSON = {"content-type": "application/json", "accept": "application/json"}
+# The longest wait a ``Retry-After`` header can impose.
+RETRY_AFTER_MAX = 3600
+
+
+def retry_after(headers: dict[str, str]) -> float | None:
+    """The delay in seconds a ``Retry-After`` header names (delta seconds only), capped at ``RETRY_AFTER_MAX``."""
+    value = headers.get("retry-after")
+    if value is None or not value.strip().isdigit():
+        return None
+    return float(min(int(value.strip()), RETRY_AFTER_MAX))
 
 
 class Unauthorized(Exception):
@@ -26,12 +36,16 @@ class Unauthorized(Exception):
 
 
 class FileRefused(Exception):
-    """The file protocol refused a request; ``code`` is the server's code or the HTTP status."""
+    """The file protocol refused a request; ``code`` is the server's code or the HTTP status.
 
-    def __init__(self, status: int, code: str):
+    ``retry_after`` is the delay a ``Retry-After`` header named, if any.
+    """
+
+    def __init__(self, status: int, code: str, retry_after: float | None = None):
         super().__init__(f"The server refused the file request: {code} ({status}).")
         self.status = status
         self.code = code
+        self.retry_after = retry_after
 
 
 class SyncClient:
@@ -40,10 +54,13 @@ class SyncClient:
     def __init__(self, transport: Transport, max_message_bytes: int = DEFAULT_MESSAGE_BYTES):
         self.transport = transport
         self.max_message_bytes = max_message_bytes
+        # The ``Retry-After`` of the last sync answer, for a ``busy`` refusal.
+        self.retry_after: float | None = None
 
     def _answer(self, response: Response) -> dict[str, Any]:
         if response.status == 401:
             raise Unauthorized()
+        self.retry_after = retry_after(response.headers)
         try:
             answer = parse_message(response.body)
         except ContractError as error:
@@ -116,7 +133,7 @@ class SyncClient:
             code = detail.get("code") if isinstance(detail, dict) and isinstance(detail.get("code"), str) else None
             if code is None and isinstance(answer, dict) and isinstance(answer.get("error"), str):
                 code = answer["error"]
-            raise FileRefused(response.status, code or str(response.status))
+            raise FileRefused(response.status, code or str(response.status), retry_after(response.headers))
         return answer if isinstance(answer, dict) else {}
 
     def create_upload(self, sha256: str, byte_size: int) -> dict[str, Any]:

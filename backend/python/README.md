@@ -543,7 +543,8 @@ keychain can no longer decrypt is reported without its content; pair the device 
 The Local backend synchronizes its data with one Sync server account (contract 1,
 `contracts/sync/spec.md`); the sync runs only inside the Local backend process. A binding is made
 through the comparison routes below; `app.state.sync` (`inventory_local.sync.runner.SyncRunner`)
-starts runs internally (no timer yet). Without a binding every Local function behaves as before.
+runs them and `app.state.sync_worker` (`inventory_local.sync.worker.SyncWorker`) decides when (see
+"Automatic sync"). Without a binding every Local function behaves as before.
 
 **Sync state** (Local revisions `0002`–`0005`): `sync_binding` (origin, account data ID and
 generation, device ID, state `active`/`paused`/`locked` with reason and missing capabilities,
@@ -596,7 +597,8 @@ server refused without consuming it (`cursor-expired`) is rebuilt with the same 
   a case leaves the confirmed state; the device's rows follow it and the case keeps the
   alternative.
 - **Answers**: `missing-file` → upload the listed originals and resend; `busy`, a transport error
-  or a failed transfer → end the run, keep the operation; `sequence-gap` → resend from
+  or a failed transfer → end the run, keep the operation (a `Retry-After` of the sync answer or the
+  file refusal is kept in the run result); `sequence-gap` → resend from
   `expected` if that operation is pending, else pause; `replay-mismatch`, `sequence-compacted`,
   `invalid-message` → pause; `unsupported-contract`, `client-update-required`,
   `server-update-required` → `locked`; `generation-changed`, `foreign-account-data`,
@@ -623,7 +625,7 @@ originals stay; operations of the earlier binding are never resent.
 
 | Route                                               | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /api/sync/status`                              | Credential (as `GET /api/device-credential`), suggested device name (the host name), binding (origin, account data, device, state, reason, missing capabilities, position, whether a rejoin is needed), pending changes and operations, open cases of the binding, earlier conflicts (stored cases of another account data or generation), integrity reports, the kept preview and the last confirmation job                                                                                                                                                                                |
+| `GET /api/sync/status`                              | Credential (as `GET /api/device-credential`), suggested device name (the host name), binding (origin, account data, device, state, reason, missing capabilities, position, whether a rejoin is needed), pending changes and operations, open cases of the binding, earlier conflicts (stored cases of another account data or generation), integrity reports, the kept preview, the last confirmation job, `automatic` (see "Automatic sync") and `data_version`                                                                                                                            |
 | `POST /api/sync/comparison`                         | Hello without account data and a complete snapshot, compared object by object with the local projection: counts per kind of `equal`, `local_only`, `server_only`, `deleted_here` (live on the server, deleted locally), `deleted_on_server` and `different`; originals to upload (local live attachments the server lacks; take local and merge) and to download (server live attachments without a local copy; take server, merge and connect) with bytes; pending changes and operations, open server cases, earlier conflicts, unpublishable objects and capabilities the snapshot needs |
 | `POST /api/sync/comparison/{id}/confirm` `{choice}` | Starts the confirmation as a background job (`202` with the job); its phase and result appear in the status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | `POST /api/sync/disconnect`                         | Removes the binding as a backup restore does (base, cursor, marks, operations and a started replacement retired; stored cases and their originals kept as earlier conflicts) and deletes the device credential; local data stays. Answers the status. The server operator revokes the device; reconnecting needs a new pairing code                                                                                                                                                                                                                                                         |
@@ -670,8 +672,39 @@ transaction that creates the new binding.
   `sync_unauthorized`, `sync_server_refused` (`reason` is the server's code),
   `server_unreachable`, `server_certificate_untrusted`, `sync_replacement_pending` (the server is
   still replacing its data), `sync_case_not_found`, `sync_case_current`,
-  `device_credential_not_removed`; a job also ends with `sync_preview_outdated`,
+  `device_credential_not_removed`, `sync_not_bound`, `sync_not_active`, `sync_rejoin_needed`; a job also ends with `sync_preview_outdated`,
   `sync_backup_failed`, `sync_replacement_failed`, `sync_original_unavailable` or `sync_failed`.
+
+**Automatic sync** (`sync/worker.py`). One worker per Local backend process (desktop, browser and
+container profiles) starts with the app, never delays startup or local work, and stops at shutdown;
+a running run then ends before its next request (`interrupted`, `closing`). Once per second it
+looks at the change clock, the binding and a started replacement. A run starts:
+
+- 5 s after the last local change (the change clock advanced, whatever wrote it); later changes
+  restart the quiet time;
+- 2 s after the start and 5 minutes after the last run (also the run of a confirmed comparison);
+- at once on `POST /api/sync/run` or `resume`, regardless of the backoff, and when a credential is
+  entered again after a restart of the memory store.
+
+Triggers during a run lead to one follow-up run. An interrupted run (transport error, `busy`, file
+`503`/`507`, incomplete snapshot, a replacement the server still backs up) is retried after a
+backoff of 10 s, doubling up to 5 minutes; a `Retry-After` is the minimum; a successful run resets
+it. Other sync work or an exclusive storage operation delays a run by 2 s without growing the
+backoff. A paused binding runs only after `resume`; a locked one is set active and run once at
+every start, and `server-update-required` again at every periodic interval. Without a credential
+(memory store after a restart) nothing runs until one is entered.
+
+| Route                   | Purpose                                                                                                                                                                                                                                                                                                                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/sync/run`    | Sync now: the next run starts at once (`409 sync_not_active` when paused or locked)                                                                                                                                                                                                                                                                                             |
+| `POST /api/sync/pause`  | Stops automatic sync, persisted as `paused`/`user` across restarts; a running run finishes                                                                                                                                                                                                                                                                                      |
+| `POST /api/sync/resume` | Sets the binding active and runs now: after a user pause, and as "retry" after `unauthorized` (after `device resume` or `account unlock`), `original-missing`, an internal error code or an update lock. A rejoin reason (`generation-changed`, `foreign-account-data`, `unknown-generation`, `unknown-device`, `device-mismatch`) is `409 sync_rejoin_needed`: compare instead |
+
+All three answer the status and need a binding (`409 sync_not_bound`). The status's `automatic`
+holds `enabled` (runs may start: an active binding without a rejoin, or a replacement to settle),
+`running`, `next_run` (time, or `null`), `last_run` (outcome, code, end time and counts) and
+`backoff` (seconds, or `null`); `data_version` grows whenever sync work wrote server data or cases
+into the Local data, so open pages refresh what they show (it starts at 0 with the process).
 
 `bind_first` (one side empty, used internally) remains; a new binding starts from fresh sync state
 and continues after the server's `device.last_sequence`. A backup restore removes the binding (see

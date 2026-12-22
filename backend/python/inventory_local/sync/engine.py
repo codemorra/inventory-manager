@@ -60,7 +60,10 @@ class Stop(Exception):
 
 @dataclass(slots=True)
 class RunResult:
-    """How a run ended: ``synchronized``, ``unbound``, ``paused``, ``locked`` or ``interrupted``."""
+    """How a run ended: ``synchronized``, ``unbound``, ``paused``, ``locked`` or ``interrupted``.
+
+    ``retry_after`` is the delay in seconds a ``busy`` sync answer or a file refusal asked for.
+    """
 
     outcome: str
     code: str | None = None
@@ -69,6 +72,7 @@ class RunResult:
     uploaded: int = 0
     downloaded: int = 0
     cases: int = 0
+    retry_after: float | None = None
 
 
 @dataclass(slots=True)
@@ -104,11 +108,14 @@ class SyncEngine:
         device_id: The device ID of the current credential; it must equal the binding's.
         fault: Test hook called at defined steps (``persisted``, ``answered``, ``apply``,
             ``download``, ``upload``); an exception it raises aborts the run there.
+        stopping: Whether the backend shuts down; the run then ends ``interrupted`` (``closing``)
+            before its next operation or feed page.
     """
 
     def __init__(
         self, store: SqliteStore, originals: ManagedOriginals, transport: Transport, device_id: str | None,
         *, supported: Collection[str] = CAPABILITIES, fault: Callable[[str], None] | None = None,
+        stopping: Callable[[], bool] | None = None,
     ):
         self.store = store
         self.originals = originals
@@ -116,6 +123,7 @@ class SyncEngine:
         self.device_id = device_id
         self.supported = tuple(supported)
         self.fault = fault or (lambda _step: None)
+        self.stopping = stopping or (lambda: False)
         self.result = RunResult("synchronized")
         # Announced by the handshake of the run.
         self.limits: dict[str, int] = {}
@@ -170,10 +178,13 @@ class SyncEngine:
             self._run(current)
         except Stop as stop:
             self.result.outcome, self.result.code = stop.outcome, stop.code
+            if stop.code == "busy":
+                self.result.retry_after = self.client.retry_after
         except Unauthorized:
             self._end(lambda: self._pause("unauthorized"))
         except FileRefused as refused:
             self.result.outcome, self.result.code = "interrupted", refused.code
+            self.result.retry_after = refused.retry_after
         except TransportError:
             self.result.outcome, self.result.code = "interrupted", "transport"
         except CredentialError:
@@ -215,14 +226,20 @@ class SyncEngine:
         self.limits = answer["limits"]
         self._check_sequence(current, answer["device"])
         for pending in self._read(state.pending_operations):
+            self._check_stopping()
             self._send(pending)
         self._catch_up()
         horizon = self._read(state.clock)
         while (built := self._build(horizon)) is not None:
+            self._check_stopping()
             self._send(built)
             self._catch_up()
         self._reconcile()
         self._confirm()
+
+    def _check_stopping(self) -> None:
+        if self.stopping():
+            raise Stop("interrupted", "closing")
 
     # Refusals
 
@@ -348,6 +365,7 @@ class SyncEngine:
             return
         cursor = current.cursor
         while True:
+            self._check_stopping()
             page = self.client.feed(cursor)
             if page["status"] != "ok":
                 if page.get("error") in SNAPSHOT_CODES:
