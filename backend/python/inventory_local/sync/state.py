@@ -134,6 +134,34 @@ def store_base(connection: Connection, document: Document) -> None:
     )
 
 
+def keep_prior(connection: Connection, kind: str, object_id: str) -> None:
+    """Before a remote deletion replaces a live base while local changes are pending, keep that base as
+    the object's prior document (the first one stays): those changes were made on it."""
+    connection.exec_driver_sql(
+        """UPDATE sync_base SET prior_document = document WHERE kind = ? AND object_id = ? AND deleted = 0
+        AND prior_document IS NULL AND EXISTS (SELECT 1 FROM sync_marks)""",
+        (kind, object_id),
+    )
+
+
+def prior_documents(connection: Connection) -> dict[str, Document]:
+    """Kept prior documents by object ID."""
+    return {
+        object_id: parse(text)
+        for object_id, text in connection.exec_driver_sql(
+            "SELECT object_id, prior_document FROM sync_base WHERE prior_document IS NOT NULL"
+        )
+    }
+
+
+def drop_priors(connection: Connection) -> None:
+    """Drop the prior documents once no local change is pending: later changes cannot reference them."""
+    connection.exec_driver_sql(
+        """UPDATE sync_base SET prior_document = NULL WHERE prior_document IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM sync_marks)"""
+    )
+
+
 def marks(connection: Connection, up_to: int | None = None) -> list[Mark]:
     """Marks in kind and ID order; with ``up_to`` only those whose counter is at most that value."""
     rows = connection.exec_driver_sql(

@@ -216,6 +216,81 @@ class ResolutionTests(ComparisonFixture):
         for device in (self.a, self.b):
             self.assertNotIn(item, [row["id"] for row in device.call("GET", f"/inventories/{inventory}/items")])
 
+    def assert_consistent(self) -> None:
+        """No live server document references a deleted or unknown object (spec 9.6)."""
+        documents = {key: json.loads(value) for key, value in self.server_documents().items()}
+        live = {key for key, doc in documents.items() if doc.get("deleted") is not True}
+        for doc in documents.values():
+            if doc.get("deleted") is True:
+                continue
+            references = {doc[key] for key in ("inventory_id", "field_id", "item_id") if isinstance(doc.get(key), str)}
+            references |= set(doc.get("cells", {}))
+            for value in doc.get("cells", {}).values():
+                references |= {entry for entry in (value if isinstance(value, list) else []) if entry in documents}
+            self.assertLessEqual(references, live, doc)
+
+    def test_a_row_edited_offline_in_an_inventory_deleted_elsewhere_restores_the_inventory(self) -> None:
+        for expired in (False, True):
+            with self.subTest(expired=expired):
+                inventory, text_field, files = self.inventory(self.a, f"Deleted {expired}")
+                if expired:
+                    self.a.run()
+                else:
+                    self.bound()
+                item = self.with_file(self.a, inventory, text_field, files, "x", b"original")
+                untouched = self.item(self.a, inventory, text_field, "untouched")
+                self.a.run()
+                self.b.run()
+                (attachment,) = self.values(self.b, inventory, item)[files]
+                self.a.call("DELETE", f"/inventories/{inventory}", status=204)
+                self.b.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1, "values": [
+                    {"field_id": text_field, "value": "offline"}, {"field_id": files, "value": [attachment]},
+                ]})
+                self.a.run()
+                if expired:
+                    # B reads a snapshot instead of the feed: the kept base still comes from its apply.
+                    sync_compaction.compact_account(self.db, self.home.id, 0, datetime.now(UTC) + timedelta(days=1))
+                self.b.transport.log.clear()
+                self.assertEqual(self.b.run().outcome, "synchronized")
+                self.assertEqual("/api/v1/sync/snapshot" in [entry[1] for entry in self.b.transport.log], expired)
+                case = self.case(self.b)["document"]
+                self.assertEqual((case["kind"], case["deleted_by"], case["root"]["id"]), ("deletion", "confirmed", inventory))
+                self.assertLessEqual({inventory, text_field, files, item, attachment}, {unit["object"]["id"] for unit in case["deleted"]})
+                self.assertEqual(self.b.sql("SELECT count(*) FROM sync_base WHERE prior_document IS NOT NULL"), [(0,)])
+                self.decide(self.b, case["id"], "proposed")
+                self.b.run()
+                self.a.run()
+                self.assert_resolved(case["id"])
+                self.assert_consistent()
+                for device in (self.a, self.b):
+                    self.assertIn(inventory, [entry["id"] for entry in device.call("GET", "/inventories")])
+                    self.assertEqual([row["id"] for row in device.call("GET", f"/inventories/{inventory}/items")], [item])
+                    self.assertEqual(self.values(device, inventory, item), {text_field: "offline", files: [attachment]})
+                    self.assertEqual((device.paths.attachments / f"{attachment}.blob").read_bytes(), b"original")
+                # Rows nobody edited stay deleted with the inventory's deletion.
+                self.assertNotIn(untouched, self.live_items(self.a))
+
+    def test_a_cell_edited_offline_whose_field_was_deleted_elsewhere_restores_the_field(self) -> None:
+        inventory, text_field, _files = self.bound()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        item = self.item(self.a, inventory, text_field, "x")
+        self.a.run()
+        self.b.run()
+        self.a.call("DELETE", f"/inventories/{inventory}/fields/{note}", status=204)
+        self.b.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1, "values": [
+            {"field_id": text_field, "value": "x"}, {"field_id": note, "value": "offline"},
+        ]})
+        self.a.run()
+        self.b.run()
+        case = self.case(self.b)["document"]
+        self.assertEqual((case["kind"], case["root"]["id"]), ("deletion", note))
+        self.decide(self.b, case["id"], "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case["id"])
+        self.assert_consistent()
+        self.assertEqual(self.values(self.a, inventory, item), {text_field: "x", note: "offline"})
+
     def test_integrity_and_creation_cases_offer_their_choices_only(self) -> None:
         self.bound()
         group = new_id()

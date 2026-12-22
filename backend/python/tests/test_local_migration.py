@@ -84,6 +84,20 @@ class SchemaStateTest(unittest.TestCase):
         self.assertEqual(self.open(), "initialized")
         self.assertEqual(state_of(self.path), HEAD)
 
+    def test_sync_state_at_revision_0005_is_kept_and_has_no_prior_documents(self) -> None:
+        with open_schema(self.path) as (connection, driver):
+            driver.execute("BEGIN")
+            build_schema(connection, MIGRATIONS, SchemaState(len(MIGRATIONS), "0005"))
+            driver.execute("COMMIT")
+        with closing(sqlite3.connect(self.path, autocommit=True)) as db:
+            db.execute(
+                "INSERT INTO sync_base VALUES ('group', 'a0000000-0000-4000-8000-000000000001', '{}', ?, 0)", ("0" * 64,),
+            )
+        self.assertEqual(self.open(), "upgraded")
+        with closing(sqlite3.connect(self.path, autocommit=True)) as db:
+            rows = db.execute("SELECT kind, object_id, document, deleted, prior_document FROM sync_base").fetchall()
+        self.assertEqual(rows, [("group", "a0000000-0000-4000-8000-000000000001", "{}", 0, None)])
+
     def refused(self, prepare, message: str) -> None:
         """``prepare(path)`` makes a database that must be refused without any change."""
         self.path.unlink(missing_ok=True)
@@ -294,7 +308,8 @@ class RestoreMigrationTest(BackupFixture):
                     cursor, position, last_sequence)
                 VALUES (1, 'https://sync.example', 'd0000000-0000-4000-8000-000000000001', 1,
                     'e0000000-0000-4000-8000-000000000001', '{STAMP}', 'active', 'c1.x', 4, 2);
-                INSERT INTO sync_base VALUES ('inventory', '{self.inventory["id"]}', '{{}}', '{"0" * 64}', 0);
+                INSERT INTO sync_base (kind, object_id, document, content_hash, deleted)
+                VALUES ('inventory', '{self.inventory["id"]}', '{{}}', '{"0" * 64}', 0);
                 INSERT OR REPLACE INTO sync_marks VALUES ('inventory', '{self.inventory["id"]}', 1, NULL);
                 INSERT INTO sync_operations VALUES (3, '{{}}', '{"1" * 64}', 'pending', NULL, '{STAMP}', NULL);
                 INSERT INTO sync_operation_objects VALUES (3, 'inventory', '{self.inventory["id"]}', 1);

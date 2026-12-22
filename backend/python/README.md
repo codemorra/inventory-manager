@@ -26,7 +26,7 @@ installed as `inventory_local/drizzle`) stay byte-exact, as does their ledger
 `__drizzle_migrations`. On top of their head, Local has its own Alembic chain in
 `inventory_local/migrations` (revision `0001` = Drizzle head, `0002` sync client
 tables, `0003` order keys and change capture, `0004` base without server revision, `0005` a started
-replacement of the server's data) with its own `alembic_version`; its revisions are fixed SQL text, so the
+replacement of the server's data, `0006` prior base documents) with its own `alembic_version`; its revisions are fixed SQL text, so the
 stored schema never depends on the installed Alembic or SQLAlchemy version.
 At every start the database must equal an in-memory build of a state this
 version knows: empty, a Drizzle prefix, the Drizzle head or a known Local
@@ -546,10 +546,11 @@ through the comparison routes below; `app.state.sync` (`inventory_local.sync.run
 runs them and `app.state.sync_worker` (`inventory_local.sync.worker.SyncWorker`) decides when (see
 "Automatic sync"). Without a binding every Local function behaves as before.
 
-**Sync state** (Local revisions `0002`–`0005`): `sync_binding` (origin, account data ID and
+**Sync state** (Local revisions `0002`–`0006`): `sync_binding` (origin, account data ID and
 generation, device ID, state `active`/`paused`/`locked` with reason and missing capabilities,
 cursor, feed position, last used device sequence), `sync_base` (the last confirmed document of
-every object as canonical text with its content hash), `sync_marks` (unconfirmed local changes
+every object as canonical text with its content hash, and the prior live document a remote deletion
+replaced while local changes were pending), `sync_marks` (unconfirmed local changes
 with a change counter and edit base), `sync_operations` with `sync_operation_objects` (outgoing
 operations, persisted before the first send, with their answer), `sync_cases` (cases received
 from the server), `sync_protected_originals` (originals an operation or a case still needs) and
@@ -590,8 +591,14 @@ one.
   document whose `requires` names a capability this version lacks locks the binding
   (`unsupported-requires`) without moving the position. A marked object is not overwritten: its
   base advances and the document the local change was made on stays as edit base, sent as `base`
-  override with the next batch so the server merges against it (also after a snapshot). Remote
-  apply marks nothing. Absence from a page or snapshot never deletes.
+  override with the next batch so the server merges against it (also after a snapshot). A
+  tombstone that replaces a live base while local changes are pending keeps that base as prior
+  document; a batch sends the prior document of every object its changes reference (structural
+  parents, the group, cell fields and IDs in cells, transitively) as `base` override too, so a row
+  edited offline in an inventory deleted elsewhere becomes a `deletion` case of the inventory, and
+  restoring brings back the inventory with the edited rows and what they reference. Prior documents
+  are dropped once no change is pending. Remote apply marks nothing. Absence from a page or
+  snapshot never deletes.
 - **Batches** hold at most `max_batch_objects` objects and `max_message_bytes`: live changes in
   kind order (an item with its new attachments), then deletions children first. A local object is
   projected from its rows plus the members of its base this version does not know, byte-exact. An
