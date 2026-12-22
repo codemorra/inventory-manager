@@ -309,6 +309,55 @@ class RestoreTests:
             self.assertEqual(connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(), head_revision())
         self.assertEqual(table_rows(self.db)["objects"], before["objects"])
 
+    def stage_replacement(self, account: str) -> None:
+        """Leave a staging replacement with one staged document of ``account``, as a device would."""
+        device = self.pair(account).device.id
+        replacement, document = new_id(), {"kind": "group", "id": new_id(), "name": "staged"}
+        with write_connection(self.db) as connection, connection.begin():
+            data_id = connection.execute(
+                text("SELECT data_id FROM account_data WHERE account_id = :a"), {"a": account}
+            ).scalar_one()
+            connection.execute(text(
+                "INSERT INTO replacements (account_id, id, device_id, data_id, generation, head, state, created_at, "
+                "updated_at, expires_at) VALUES (:a, :r, :d, :data, 1, 0, 'staging', :n, :n, '2999-01-01T00:00:00.000Z')"
+            ), {"a": account, "r": replacement, "d": device, "data": data_id, "n": "2026-12-22T00:00:00.000Z"})
+            connection.execute(text(
+                "INSERT INTO replacement_pages VALUES (:a, :r, 1, 1, :h)"
+            ), {"a": account, "r": replacement, "h": "0" * 64})
+            connection.execute(text(
+                "INSERT INTO replacement_documents VALUES (:a, :r, :i, 'group', 1, :doc, :h)"
+            ), {"a": account, "r": replacement, "i": document["id"], "doc": json.dumps(document), "h": "0" * 64})
+
+    def test_replacements_are_no_archive_content_and_a_restore_leaves_none(self) -> None:
+        self.write(self.home, "tools")
+        self.stage_replacement(self.home)
+        archive = self.backup()
+        self.assertFalse({"replacements", "replacement_pages", "replacement_documents"} & set(archive_rows(archive)))
+        self.restore("full", archive)
+        rows = table_rows(self.db)
+        self.assertEqual((rows["replacements"], rows["replacement_pages"], rows["replacement_documents"]), ([], [], []))
+        self.stage_replacement(self.home)
+        self.restore("account", self.backup("account", self.home), account=self.home)
+        rows = table_rows(self.db)
+        self.assertEqual((rows["replacements"], rows["replacement_pages"], rows["replacement_documents"]), ([], [], []))
+
+    def test_an_archive_of_revision_0009_restores(self) -> None:
+        self.write(self.home, "tools")
+        archive = self.backup()
+        older = self.root / "older.zip"
+        with zipfile.ZipFile(archive) as source, zipfile.ZipFile(older, "w") as target:
+            manifest = json.loads(source.read(backups.MANIFEST))
+            manifest["schema_revision"] = "0009"
+            for member in manifest["members"]:
+                target.writestr(member["path"], source.read(member["path"]))
+            target.writestr(backups.MANIFEST, json.dumps(manifest))
+        before = table_rows(self.db)
+        restored = self.restore("full", older)
+        self.assertEqual(restored.accounts, {self.home: 2})
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute(text("SELECT version_num FROM alembic_version")).scalar_one(), head_revision())
+        self.assertEqual(table_rows(self.db)["objects"], before["objects"])
+
     def test_a_deleted_attachment_keeps_no_original_after_the_restore(self) -> None:
         holder = new_id()
         with account_transaction(self.db, self.home, 1) as transaction:

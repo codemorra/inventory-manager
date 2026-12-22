@@ -23,7 +23,7 @@ from sqlalchemy import Engine, and_, delete, func, select, update
 from inventory_domain.identity import timestamp
 from inventory_domain.sync.protocol import check_cursor
 
-from . import devices
+from . import devices, replacements
 from .devices import Device
 from .files import remove_references
 from .schema import account_data, devices as device_rows, feed_entries, objects, sync_devices, sync_receipts
@@ -40,7 +40,8 @@ def confirm(engine: Engine, device: Device, message: dict[str, Any]) -> Answer:
     Returns:
         ``ok`` with the device's ``position`` and ``lower_bound`` after the confirmation; cursor errors
         as for the feed (``cursor-expired`` excepted: an old position changes nothing), ``unknown-device``,
-        or ``invalid-message`` for a sequence above the last applied one.
+        ``invalid-message`` for a sequence above the last applied one, or ``busy`` while a replacement of
+        the account backs up and activates.
 
     Raises:
         DeviceRevoked: The device was revoked or its account locked meanwhile.
@@ -55,6 +56,8 @@ def confirm(engine: Engine, device: Device, message: dict[str, Any]) -> Answer:
     try:
         with account_transaction(engine, device.account_id, state.generation) as transaction:
             devices.require_device(transaction.connection, device.account_id, device.id)
+            if replacements.running(transaction.connection, device.account_id):
+                return replacements.busy()
             retained_after = transaction.connection.execute(
                 select(account_data.c.retained_after).where(account_data.c.account_id == device.account_id)
             ).scalar_one()

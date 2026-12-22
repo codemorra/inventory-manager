@@ -21,13 +21,14 @@ from typing import Any
 
 from sqlalchemy import Connection, Engine, func, insert, select, tuple_
 
+from inventory_domain.identity import timestamp
 from inventory_domain.sync.canonical import canonical_text, parse_message
 from inventory_domain.sync.protocol import check_cursor, negotiate
 
 from . import devices
 from .devices import Device
 from .http import SYNC_BODY_LIMIT
-from .schema import OBJECT_KINDS, account_data, devices as device_rows, feed_entries, objects, sync_devices
+from .schema import OBJECT_KINDS, account_data, devices as device_rows, feed_entries, objects, replacements, sync_devices
 from .store import CHUNK, UUID_TEXT, GenerationChanged, account_transaction
 
 CONTRACT = 1
@@ -51,11 +52,13 @@ class Answer:
     """A sync answer: its members and, for pages, the canonical texts of the documents in ``objects``.
 
     ``stored`` is the complete text of an answer kept as a receipt; it is sent unchanged.
+    ``retry_after`` is the delay in seconds a ``busy`` refusal names, if not the default.
     """
 
     members: dict[str, Any]
     documents: list[str] | None = field(default=None)
     stored: str | None = field(default=None)
+    retry_after: int | None = field(default=None)
 
     @property
     def error(self) -> str | None:
@@ -401,14 +404,27 @@ class DeviceSyncState:
 
 
 @dataclass(frozen=True, slots=True)
+class ReplacementState:
+    """A replacement of the account's data that has not finished: ``staging`` or ``backing-up``."""
+
+    replacement_id: str
+    device_id: str
+    device_name: str
+    state: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
 class SyncStatus:
-    """What ``sync status`` shows: feed bounds and the sync state of every device in the current generation."""
+    """What ``sync status`` shows: feed bounds, the sync state of every device in the current generation and
+    the replacements that have not finished."""
 
     generation: int
     head: int
     retained_after: int
     open_cases: int
     devices: list[DeviceSyncState]
+    replacements: list[ReplacementState] = field(default_factory=list)
 
 
 def sync_status(engine: Engine, account_id: str) -> SyncStatus:
@@ -426,9 +442,20 @@ def sync_status(engine: Engine, account_id: str) -> SyncStatus:
         cases = connection.execute(
             select(objects.c.document).where(objects.c.account_id == account_id, objects.c.kind == "case")
         ).scalars().all()
+        unfinished = connection.execute(
+            select(replacements.c.id, replacements.c.device_id, device_rows.c.name, replacements.c.state,
+                   replacements.c.updated_at)
+            .join(device_rows, device_rows.c.id == replacements.c.device_id)
+            .where(
+                replacements.c.account_id == account_id,
+                (replacements.c.state == "backing-up")
+                | ((replacements.c.state == "staging") & (replacements.c.expires_at > timestamp())),
+            )
+            .order_by(replacements.c.updated_at, replacements.c.id)
+        ).all()
     open_cases = sum(1 for document in cases if parse_message(document).get("status") == "open")
     return SyncStatus(state.generation, state.head, state.retained_after, open_cases, [
         DeviceSyncState(row.device_id, row.name, row.revoked_at is not None, row.confirmed_position, row.last_sequence,
                         row.lower_bound, row.confirmed_at)
         for row in rows
-    ])
+    ], [ReplacementState(*row) for row in unfinished])

@@ -1643,6 +1643,10 @@
     {
       "code": "missing-file",
       "action": "upload"
+    },
+    {
+      "code": "unknown-replacement",
+      "action": "compare"
     }
   ],
   "bases": [
@@ -2300,6 +2304,584 @@
         "status": "error",
         "error": "invalid-message"
       }
+    }
+  ],
+  "replacement_pages": [
+    {
+      "name": "a page of live documents",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Tools"
+          },
+          {
+            "kind": "inventory",
+            "id": "61000000-0000-4000-8000-000000000002",
+            "name": "Workshop",
+            "description": null,
+            "group_id": "61000000-0000-4000-8000-000000000001"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "an empty page",
+      "message": {
+        "page": 2,
+        "documents": []
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "ok"
+      }
+    },
+    {
+      "name": "page numbers start at 1",
+      "message": {
+        "page": 0,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Tools"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a tombstone is never staged",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "deleted": true
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "an object twice on one page",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Tools"
+          },
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Other"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "more documents than a batch may hold",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Tools"
+          },
+          {
+            "kind": "inventory",
+            "id": "61000000-0000-4000-8000-000000000002",
+            "name": "Workshop",
+            "description": null,
+            "group_id": "61000000-0000-4000-8000-000000000001"
+          },
+          {
+            "kind": "field",
+            "id": "61000000-0000-4000-8000-000000000003",
+            "inventory_id": "61000000-0000-4000-8000-000000000002",
+            "name": "Size",
+            "field_type": "select",
+            "max_length": null,
+            "is_required": false,
+            "is_sortable": true,
+            "reuse_deleted_ids": false,
+            "last_assigned_id": 0,
+            "order_key": "a"
+          },
+          {
+            "kind": "option",
+            "id": "61000000-0000-4000-8000-000000000005",
+            "field_id": "61000000-0000-4000-8000-000000000003",
+            "name": "L",
+            "order_key": "a"
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a structurally invalid document",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": null
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "error",
+        "error": "invalid-message"
+      }
+    },
+    {
+      "name": "a required capability the server lacks",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Tools",
+            "requires": ["field-type.rating"]
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "error",
+        "error": "server-update-required",
+        "missing": ["field-type.rating"]
+      }
+    },
+    {
+      "name": "a required capability the server has",
+      "message": {
+        "page": 1,
+        "documents": [
+          {
+            "kind": "group",
+            "id": "61000000-0000-4000-8000-000000000001",
+            "name": "Tools",
+            "requires": ["files.resume"]
+          }
+        ]
+      },
+      "server": {
+        "capabilities": ["files.resume"],
+        "max_batch_objects": 3
+      },
+      "expected": {
+        "status": "ok"
+      }
+    }
+  ],
+  "replacement_digests": [
+    {
+      "name": "no documents",
+      "documents": [],
+      "digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "one document",
+      "documents": [
+        {
+          "kind": "group",
+          "id": "61000000-0000-4000-8000-000000000001",
+          "name": "Tools"
+        }
+      ],
+      "digest": "283c8de8d94ce2bb99ada2589f656a032be3512320331d6babf81653aaa56455"
+    },
+    {
+      "name": "documents in any order are ordered by ID",
+      "documents": [
+        {
+          "kind": "attachment",
+          "id": "61000000-0000-4000-8000-000000000007",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "field_id": "61000000-0000-4000-8000-000000000004",
+          "item_id": "61000000-0000-4000-8000-000000000006",
+          "filename": "m.pdf",
+          "media_type": "application/pdf",
+          "byte_size": 3,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "kind": "group",
+          "id": "61000000-0000-4000-8000-000000000001",
+          "name": "Tools"
+        },
+        {
+          "kind": "item",
+          "id": "61000000-0000-4000-8000-000000000006",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "order_key": "a",
+          "cells": {
+            "61000000-0000-4000-8000-000000000003": "61000000-0000-4000-8000-000000000005",
+            "61000000-0000-4000-8000-000000000004": [
+              "61000000-0000-4000-8000-000000000007"
+            ]
+          }
+        },
+        {
+          "kind": "inventory",
+          "id": "61000000-0000-4000-8000-000000000002",
+          "name": "Workshop",
+          "description": null,
+          "group_id": "61000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "digest": "e14843dafe829cb2a5cf1993a723f8825ab81b580331e297a98ea03f89971ae5"
+    }
+  ],
+  "replacement_references": [
+    {
+      "name": "a complete state",
+      "documents": [
+        {
+          "kind": "group",
+          "id": "61000000-0000-4000-8000-000000000001",
+          "name": "Tools"
+        },
+        {
+          "kind": "inventory",
+          "id": "61000000-0000-4000-8000-000000000002",
+          "name": "Workshop",
+          "description": null,
+          "group_id": "61000000-0000-4000-8000-000000000001"
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000003",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Size",
+          "field_type": "select",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000004",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Manual",
+          "field_type": "attachment",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        },
+        {
+          "kind": "option",
+          "id": "61000000-0000-4000-8000-000000000005",
+          "field_id": "61000000-0000-4000-8000-000000000003",
+          "name": "L",
+          "order_key": "a"
+        },
+        {
+          "kind": "item",
+          "id": "61000000-0000-4000-8000-000000000006",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "order_key": "a",
+          "cells": {
+            "61000000-0000-4000-8000-000000000003": "61000000-0000-4000-8000-000000000005",
+            "61000000-0000-4000-8000-000000000004": [
+              "61000000-0000-4000-8000-000000000007"
+            ]
+          }
+        },
+        {
+          "kind": "attachment",
+          "id": "61000000-0000-4000-8000-000000000007",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "field_id": "61000000-0000-4000-8000-000000000004",
+          "item_id": "61000000-0000-4000-8000-000000000006",
+          "filename": "m.pdf",
+          "media_type": "application/pdf",
+          "byte_size": 3,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "a missing structural parent",
+      "documents": [
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000003",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Size",
+          "field_type": "select",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "option",
+          "id": "61000000-0000-4000-8000-000000000005",
+          "field_id": "61000000-0000-4000-8000-000000000003",
+          "name": "L",
+          "order_key": "a"
+        }
+      ],
+      "expected": [
+        {
+          "object": {
+            "kind": "field",
+            "id": "61000000-0000-4000-8000-000000000003"
+          },
+          "reference": "61000000-0000-4000-8000-000000000002"
+        }
+      ]
+    },
+    {
+      "name": "a group that is not staged",
+      "documents": [
+        {
+          "kind": "inventory",
+          "id": "61000000-0000-4000-8000-000000000002",
+          "name": "Workshop",
+          "description": null,
+          "group_id": "61000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "expected": [
+        {
+          "object": {
+            "kind": "inventory",
+            "id": "61000000-0000-4000-8000-000000000002"
+          },
+          "reference": "61000000-0000-4000-8000-000000000001"
+        }
+      ]
+    },
+    {
+      "name": "a cell field and an attachment that are not staged",
+      "documents": [
+        {
+          "kind": "group",
+          "id": "61000000-0000-4000-8000-000000000001",
+          "name": "Tools"
+        },
+        {
+          "kind": "inventory",
+          "id": "61000000-0000-4000-8000-000000000002",
+          "name": "Workshop",
+          "description": null,
+          "group_id": "61000000-0000-4000-8000-000000000001"
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000003",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Size",
+          "field_type": "select",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "option",
+          "id": "61000000-0000-4000-8000-000000000005",
+          "field_id": "61000000-0000-4000-8000-000000000003",
+          "name": "L",
+          "order_key": "a"
+        },
+        {
+          "kind": "item",
+          "id": "61000000-0000-4000-8000-000000000006",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "order_key": "a",
+          "cells": {
+            "61000000-0000-4000-8000-000000000003": "61000000-0000-4000-8000-000000000005",
+            "61000000-0000-4000-8000-000000000004": [
+              "61000000-0000-4000-8000-000000000007"
+            ],
+            "61000000-0000-4000-8000-0000000000ff": "v"
+          }
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000004",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Manual",
+          "field_type": "attachment",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        }
+      ],
+      "expected": [
+        {
+          "object": {
+            "kind": "item",
+            "id": "61000000-0000-4000-8000-000000000006"
+          },
+          "reference": "61000000-0000-4000-8000-000000000007"
+        },
+        {
+          "object": {
+            "kind": "item",
+            "id": "61000000-0000-4000-8000-000000000006"
+          },
+          "reference": "61000000-0000-4000-8000-0000000000ff"
+        }
+      ]
+    },
+    {
+      "name": "a deleted option a cell keeps is no reference",
+      "documents": [
+        {
+          "kind": "group",
+          "id": "61000000-0000-4000-8000-000000000001",
+          "name": "Tools"
+        },
+        {
+          "kind": "inventory",
+          "id": "61000000-0000-4000-8000-000000000002",
+          "name": "Workshop",
+          "description": null,
+          "group_id": "61000000-0000-4000-8000-000000000001"
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000003",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Size",
+          "field_type": "select",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "item",
+          "id": "61000000-0000-4000-8000-000000000006",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "order_key": "a",
+          "cells": {
+            "61000000-0000-4000-8000-000000000003": "61000000-0000-4000-8000-000000000005"
+          }
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000004",
+          "inventory_id": "61000000-0000-4000-8000-000000000002",
+          "name": "Manual",
+          "field_type": "attachment",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "a parent of another kind",
+      "documents": [
+        {
+          "kind": "group",
+          "id": "61000000-0000-4000-8000-000000000001",
+          "name": "Tools"
+        },
+        {
+          "kind": "field",
+          "id": "61000000-0000-4000-8000-000000000003",
+          "inventory_id": "61000000-0000-4000-8000-000000000001",
+          "name": "Size",
+          "field_type": "select",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        }
+      ],
+      "expected": [
+        {
+          "object": {
+            "kind": "field",
+            "id": "61000000-0000-4000-8000-000000000003"
+          },
+          "reference": "61000000-0000-4000-8000-000000000001"
+        }
+      ]
     }
   ]
 }

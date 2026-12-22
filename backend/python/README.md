@@ -157,7 +157,8 @@ database with other content, an unknown or newer revision or schema family. Ever
 account carries its `account_id`, and every relation is a composite key including it, so no
 reference crosses accounts, whatever writes the row. Revision 0009 dropped the inventory domain
 tables of revision 0002, which no server version wrote; it refuses a database in which any of them
-holds a row. SQLite switches to WAL only after a database was accepted. Several server processes may share a PostgreSQL database; their first
+holds a row. Revision 0010 adds the replacement tables (`replacements`, `replacement_pages`,
+`replacement_documents`); it is additive, and archives of revision 0009 restore. SQLite switches to WAL only after a database was accepted. Several server processes may share a PostgreSQL database; their first
 start is serialized by an advisory lock.
 
 Writes go through `inventory_server.store.account_transaction(engine, account_id, generation)`.
@@ -254,6 +255,10 @@ members the server does not know (migration 0006).
 | `GET /api/v1/sync/feed?contract=1&cursor=…`                                                                       | Objects changed after the cursor as of the page end: `objects`, `cursor`, `position`, `head`                               |
 | `POST /api/v1/sync/confirm` `{"contract", "cursor", "sequence"}`                                                  | `ok` with the device's confirmed `position` and receipt `lower_bound`                                                      |
 | `POST /api/v1/sync/operations` `{"contract", "device_id", "generation", "sequence", "payload_sha256", "payload"}` | `ok` with `position`, `changed` objects and their revisions, opened or updated `cases`; a replay returns the stored answer |
+| `POST /api/v1/sync/replacements` `{"contract", "replacement_id", "account_data", "head"}`                         | Start a replacement of the account's data (below): state `staging`                                                         |
+| `POST /api/v1/sync/replacements/stage` `{"contract", "replacement_id", "page", "documents"}`                      | Stage one page of live documents: state `staging` with `pages` and `objects`                                               |
+| `POST /api/v1/sync/replacements/activate` `{"contract", "replacement_id", "pages", "objects", "digest"}`          | Accept the staged state: state `backing-up`; a repeat answers the current state                                            |
+| `GET /api/v1/sync/replacements?contract=1&replacement_id=…`                                                       | State of the device's replacement: `staging`, `backing-up`, `activated` or `failed` with `reason`                          |
 
 Limits announced in the handshake: 500 objects per batch, 1000 objects per page, 16 MiB per
 message. The `device` member of an `ok` handshake is the device's state in the current generation
@@ -299,9 +304,42 @@ deleted. A deleted attachment releases its original when its deletion entry goes
 tombstones, cases with their originals and unconfirmed receipts stay; receipts of revoked devices
 are deleted. A device whose cursor expired reads a snapshot and sends its real base as overrides.
 
+**Replacement of account data** (`contracts/sync/spec.md` section 11.7). A device that compared
+its data with the server's and decided to keep its own replaces the account's data: it starts a
+replacement with an ID of its choice against the account data and feed head it compared with
+(another head is `precondition-failed`), stages its live documents in pages of at most 500 (each
+object once; a page sent again with the same documents is accepted) and activates with the number of
+pages and documents and their digest. Activation refuses with `invalid-message` an inconsistent
+staging, a staged ID the account holds as another kind or as a case, and a reference (parent, group,
+cell field, attachment of a cell) to an object that is not staged; with `precondition-failed` (and
+the replacement `failed`) a moved head or generation; with `missing-file` and the hashes to upload
+an attachment whose original the account lacks; with `busy` (`Retry-After: 10`) while another
+replacement of the account or a backup or restore of the root runs. Only the starting device sees
+its replacement; any other ID is `unknown-replacement` (`410`).
+
+An accepted replacement (`backing-up`) is a job of the server process. Under the maintenance lock
+in `backup` mode it writes an account backup with origin `pre-replacement` to the backup
+directory (see "Server backups"; the free-space reserve applies); if that fails, the replacement
+fails (`backup-failed`) and nothing changes. Then one transaction checks generation and head again
+and activates: staged documents become the objects' documents (revision + 1 where the document
+changes, 1 for new objects), every other object becomes a tombstone, the account's cases, their
+`case` references and the feed go, `attachment` references follow the staged attachments, the
+account data keeps its ID and gets the next generation with `feed_head = retained_after = 0`, and
+the starting device is registered in it with sequence 0. The replacement is then `activated` with
+the new account data, cursor and position 0; every other device gets `generation-changed`.
+Receipts and device states of the earlier generation stay. While the job runs, operations and
+confirmations of the account answer `busy` with `Retry-After: 10`; handshakes, feed and snapshot
+reads continue. A server start marks every replacement still `backing-up` as `failed`
+(`interrupted`); nothing of it was committed. With several server processes on one PostgreSQL
+database, a start of one process also fails a replacement another process is running, which the
+device then starts again after a new comparison. A staging replacement is dropped 24 hours after
+its start, a finished one 30 days after it ended; a new start of the same device drops its earlier
+staging or failed replacement. Replacements are never part of a backup, and a restore leaves none.
+
 `sync status ACCOUNT` shows the generation, the feed head, `retained_after`, the open cases and, per device of
 the current generation, the confirmed position, last sequence, receipt lower bound and last
-confirmation. Logs name account, device and error code, never credentials or content.
+confirmation, and a line per replacement that is staging or backing up. Logs name account, device
+and error code, never credentials or content.
 
 ## Server files
 
@@ -368,7 +406,7 @@ The directory is `--directory`, else `--backup-directory`/`INVENTORY_BACKUP_DIRE
 
 **Format v1.** One ZIP file (ZIP64) `inventory-server-<kind>-<UTC>-<run>.zip`. `manifest.json`, the
 last member, names format and version, kind (`full`, `account`), origin (`manual`, `scheduled`,
-`pre-restore`), dialect, Alembic schema revision and family, server identity, the accounts, the
+`pre-restore`, `pre-replacement`), dialect, Alembic schema revision and family, server identity, the accounts, the
 creation time and every member with path, byte size and SHA-256; a table member also has its columns
 and row count. Tables are JSON Lines below `tables/`, parents first, one JSON array of the column
 values per row ordered by primary key; values are strings, integers or `null`, so nothing is
@@ -476,8 +514,8 @@ while another backup or a restore holds the maintenance lock.
 
 Retention runs only after a successful run and only on scheduled full backups of this server in the
 schedule's directory: it keeps at most `--max-count` of them and removes those older than
-`--max-age-days`, but never the backup just written. Manual and pre-restore backups, archives of
-other servers and damaged files are never pruned, and a failed run prunes nothing.
+`--max-age-days`, but never the backup just written. Manual, pre-restore and pre-replacement
+backups, archives of other servers and damaged files are never pruned, and a failed run prunes nothing.
 
 ## Local device credential
 

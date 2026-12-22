@@ -12,7 +12,8 @@ from inventory_domain.sync.canonical import (
 from inventory_domain.sync.cases import open_case, resolve
 from inventory_domain.sync.merge import merge
 from inventory_domain.sync.protocol import (
-    ERRORS, assemble_snapshot, batch_base, check_batch, check_cursor, classify_operation, negotiate,
+    ERRORS, assemble_snapshot, batch_base, check_batch, check_cursor, check_replacement_page, classify_operation,
+    negotiate, replacement_digest, unresolved_references,
 )
 from inventory_domain.sync.projection import (
     attachment_document, field_document, group_document, inventory_document, item_document,
@@ -183,11 +184,18 @@ class ProtocolVectorsTest(unittest.TestCase):
             ("operations", lambda case: classify_operation(case["operation"], case["device"])),
             ("bases", lambda case: batch_base(case["current"], case["later"], case["overrides"])),
             ("batches", lambda case: check_batch(case["payload"], case["server"])),
+            ("replacement_pages", lambda case: check_replacement_page(case["message"], case["server"])),
+            ("replacement_references", lambda case: unresolved_references({doc["id"]: doc for doc in case["documents"]})),
         )
         for group, decide in groups:
             for case in content[group]:
                 with self.subTest(f"{group}: {case['name']}"):
                     self.assertEqual(canonical_text(decide(case)), canonical_text(case["expected"]))
+
+    def test_replacement_digests(self) -> None:
+        for case in vectors("protocol.json")["replacement_digests"]:
+            with self.subTest(case["name"]):
+                self.assertEqual(replacement_digest(case["documents"]), case["digest"])
 
     def test_error_catalogue(self) -> None:
         catalogue = {entry["code"]: entry["action"] for entry in vectors("protocol.json")["errors"]}

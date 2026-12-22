@@ -1,5 +1,6 @@
 // Independent check of the sync contract vectors: every case that names canonical `bytes` and a
-// `sha256` must reproduce both with ECMAScript JSON semantics, without the Python implementation.
+// `sha256` must reproduce both with ECMAScript JSON semantics, without the Python implementation;
+// so must every replacement digest (spec section 11.7).
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 
@@ -58,6 +59,23 @@ for (const name of readdirSync(directory).filter((file) =>
       failures.push(`${name}: ${test.name}: got ${bytes} (${sha256})`);
     checked++;
   }
+}
+const sha256 = (text) =>
+  createHash("sha256").update(text, "utf8").digest("hex");
+const protocol = JSON.parse(
+  readFileSync(new URL("protocol.json", directory), "utf8"),
+);
+for (const test of protocol.replacement_digests ?? []) {
+  // Object IDs are lowercase ASCII, so code unit order is the contract's ID order.
+  const lines = [...test.documents]
+    .sort((left, right) =>
+      left.id < right.id ? -1 : left.id > right.id ? 1 : 0,
+    )
+    .map((document) => `${sha256(canonical(document))}\n`);
+  const digest = sha256(lines.join(""));
+  if (digest !== test.digest)
+    failures.push(`protocol.json: ${test.name}: got digest ${digest}`);
+  checked++;
 }
 if (checked === 0) failures.push("No canonical vectors found.");
 if (failures.length) {

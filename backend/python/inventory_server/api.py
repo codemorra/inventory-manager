@@ -23,6 +23,7 @@ from .configuration import DEFAULT_MAX_TRANSFERS
 from .devices import Device, DeviceRevoked
 from .files import FileStore
 from .http import ApiError, error_response
+from .replacements import Replacements
 from .sync_api import add_sync_routes
 from .transfers import TransferSlots, add_file_routes
 
@@ -81,11 +82,13 @@ class AddressLimiter:
 
 @dataclass(frozen=True, slots=True)
 class Access:
-    """What the device API needs: the database, the originals, transfer slots and the per-address limiters."""
+    """What the device API needs: the database, the originals, transfer slots, the replacement service and
+    the per-address limiters."""
 
     engine: Engine
     files: FileStore | None = None
     slots: TransferSlots = field(default_factory=lambda: TransferSlots(DEFAULT_MAX_TRANSFERS))
+    replacements: Replacements | None = None
     pairing_limiter: AddressLimiter = field(default_factory=lambda: AddressLimiter(PAIRING_FAILURES_PER_ADDRESS, WINDOW_SECONDS))
     device_limiter: AddressLimiter = field(default_factory=lambda: AddressLimiter(DEVICE_FAILURES_PER_ADDRESS, WINDOW_SECONDS))
 
@@ -150,7 +153,7 @@ def device_router(access: Access) -> APIRouter:
         return {"credential": credential}
 
     add_file_routes(router, access.files, access.slots, current_device)
-    add_sync_routes(router, access.engine, current_device)
+    add_sync_routes(router, access.engine, current_device, access.replacements)
     return router
 
 
