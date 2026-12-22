@@ -56,6 +56,27 @@ def parse(text: str) -> Any:
     return parse_message(text.encode("utf-8"))
 
 
+@dataclass(frozen=True, slots=True)
+class Replacement:
+    """A replacement of the server's account data this device started (``sync_replacement``)."""
+
+    id: str
+    origin: str
+    device_id: str
+    account_data_id: str
+    generation: int
+    head: int
+    horizon: int
+    phase: str
+
+
+def replacement(connection: Connection) -> Replacement | None:
+    row = connection.exec_driver_sql(
+        "SELECT id, origin, device_id, account_data_id, generation, head, horizon, phase FROM sync_replacement"
+    ).first()
+    return None if row is None else Replacement(*row)
+
+
 def binding(connection: Connection) -> Binding | None:
     row = connection.exec_driver_sql(
         """SELECT origin, account_data_id, generation, device_id, state, reason, missing, cursor, position,

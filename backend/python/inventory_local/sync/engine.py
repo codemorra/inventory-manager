@@ -138,11 +138,27 @@ class SyncEngine:
             raise Stop("unbound", "unbound")
         return found
 
+    def handshake(self) -> dict[str, Any]:
+        """Hello without account data (registers the device in the current generation); sets the limits.
+
+        Raises:
+            FirstBindingRefused: The server's refusal code.
+            TransportError, Unauthorized: The server could not be asked.
+        """
+        answer = self.client.hello(list(self.supported), None)
+        if answer["status"] != "ok":
+            raise FirstBindingRefused(answer.get("error", "invalid-answer"))
+        self.client.max_message_bytes = answer["limits"]["max_message_bytes"]
+        self.limits = answer["limits"]
+        return answer
+
     # Run
 
     def run(self) -> RunResult:
         """Run once; never raises for server, transport or binding problems (see ``RunResult``)."""
         try:
+            if self._read(state.replacement) is not None:
+                self._settle_replacement()
             current = self.binding()
             if current.state != "active":
                 raise Stop(current.state, current.reason)
@@ -164,12 +180,26 @@ class SyncEngine:
             self.result.outcome, self.result.code = "interrupted", "no-credential"
         except OriginalMissing:
             self.result.outcome, self.result.code = "interrupted", "original-mismatch"
+        except FirstBindingRefused as refused:
+            self.result.outcome, self.result.code = "interrupted", refused.code
         logger.info("Sync run ended", extra={
             "outcome": self.result.outcome, "code": self.result.code, "sent": self.result.sent,
             "applied": self.result.applied, "uploaded": self.result.uploaded, "downloaded": self.result.downloaded,
             "cases": self.result.cases,
         })
         return self.result
+
+    def _settle_replacement(self) -> None:
+        """A replacement this device started comes first: no batch is sent while it is open."""
+        # The replacement module builds on this one.
+        from .replacement import ReplacementFailed, settle
+
+        try:
+            if settle(self) == "pending":
+                raise Stop("interrupted", "replacement-pending")
+        except ReplacementFailed as failed:
+            # Nothing changed on the server; the earlier binding (or none) continues.
+            logger.info("Sync replacement ended without a change", extra={"reason": failed.reason})
 
     def _end(self, stop: Callable[[], None]) -> None:
         try:
@@ -638,10 +668,7 @@ def read_server(engine: SyncEngine) -> tuple[dict[str, Any], dict[str, Any], int
         FirstBindingRefused: The server's refusal code of the handshake or snapshot.
         TransportError, Unauthorized: The server could not be asked.
     """
-    answer = engine.client.hello(list(engine.supported), None)
-    if answer["status"] != "ok":
-        raise FirstBindingRefused(answer.get("error", "invalid-answer"))
-    engine.client.max_message_bytes = answer["limits"]["max_message_bytes"]
+    answer = engine.handshake()
     pages = [engine.client.snapshot()]
     while pages[-1]["status"] == "ok" and pages[-1].get("last") is not True:
         pages.append(engine.client.snapshot(pages[0]["snapshot"], len(pages) + 1))

@@ -82,6 +82,26 @@ class SyncClient:
     def confirm(self, cursor: str, sequence: int) -> dict[str, Any]:
         return self._post("/api/v1/sync/confirm", {"cursor": cursor, "sequence": sequence})
 
+    # Replacement of account data (contract section 11.7).
+
+    def start_replacement(self, replacement_id: str, account_data: dict, head: int) -> dict[str, Any]:
+        return self._post("/api/v1/sync/replacements", {
+            "replacement_id": replacement_id, "account_data": account_data, "head": head,
+        })
+
+    def stage_replacement(self, replacement_id: str, page: int, documents: list[dict]) -> dict[str, Any]:
+        return self._post("/api/v1/sync/replacements/stage", {
+            "replacement_id": replacement_id, "page": page, "documents": documents,
+        })
+
+    def activate_replacement(self, replacement_id: str, pages: int, objects: int, digest: str) -> dict[str, Any]:
+        return self._post("/api/v1/sync/replacements/activate", {
+            "replacement_id": replacement_id, "pages": pages, "objects": objects, "digest": digest,
+        })
+
+    def replacement_status(self, replacement_id: str) -> dict[str, Any]:
+        return self._get("/api/v1/sync/replacements", {"replacement_id": replacement_id})
+
     # File protocol (``backend/python/README.md`` "Server files").
 
     def _file_answer(self, response: Response, *expected: int) -> dict[str, Any]:

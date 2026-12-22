@@ -16,6 +16,7 @@ from inventory_server.api import Access
 from inventory_server.app import create_app
 from inventory_server.database import prepare_database
 from inventory_server.files import FileStore
+from inventory_server.replacements import Replacements
 from inventory_server.transfers import TransferSlots
 from server_dialects import PostgresDatabase, SqliteDatabase, requires_postgresql
 from test_sync_client import ORIGIN, Device
@@ -23,8 +24,8 @@ from test_sync_client import ORIGIN, Device
 TOKEN = "t" * 40
 
 
-class ComparisonTests:
-    """Two Local devices and one server account; mixed with a database class."""
+class ComparisonFixture:
+    """Local devices and one server account with the replacement service; mixed with a database class."""
 
     def setUp(self) -> None:
         self.setUpDatabase()
@@ -32,16 +33,23 @@ class ComparisonTests:
         prepare_database(self.db)
         self.home = accounts.bootstrap(self.db, "home")
         self.files = FileStore(self.db, self.paths, 0)
-        self.app = create_app("sync", (), Access(self.db, self.files, TransferSlots(16)))
+        self.service = Replacements(self.db, self.paths, self.root / "backups")
+        self.addCleanup(self.service.join)
+        self.app = create_app("sync", (), Access(self.db, self.files, TransferSlots(16), self.service))
         self.a = Device(self, "Laptop")
         self.b = Device(self, "Phone")
         self.now = 1000.0
 
-    def control(self, device: Device) -> SyncControl:
-        control: SyncControl = device.app.state.sync_control
+    def control(self, device: Device, app=None) -> SyncControl:
+        control: SyncControl = (app or device.app).state.sync_control
         control.runner.transport = lambda _origin: device.transport
         control.credentials.hold(DeviceCredential(ORIGIN, device.device_id, self.home.id, device.paired.credential))
         control.clock = lambda: self.now
+
+        async def sleep(_seconds: float) -> None:
+            await asyncio.to_thread(self.service.join)
+
+        control.sleep = sleep
         return control
 
     def compare(self, device: Device) -> dict:
@@ -129,6 +137,11 @@ class ComparisonTests:
             "inventory": inventory, "equal": text_field, "different": inventory, "local_only": local_only,
             "server_only": server_only, "deleted_here": dropped, "deleted_on_server": kept,
         }
+
+
+
+class ComparisonTests(ComparisonFixture):
+    """Preview, connect, merge and take server."""
 
     # Preview
 
@@ -270,21 +283,29 @@ class ComparisonTests:
         self.assertEqual((self.a.binding().state, self.a.binding().reason), ("paused", "generation-changed"))
         self.assertEqual(self.a.app.state.sync.runtime.generation, generation)
 
-    def test_take_server_refuses_an_outdated_preview(self) -> None:
+    def describe(self, device: Device, inventory: str, description: str) -> None:
+        revision = device.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        device.call("PATCH", f"/inventories/{inventory}", {"description": description, "expected_revision": revision})
+
+    def test_both_replacing_choices_refuse_an_outdated_preview(self) -> None:
         ids = self.diverged()
-        preview = self.compare(self.a)
-        self.b.call("PATCH", f"/inventories/{ids['inventory']}", {"description": "meanwhile", "expected_revision": 4})
-        self.b.run()
-        before = self.a.documents()
-        job = self.confirm(self.a, "take-server", preview)
-        self.assertEqual((job.state, job.error["code"]), ("failed", "sync_preview_outdated"))
-        self.assertEqual(self.a.documents(), before)
-        preview = self.compare(self.a)
-        self.a.call("PATCH", f"/inventories/{ids['inventory']}", {"description": "local again", "expected_revision": 4})
-        job = self.confirm(self.a, "take-server", preview)
-        self.assertEqual((job.state, job.error["code"]), ("failed", "sync_preview_outdated"))
-        self.assertEqual(self.a.binding().reason, "generation-changed")
-        self.assertEqual(self.a.call("GET", f"/inventories/{ids['inventory']}")["description"], "local again")
+        for choice in ("take-server", "take-local"):
+            with self.subTest(choice):
+                preview = self.compare(self.a)
+                self.describe(self.b, ids["inventory"], f"meanwhile {choice}")
+                self.b.run()
+                before, server = self.a.documents(), self.server_documents()
+                job = self.confirm(self.a, choice, preview)
+                self.assertEqual((job.state, job.error["code"]), ("failed", "sync_preview_outdated"))
+                self.assertEqual((self.a.documents(), self.server_documents()), (before, server))
+                preview = self.compare(self.a)
+                self.describe(self.a, ids["inventory"], f"local again {choice}")
+                job = self.confirm(self.a, choice, preview)
+                self.assertEqual((job.state, job.error["code"]), ("failed", "sync_preview_outdated"))
+                self.assertEqual(self.server_documents(), server)
+                self.assertEqual(self.a.binding().reason, "generation-changed")
+                self.assertEqual(self.a.sql("SELECT count(*) FROM sync_replacement"), [(0,)])
+                self.assertEqual(self.a.call("GET", f"/inventories/{ids['inventory']}")["description"], f"local again {choice}")
 
     # Routes
 

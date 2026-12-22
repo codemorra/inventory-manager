@@ -4,7 +4,8 @@ A comparison reads the server's account data and compares it with the Local data
 kept here for 30 minutes and can be confirmed once. A confirmation runs as a background job, one at
 a time, whose phase and result the status shows. Network and binding work runs as sync work of the
 runner (never beside a sync run or an exclusive storage operation); "take server" replaces the Local
-data in an exclusive storage operation after a Local backup.
+data in an exclusive storage operation after a Local backup, "take local" replaces the server's
+(``replacement.py``). Disconnecting and dismissing earlier conflicts are handled here too.
 """
 
 import asyncio
@@ -25,7 +26,8 @@ from inventory_domain.identity import timestamp
 
 from ..device_credentials import CredentialError, CredentialStore
 from ..runtime import StorageOperations
-from . import comparison, state
+from ..sqlite.restore import UNBIND
+from . import comparison, replacement, state
 from .apply import unsupported
 from .client import FileRefused, Unauthorized
 from .engine import FirstBindingRefused, RunResult, SyncEngine, bind_merged, bind_replacing, local_content, read_server
@@ -34,6 +36,8 @@ from .runner import SyncBusy, SyncRunner
 from .transport import TransportError
 
 PREVIEW_LIFETIME = 30 * 60
+# Waiting for the server to back up and activate a replacement.
+POLL_START, POLL_MAX = 1.0, 10.0
 logger = logging.getLogger("inventory_local.sync")
 
 
@@ -49,6 +53,12 @@ class SyncRefused(Exception):
 
     def detail(self) -> dict[str, str]:
         return {"code": self.code, "message": self.message, **({"reason": self.reason} if self.reason else {})}
+
+
+def _rejoin(binding: state.Binding, device_id: str | None) -> bool:
+    """Whether only a comparison resumes the binding: a rejoin reason, or pairing gave another device."""
+    paused = binding.state == "paused" and binding.reason in comparison.REJOIN_REASONS
+    return paused or (device_id is not None and device_id != binding.device_id)
 
 
 def _outdated() -> SyncRefused:
@@ -71,6 +81,10 @@ def refusal(error: BaseException) -> SyncRefused | None:
         if isinstance(error.__cause__, ssl.SSLError):
             return SyncRefused(502, "server_certificate_untrusted", "The server's certificate is not trusted.")
         return SyncRefused(502, "server_unreachable", "The server cannot be reached.")
+    if isinstance(error, replacement.ReplacementFailed):
+        if error.reason == "precondition-failed":
+            return _outdated()
+        return SyncRefused(409, "sync_replacement_failed", "The server's data was not replaced.", error.reason)
     if isinstance(error, (FileRefused, OriginalMissing)):
         code = error.code if isinstance(error, FileRefused) else "original-mismatch"
         return SyncRefused(502, "sync_original_unavailable", "An original could not be transferred.", code)
@@ -103,12 +117,13 @@ class SyncControl:
 
     def __init__(
         self, runner: SyncRunner, operations: StorageOperations, credentials: CredentialStore,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], Any] = asyncio.sleep,
     ):
         self.runner = runner
         self.operations = operations
         self.credentials = credentials
         self.clock = clock
+        self.sleep = sleep
         self._preview: comparison.Preview | None = None
         self.job: Job | None = None
         self._task: asyncio.Task | None = None
@@ -120,7 +135,7 @@ class SyncControl:
             return work(tx.connection)
 
     @staticmethod
-    def _counts(connection: Connection) -> dict[str, Any]:
+    def _counts(connection: Connection, device_id: str | None) -> dict[str, Any]:
         current = state.binding(connection)
         cases = connection.exec_driver_sql("SELECT account_data_id, generation, status FROM sync_cases").all()
         own = [] if current is None else [
@@ -130,8 +145,10 @@ class SyncControl:
             "binding": None if current is None else {
                 "origin": current.origin, "account_data": {"id": current.account_data_id, "generation": current.generation},
                 "device_id": current.device_id, "state": current.state, "reason": current.reason,
-                "missing": current.missing, "position": current.position,
-                "rejoin": current.state == "paused" and current.reason in comparison.REJOIN_REASONS,
+                "missing": current.missing, "position": current.position, "rejoin": _rejoin(current, device_id),
+            },
+            "replacement": None if (pending := state.replacement(connection)) is None else {
+                "id": pending.id, "origin": pending.origin, "phase": pending.phase,
             },
             "pending_changes": connection.exec_driver_sql("SELECT count(*) FROM sync_marks").scalar_one(),
             "pending_operations": len(state.pending_operations(connection)),
@@ -142,8 +159,9 @@ class SyncControl:
 
     async def status(self) -> dict[str, Any]:
         """What the sync settings show; never the credential secret."""
-        counts = await asyncio.to_thread(self._read, self._counts)
         store, credential = self.credentials, self.credentials.current()
+        device_id = None if credential is None else credential.device_id
+        counts = await asyncio.to_thread(self._read, lambda connection: self._counts(connection, device_id))
         preview = self._current()
         return {
             "credential": {
@@ -164,10 +182,26 @@ class SyncControl:
         return self._preview
 
     @staticmethod
-    def _bindable(connection: Connection) -> None:
-        current = state.binding(connection)
-        if current is not None and not (current.state == "paused" and current.reason in comparison.REJOIN_REASONS):
-            raise SyncRefused(409, "sync_already_bound", "This device is already connected to its server.")
+    def _bindable(engine: SyncEngine) -> None:
+        """No binding, or one that only a comparison resumes (a rejoin), and no open replacement."""
+
+        def check(connection: Connection) -> None:
+            current = state.binding(connection)
+            if current is not None and not _rejoin(current, engine.device_id):
+                raise SyncRefused(409, "sync_already_bound", "This device is already connected to its server.")
+
+        engine._read(check)
+
+    @staticmethod
+    def _settle(engine: SyncEngine) -> None:
+        """Resolve a replacement left open by a lost answer or a restart before anything else."""
+        if engine._read(state.replacement) is None:
+            return
+        try:
+            if replacement.settle(engine) == "pending":
+                raise SyncRefused(409, "sync_replacement_pending", "The server is still replacing its data.")
+        except replacement.ReplacementFailed:
+            pass
 
     def _engine(self) -> tuple[SyncEngine, str]:
         credential = self.credentials.current()
@@ -177,7 +211,8 @@ class SyncControl:
 
     def _compare(self) -> comparison.Preview:
         engine, origin = self._engine()
-        engine._read(self._bindable)
+        self._settle(engine)
+        self._bindable(engine)
         answer, assembled, position = read_server(engine)
         snapshot = assembled["objects"]
 
@@ -243,13 +278,11 @@ class SyncControl:
             raise SyncRefused(404, "sync_preview_not_found", "The comparison expired or was replaced; compare again.")
         if not isinstance(choice, str) or choice not in kept.choices:
             raise SyncRefused(422, "invalid_sync_choice", "This comparison does not offer that choice.")
-        if choice == "take-local":
-            raise SyncRefused(409, "sync_choice_unavailable", "Replacing the server's data is not available yet.")
         if self.job is not None and self.job.state == "running":
             raise SyncRefused(409, "sync_job_running", "A confirmed comparison is still being carried out.")
         self._preview = None
         job = self.job = Job(str(uuid4()), choice, "checking", timestamp())
-        work = self._take_server if choice == "take-server" else self._merge
+        work = {"take-server": self._take_server, "take-local": self._take_local}.get(choice, self._merge)
         self._task = asyncio.create_task(self._carry_out(job, lambda: work(job, kept)))
         return job
 
@@ -278,7 +311,8 @@ class SyncControl:
     async def _merge(self, job: Job, preview: comparison.Preview) -> RunResult:
         def work() -> RunResult:
             engine = self._engine_for(preview)
-            engine._read(self._bindable)
+            self._settle(engine)
+            self._bindable(engine)
             job.phase = "binding"
             bind_merged(
                 engine, preview.origin, preview.account_data, preview.last_sequence, preview.documents, preview.cursor,
@@ -294,7 +328,8 @@ class SyncControl:
 
             def check_and_transfer() -> SyncEngine:
                 checked = self._engine_for(preview)
-                checked._read(self._bindable)
+                self._settle(checked)
+                self._bindable(checked)
                 if unsupported(preview.documents, checked.supported):
                     raise FirstBindingRefused("unsupported-requires")
                 answer = checked.client.hello(list(checked.supported), None)
@@ -316,8 +351,10 @@ class SyncControl:
             engine = await self.runner.call(check_and_transfer)
 
             def unchanged(connection: Connection) -> None:
-                self._bindable(connection)
-                if state.clock(connection) != preview.clock:
+                current = state.binding(connection)
+                if current is not None and not _rejoin(current, engine.device_id):
+                    raise _outdated()
+                if state.replacement(connection) is not None or state.clock(connection) != preview.clock:
                     raise _outdated()
 
             def replace() -> None:
@@ -341,6 +378,105 @@ class SyncControl:
                 raise SyncBusy("storage-busy")
         job.phase = "synchronizing"
         return await self.runner.call(engine.run)
+
+    async def _take_local(self, job: Job, preview: comparison.Preview) -> RunResult:
+        def send() -> tuple[SyncEngine, dict[str, Any]]:
+            engine = self._engine_for(preview)
+            self._settle(engine)
+            self._bindable(engine)
+            if engine.handshake()["account_data"] != preview.account_data:
+                raise _outdated()
+
+            def unchanged(clock: int) -> None:
+                if clock != preview.clock:
+                    raise _outdated()
+
+            job.phase = "uploading"
+            record, documents = replacement.begin(engine, preview.origin, preview.account_data, preview.position, unchanged)
+            answer = replacement.send(engine, record, documents)
+            job.phase = "activating"
+            return engine, answer
+
+        engine, answer = await self.runner.call(send)
+        delay = POLL_START
+        while await self.runner.call(lambda: replacement.settle(engine, answer)) != "activated":
+            answer = None
+            await self.sleep(delay)
+            delay = min(delay * 2, POLL_MAX)
+        job.phase = "synchronizing"
+        return await self.runner.call(engine.run)
+
+    # Disconnect and earlier conflicts
+
+    async def disconnect(self) -> dict[str, Any]:
+        """Remove the binding and the device credential; local data, stored cases and their originals stay.
+
+        Raises:
+            SyncRefused: A job or other sync work runs, or the credential could not be removed.
+        """
+        if self.job is not None and self.job.state == "running":
+            raise SyncRefused(409, "sync_job_running", "A confirmed comparison is still being carried out.")
+
+        def unbind() -> None:
+            with self.runner.store.transaction(write=True) as tx:
+                for statement in UNBIND:
+                    tx.connection.exec_driver_sql(statement)
+
+        try:
+            await self.runner.call(unbind)
+        except SyncBusy as error:
+            raise refusal(error) from error
+        self._preview = None
+        try:
+            await asyncio.to_thread(self.credentials.clear)
+        except OSError as error:
+            raise SyncRefused(500, "device_credential_not_removed", "The device credential could not be removed.") from error
+        logger.info("Sync disconnected")
+        return await self.status()
+
+    async def cases(self) -> list[dict[str, Any]]:
+        """Every stored case with its document; ``earlier`` marks those of another binding (or none)."""
+
+        def read(connection: Connection) -> list[dict[str, Any]]:
+            current = state.binding(connection)
+            rows = connection.exec_driver_sql(
+                "SELECT id, account_data_id, generation, version, status, document, stored_at FROM sync_cases ORDER BY stored_at, id"
+            ).mappings().all()
+            return [{
+                "id": row["id"], "status": row["status"], "version": row["version"], "stored_at": row["stored_at"],
+                "account_data": {"id": row["account_data_id"], "generation": row["generation"]},
+                "earlier": current is None
+                or (row["account_data_id"], row["generation"]) != (current.account_data_id, current.generation),
+                "document": state.parse(row["document"]),
+            } for row in rows]
+
+        return await asyncio.to_thread(self._read, read)
+
+    async def dismiss(self, case_id: str) -> None:
+        """Delete an earlier conflict and release the originals it protects.
+
+        Raises:
+            SyncRefused: ``sync_case_not_found``, or ``sync_case_current`` for a case of the binding.
+        """
+
+        def delete() -> None:
+            with self.runner.store.transaction(write=True) as tx:
+                connection = tx.connection
+                row = connection.exec_driver_sql(
+                    "SELECT account_data_id, generation FROM sync_cases WHERE id = ?", (case_id,),
+                ).first()
+                if row is None:
+                    raise SyncRefused(404, "sync_case_not_found", "There is no such conflict.")
+                current = state.binding(connection)
+                if current is not None and (row.account_data_id, row.generation) == (current.account_data_id, current.generation):
+                    raise SyncRefused(409, "sync_case_current", "A conflict of the current connection is resolved, not dismissed.")
+                connection.exec_driver_sql("DELETE FROM sync_cases WHERE id = ?", (case_id,))
+                connection.exec_driver_sql(
+                    "DELETE FROM sync_protected_originals WHERE holder_kind = 'case' AND holder_id = ?", (case_id,),
+                )
+
+        await asyncio.to_thread(delete)
+        logger.info("Earlier sync conflict dismissed")
 
     async def close(self) -> None:
         """Wait for a running confirmation; after shutdown began its remaining sync work is refused."""

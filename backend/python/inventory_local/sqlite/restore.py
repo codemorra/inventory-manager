@@ -59,7 +59,7 @@ GROUP BY attachment_id"""
 # The sync state a restore retires (the binding ends); cases and their originals stay.
 UNBIND = (
     "DELETE FROM sync_operation_objects", "DELETE FROM sync_operations", "DELETE FROM sync_marks",
-    "DELETE FROM sync_base", "DELETE FROM sync_binding",
+    "DELETE FROM sync_base", "DELETE FROM sync_binding", "DELETE FROM sync_replacement",
     "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation'",
 )
 
@@ -120,8 +120,8 @@ def migrate_restore_database(path: Path, migrations: tuple[Migration, ...], file
 def unbind(path: Path) -> None:
     """Retire the sync binding of a restore candidate: the restored data starts unbound.
 
-    Binding, base, cursor, marks and outgoing operations go; stored cases and the originals they
-    protect stay as local conflict records. Local data is not changed.
+    Binding, base, cursor, marks, outgoing operations and a started replacement go; stored cases and
+    the originals they protect stay as local conflict records. Local data is not changed.
     """
     with closing(connect(path)) as db:
         db.execute("BEGIN IMMEDIATE")
