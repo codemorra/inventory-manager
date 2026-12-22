@@ -5,8 +5,9 @@ kept here for 30 minutes and can be confirmed once. A confirmation runs as a bac
 a time, whose phase and result the status shows. Network and binding work runs as sync work of the
 runner (never beside a sync run or an exclusive storage operation); "take server" replaces the Local
 data in an exclusive storage operation after a Local backup, "take local" replaces the server's
-(``replacement.py``). Disconnecting, pausing and resuming automatic sync, "sync now" and dismissing
-earlier conflicts are handled here too; ``worker.SyncWorker`` starts the runs.
+(``replacement.py``). Disconnecting, pausing and resuming automatic sync, "sync now", deciding open
+conflicts (``resolutions.py``) and dismissing earlier ones are handled here too;
+``worker.SyncWorker`` starts the runs.
 """
 
 import asyncio
@@ -24,11 +25,14 @@ from uuid import uuid4
 from sqlalchemy.engine import Connection
 
 from inventory_domain.identity import timestamp
+from inventory_domain.sync import cases as case_rules
+from inventory_domain.sync.order import MAX_LENGTH
+from inventory_domain.sync.projection import UUID, valid_order_key
 
 from ..device_credentials import CredentialError, CredentialStore
 from ..runtime import StorageOperations
 from ..sqlite.restore import UNBIND
-from . import comparison, replacement, state
+from . import comparison, replacement, resolutions, state
 from .apply import unsupported
 from .client import FileRefused, Unauthorized
 from .engine import FirstBindingRefused, RunResult, SyncEngine, bind_merged, bind_replacing, local_content, read_server
@@ -40,6 +44,7 @@ from .worker import SyncWorker
 PREVIEW_LIFETIME = 30 * 60
 # Waiting for the server to back up and activate a replacement.
 POLL_START, POLL_MAX = 1.0, 10.0
+MAX_NUMBER = 2**53 - 1
 logger = logging.getLogger("inventory_local.sync")
 
 
@@ -61,6 +66,42 @@ def _rejoin(binding: state.Binding, device_id: str | None) -> bool:
     """Whether only a comparison resumes the binding: a rejoin reason, or pairing gave another device."""
     paused = binding.state == "paused" and binding.reason in comparison.REJOIN_REASONS
     return paused or (device_id is not None and device_id != binding.device_id)
+
+
+def _resolution_payload(case_id: str, body: object) -> dict[str, Any]:
+    """The resolution operation's payload from a decision as ``SyncControl.case_choices`` offered it.
+
+    Raises:
+        SyncRefused: ``sync_resolution_invalid`` for a malformed decision.
+    """
+    invalid = SyncRefused(400, "sync_resolution_invalid", "The decision is malformed.")
+    if not isinstance(body, dict):
+        raise invalid
+    version, choice, numbers = body.get("case_version"), body.get("choice"), body.get("numbers") or {}
+    if type(version) is not int or version < 1 or choice not in ("confirmed", "proposed", "both"):
+        raise invalid
+    if not isinstance(numbers, dict) or not all(
+        isinstance(item_id, str) and isinstance(assigned, dict) and assigned and all(
+            isinstance(field_id, str) and type(number) is int and 1 <= number <= MAX_NUMBER
+            for field_id, number in assigned.items()
+        ) for item_id, assigned in numbers.items()
+    ):
+        raise invalid
+    payload: dict[str, Any] = {"type": "resolution", "case_id": case_id, "case_version": version, "choice": choice}
+    if numbers:
+        payload["numbers"] = numbers
+    new_ids, order_key = body.get("new_ids"), body.get("order_key")
+    if choice != "both":
+        if new_ids is not None or order_key is not None:
+            raise invalid
+        return payload
+    if not isinstance(new_ids, dict) or not new_ids or not all(
+        isinstance(key, str) and isinstance(value, str) and UUID.match(value) for key, value in new_ids.items()
+    ) or len(set(new_ids.values())) != len(new_ids):
+        raise invalid
+    if not valid_order_key(order_key) or len(order_key) > MAX_LENGTH:
+        raise invalid
+    return payload | {"new_ids": new_ids, "order_key": order_key}
 
 
 def _outdated() -> SyncRefused:
@@ -516,10 +557,12 @@ class SyncControl:
         return await self.status()
 
     async def cases(self) -> list[dict[str, Any]]:
-        """Every stored case with its document; ``earlier`` marks those of another binding (or none)."""
+        """Every stored case with its document; ``earlier`` marks those of another binding (or none),
+        ``resolution`` the latest decision sent or waiting to be sent (``resolutions.latest``)."""
 
         def read(connection: Connection) -> list[dict[str, Any]]:
             current = state.binding(connection)
+            decided = resolutions.latest(connection)
             rows = connection.exec_driver_sql(
                 "SELECT id, account_data_id, generation, version, status, document, stored_at FROM sync_cases ORDER BY stored_at, id"
             ).mappings().all()
@@ -529,9 +572,94 @@ class SyncControl:
                 "earlier": current is None
                 or (row["account_data_id"], row["generation"]) != (current.account_data_id, current.generation),
                 "document": state.parse(row["document"]),
+                "resolution": decided.get(row["id"]),
             } for row in rows]
 
         return await asyncio.to_thread(self._read, read)
+
+    @staticmethod
+    def _open_case(connection: Connection, case_id: str, device_id: str | None) -> dict[str, Any]:
+        """The document of an open case of the current binding.
+
+        Raises:
+            SyncRefused: ``sync_case_not_found``, ``sync_case_earlier`` (another or no binding),
+                ``sync_rejoin_needed`` or ``sync_case_resolved``.
+        """
+        row = connection.exec_driver_sql(
+            "SELECT account_data_id, generation, status, document FROM sync_cases WHERE id = ?", (case_id,),
+        ).first()
+        if row is None:
+            raise SyncRefused(404, "sync_case_not_found", "There is no such conflict.")
+        current = state.binding(connection)
+        if current is None or (row.account_data_id, row.generation) != (current.account_data_id, current.generation):
+            raise SyncRefused(409, "sync_case_earlier", "A conflict of an earlier connection can only be dismissed.")
+        if _rejoin(current, device_id):
+            raise SyncRefused(409, "sync_rejoin_needed", "Compare the data to connect again.")
+        if row.status != "open":
+            raise SyncRefused(409, "sync_case_resolved", "This conflict is resolved already.")
+        return state.parse(row.document)
+
+    def _device_id(self) -> str | None:
+        return None if (credential := self.credentials.current()) is None else credential.device_id
+
+    async def case_choices(self, case_id: str) -> dict[str, Any]:
+        """The choices of an open case of the current binding with the numbers and copy IDs each would
+        use (``resolutions.choices``).
+
+        Raises:
+            SyncRefused: See ``_open_case``.
+        """
+        device_id = self._device_id()
+
+        def read(connection: Connection) -> dict[str, Any]:
+            case = self._open_case(connection, case_id, device_id)
+            return {"case_id": case_id, "case_version": case["version"], "choices": resolutions.choices(connection, case)}
+
+        return await asyncio.to_thread(self._read, read)
+
+    async def resolve(self, case_id: str, body: object) -> dict[str, Any]:
+        """Queue a decision on an open case as a resolution operation and request a run.
+
+        Args:
+            body: ``case_version``, ``choice`` and the ``numbers`` shown; for ``both`` also the
+                ``new_ids`` and ``order_key`` that ``case_choices`` offered.
+
+        Returns:
+            The case as ``cases`` lists it, with the pending resolution.
+
+        Raises:
+            SyncRefused: ``sync_resolution_invalid`` (malformed or not allowed for the case),
+                ``sync_case_changed`` (another case version), ``sync_resolution_pending`` (a decision
+                waits for the server or was taken), ``sync_choices_outdated`` (the copy needs other
+                IDs now), or one of ``_open_case``.
+        """
+        payload = _resolution_payload(case_id, body)
+        device_id = self._device_id()
+
+        def store() -> None:
+            with self.runner.store.transaction(write=True) as tx:
+                connection = tx.connection
+                case = self._open_case(connection, case_id, device_id)
+                if payload["case_version"] != case["version"]:
+                    raise SyncRefused(409, "sync_case_changed", "The conflict changed; decide again.")
+                if payload["choice"] not in case_rules.choices(case):
+                    raise SyncRefused(400, "sync_resolution_invalid", "This choice is not possible for the conflict.")
+                previous = resolutions.latest(connection).get(case_id)
+                if previous is not None and (previous["state"] == "pending" or previous["answer"].get("status") != "error"):
+                    raise SyncRefused(409, "sync_resolution_pending", "A decision on this conflict waits for the server.")
+                if payload["choice"] == "both":
+                    needed = case_rules.copied_ids(case, resolutions.confirmed_documents(connection))
+                    if sorted(payload["new_ids"]) != sorted(needed):
+                        raise SyncRefused(409, "sync_choices_outdated", "The conflict's data changed; load the choices again.")
+                    if resolutions.used_ids(connection, list(payload["new_ids"].values())):
+                        raise SyncRefused(400, "sync_resolution_invalid", "The decision names IDs that are in use.")
+                resolutions.persist(connection, payload)
+
+        await asyncio.to_thread(store)
+        logger.info("Sync conflict decision queued", extra={"choice": payload["choice"]})
+        if self.worker is not None:
+            self.worker.request()
+        return next(entry for entry in await self.cases() if entry["id"] == case_id)
 
     async def dismiss(self, case_id: str) -> None:
         """Delete an earlier conflict and release the originals it protects.

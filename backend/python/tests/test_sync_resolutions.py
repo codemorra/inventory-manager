@@ -1,0 +1,475 @@
+"""Resolutions of open cases from the Local client: choices, queued operations and every answer,
+against the real Sync server app."""
+
+import asyncio
+import json
+import unittest
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy import text
+
+from inventory_domain.identity import new_id
+from inventory_domain.sync.canonical import canonical_text
+from inventory_local.database import connect
+from inventory_server import sync_compaction
+from server_dialects import PostgresDatabase, SqliteDatabase, requires_postgresql
+from test_sync_client import Device
+from test_sync_comparison import ComparisonFixture
+
+
+class ResolutionTests(ComparisonFixture):
+    """Two bound devices that disagree; mixed with a database class."""
+
+    def bound(self) -> tuple[str, str, str]:
+        inventory, text_field, files = self.inventory(self.a)
+        self.assertEqual(self.a.bind().outcome, "synchronized")
+        self.assertEqual(self.b.bind().outcome, "synchronized")
+        return inventory, text_field, files
+
+    def cases(self, device: Device) -> list[dict]:
+        return device.call("GET", "/sync/cases")
+
+    def case(self, device: Device) -> dict:
+        (found,) = [case for case in self.cases(device) if case["status"] == "open"]
+        return found
+
+    def choices(self, device: Device, case_id: str) -> dict:
+        return device.call("GET", f"/sync/cases/{case_id}/choices")
+
+    def decide(self, device: Device, case_id: str, choice: str, status: int = 202, offered: dict | None = None,
+               **changes) -> dict:
+        """Decide as the UI does: the choice with the numbers and copy IDs the device offered."""
+        offered = offered or self.choices(device, case_id)
+        entry = next(entry for entry in offered["choices"] if entry["choice"] == choice)
+        body = {"case_version": offered["case_version"], "choice": choice, "numbers": entry["numbers"]}
+        if choice == "both":
+            body |= {"new_ids": entry["new_ids"], "order_key": entry["order_key"]}
+        return device.call("POST", f"/sync/cases/{case_id}/resolution", body | changes, status)
+
+    def values(self, device: Device, inventory: str, item: str) -> dict:
+        return {value["field_id"]: value["value"] for value in device.call("GET", f"/inventories/{inventory}/items/{item}")["values"]}
+
+    def operations(self, device: Device) -> list[tuple]:
+        return [
+            (sequence, json.loads(payload)["type"], state, None if answer is None else json.loads(answer))
+            for sequence, payload, state, answer in device.sql("SELECT sequence, payload, state, answer FROM sync_operations ORDER BY sequence")
+        ]
+
+    def server_sequence(self, device: Device) -> int:
+        with self.db.connect() as connection:
+            return connection.execute(
+                text("SELECT last_sequence FROM sync_devices WHERE device_id = :d"), {"d": device.device_id},
+            ).scalar_one()
+
+    def content_case(self) -> tuple[str, str, str, str]:
+        """A row whose text cell A set to "a" and B to "b": B's change waits in an open content case on
+        both devices. Returns the inventory, text field, row and case IDs."""
+        inventory, text_field, _files = self.bound()
+        item = self.item(self.a, inventory, text_field, "x")
+        self.a.run()
+        self.b.run()
+        for device, value in ((self.a, "a"), (self.b, "b")):
+            device.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1, "values": [
+                {"field_id": text_field, "value": value},
+            ]})
+        self.a.run()
+        self.assertEqual(self.b.run().cases, 1)
+        self.a.run()
+        case = self.case(self.b)
+        self.assertEqual((case["document"]["kind"], case["document"]["object"]["id"]), ("content", item))
+        self.assertEqual(self.case(self.a)["id"], case["id"])
+        return inventory, text_field, item, case["id"]
+
+    def assert_converged(self) -> None:
+        server = self.server_documents()
+        for device in (self.a, self.b):
+            local = device.documents()
+            self.assertEqual({key: local.get(key) for key in server}, server, device.paired.device.name)
+
+    def assert_resolved(self, case_id: str) -> None:
+        self.assert_converged()
+        for device in (self.a, self.b):
+            (case,) = [case for case in self.cases(device) if case["id"] == case_id]
+            self.assertEqual(case["status"], "resolved")
+
+    # Choices per kind
+
+    def test_a_content_case_of_a_row_offers_three_choices_and_proposed_takes_the_alternative(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        offered = self.choices(self.b, case_id)
+        self.assertEqual(offered["case_version"], 1)
+        self.assertEqual([entry["choice"] for entry in offered["choices"]], ["confirmed", "proposed", "both"])
+        self.assertEqual([entry["numbers"] for entry in offered["choices"]], [{}, {}, {}])
+        both = offered["choices"][2]
+        self.assertEqual(list(both["new_ids"]), [item])
+        self.assertNotEqual(both["new_ids"][item], item)
+        last = self.b.sql("SELECT last_sequence FROM sync_binding")[0][0]
+
+        shown = self.decide(self.b, case_id, "proposed")
+        self.assertEqual(shown["resolution"]["state"], "pending")
+        self.assertEqual(self.b.call("GET", "/sync/status")["pending_operations"], 1)
+        (operation,) = self.b.sql("SELECT sequence, payload FROM sync_operations WHERE state = 'pending'")
+        self.assertEqual(operation[0], last + 1)
+        self.assertEqual(json.loads(operation[1]), {"type": "resolution", "case_id": case_id, "case_version": 1, "choice": "proposed"})
+        # A second decision waits for the answer to the first.
+        refused = self.decide(self.b, case_id, "confirmed", 409)
+        self.assertEqual(refused["detail"]["code"], "sync_resolution_pending")
+
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "b"})
+        # The answered operation is confirmed and dropped.
+        self.assertEqual(self.operations(self.b), [])
+        self.assertEqual(self.server_sequence(self.b), last + 1)
+
+    def test_a_content_case_of_another_object_offers_no_copy_and_confirmed_keeps_the_server_value(self) -> None:
+        inventory, _text, _files = self.bound()
+        for device, name in ((self.a, "From A"), (self.b, "From B")):
+            revision = device.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+            device.call("PATCH", f"/inventories/{inventory}", {"name": name, "expected_revision": revision})
+        self.a.run()
+        self.b.run()
+        case_id = self.case(self.b)["id"]
+        self.assertEqual([entry["choice"] for entry in self.choices(self.b, case_id)["choices"]], ["confirmed", "proposed"])
+        refused = self.b.call("POST", f"/sync/cases/{case_id}/resolution", {
+            "case_version": 1, "choice": "both", "new_ids": {inventory: new_id()}, "order_key": "V",
+        }, 400)
+        self.assertEqual(refused["detail"]["code"], "sync_resolution_invalid")
+        self.decide(self.b, case_id, "confirmed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        self.assertEqual(self.b.call("GET", f"/inventories/{inventory}")["name"], "From A")
+
+    def test_keep_both_copies_the_row_after_the_original_with_new_attachments_and_numbers(self) -> None:
+        inventory, text_field, files = self.bound()
+        number = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "No", "field_type": "id"}, 201)["id"]
+        item = self.item(self.a, inventory, text_field, "x")
+        self.a.run()
+        self.b.run()
+        mine = self.a.upload(inventory, files, b"from a")
+        theirs = self.b.upload(inventory, files, b"from b")
+        for device, attachment in ((self.a, mine), (self.b, theirs)):
+            device.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1, "values": [
+                {"field_id": text_field, "value": "x"}, {"field_id": files, "value": [attachment]},
+            ]})
+        self.a.run()
+        self.b.run()
+        self.a.run()
+        case_id = self.case(self.b)["id"]
+        offered = self.choices(self.b, case_id)
+        both = next(entry for entry in offered["choices"] if entry["choice"] == "both")
+        self.assertEqual(sorted(both["new_ids"]), sorted([item, theirs]))
+        copy, copied = both["new_ids"][item], both["new_ids"][theirs]
+        self.assertEqual(both["numbers"], {copy: {number: 2}})
+
+        self.decide(self.b, case_id, "both", offered=offered)
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            self.assertEqual([row["id"] for row in device.call("GET", f"/inventories/{inventory}/items")], [item, copy])
+            self.assertEqual(self.values(device, inventory, item), {text_field: "x", files: [mine], number: 1})
+            self.assertEqual(self.values(device, inventory, copy), {text_field: "x", files: [copied], number: 2})
+            self.assertEqual((device.paths.attachments / f"{copied}.blob").read_bytes(), b"from b")
+
+    def deletion_case(self, deleting: Device, editing: Device) -> tuple[str, str, str, str]:
+        """``deleting`` deletes a row that ``editing`` changes; the second to send gets the case."""
+        inventory, text_field, _files = self.bound()
+        item = self.item(self.a, inventory, text_field, "x")
+        kept = self.item(self.a, inventory, text_field, "kept")
+        self.a.run()
+        self.b.run()
+        deleting.call("DELETE", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1}, 204)
+        editing.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1, "values": [
+            {"field_id": text_field, "value": "edited"},
+        ]})
+        self.a.run()
+        self.b.run()
+        self.a.run()
+        case = self.case(self.b)
+        self.assertEqual(case["document"]["kind"], "deletion")
+        self.assertEqual([entry["choice"] for entry in self.choices(self.b, case["id"])["choices"]], ["confirmed", "proposed"])
+        self.assertIn(kept, [row["id"] for row in self.b.call("GET", f"/inventories/{inventory}/items")])
+        return inventory, text_field, item, case["id"]
+
+    def test_a_deletion_by_the_server_side_is_undone_with_the_offline_edit(self) -> None:
+        inventory, text_field, item, case_id = self.deletion_case(deleting=self.a, editing=self.b)
+        self.assertEqual(self.case(self.b)["document"]["deleted_by"], "confirmed")
+        self.decide(self.b, case_id, "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "edited"})
+
+    def test_a_deletion_by_this_device_is_carried_out_against_the_other_edit(self) -> None:
+        inventory, _text, item, case_id = self.deletion_case(deleting=self.b, editing=self.a)
+        self.assertEqual(self.case(self.b)["document"]["deleted_by"], "proposed")
+        self.decide(self.b, case_id, "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            self.assertNotIn(item, [row["id"] for row in device.call("GET", f"/inventories/{inventory}/items")])
+
+    def test_integrity_and_creation_cases_offer_their_choices_only(self) -> None:
+        self.bound()
+        group = new_id()
+        binding = self.b.binding()
+        stored = {
+            "integrity": {"object": {"kind": "group", "id": group}, "reason": "kind-mismatch",
+                          "confirmed": {"kind": "group", "id": group, "name": "Home"},
+                          "withheld": [{"object": {"kind": "group", "id": group}, "path": [], "proposed": {"kind": "group", "id": group, "name": "Away"}}]},
+            "creation": {"object": {"kind": "group", "id": group}, "confirmed": {"kind": "group", "id": group, "name": "Home"},
+                         "withheld": [{"object": {"kind": "group", "id": group}, "path": [], "proposed": {"kind": "group", "id": group, "name": "Away"}}]},
+        }
+        with closing(connect(self.b.paths.database)) as db:
+            for kind, members in stored.items():
+                document = {"id": f"{kind}-case", "version": 1, "status": "open", "kind": kind, **members, "files": []}
+                db.execute(
+                    "INSERT INTO sync_cases (id, account_data_id, generation, version, status, document, stored_at) VALUES (?, ?, ?, 1, 'open', ?, '')",
+                    (document["id"], binding.account_data_id, binding.generation, canonical_text(document)),
+                )
+            db.commit()
+        self.assertEqual([entry["choice"] for entry in self.choices(self.b, "integrity-case")["choices"]], ["confirmed"])
+        refused = self.b.call("POST", "/sync/cases/integrity-case/resolution", {"case_version": 1, "choice": "proposed"}, 400)
+        self.assertEqual(refused["detail"]["code"], "sync_resolution_invalid")
+        self.assertEqual(
+            self.choices(self.b, "creation-case")["choices"],
+            [{"choice": "confirmed", "numbers": {}}, {"choice": "proposed", "numbers": {}}],
+        )
+
+    # Numbers
+
+    def number_case(self) -> tuple[str, str, str, str, str]:
+        """A's and B's new rows both got number 1; B's waits in a number case. Returns the inventory,
+        number field, A's row, B's row and the case ID."""
+        inventory, _text, _files = self.bound()
+        number = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "No", "field_type": "id"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        first = self.a.call("POST", f"/inventories/{inventory}/items", {}, 201)["id"]
+        second = self.b.call("POST", f"/inventories/{inventory}/items", {}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.a.run()
+        case = self.case(self.b)
+        self.assertEqual((case["document"]["kind"], case["document"]["object"]["id"]), ("number", second))
+        return inventory, number, first, second, case["id"]
+
+    def test_numbers_are_offered_and_a_changed_number_is_shown_and_confirmed_again(self) -> None:
+        inventory, number, first, second, case_id = self.number_case()
+        offered = self.choices(self.b, case_id)["choices"]
+        self.assertEqual(offered, [
+            {"choice": "confirmed", "numbers": {second: {number: 2}}},
+            {"choice": "proposed", "numbers": {first: {number: 2}}},
+        ])
+        self.decide(self.b, case_id, "confirmed")
+        # Meanwhile A takes number 2.
+        third = self.a.call("POST", f"/inventories/{inventory}/items", {}, 201)["id"]
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.binding().state, "active")
+        shown = self.case(self.b)
+        self.assertEqual(shown["resolution"]["state"], "answered")
+        answer = shown["resolution"]["answer"]
+        self.assertEqual((answer["error"], answer["numbers"]), ("number-changed", {second: {number: 3}}))
+        # The answer stays after the confirmation, until the user decides again.
+        self.assertEqual([entry[1:3] for entry in self.operations(self.b)], [("resolution", "answered")])
+        self.assertEqual(self.choices(self.b, case_id)["choices"][0], {"choice": "confirmed", "numbers": {second: {number: 3}}})
+        self.decide(self.b, case_id, "confirmed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            rows = {row["id"]: row for row in device.call("GET", f"/inventories/{inventory}/items")}
+            numbers = {row_id: self.values(device, inventory, row_id)[number] for row_id in rows}
+            self.assertEqual(numbers, {first: 1, third: 2, second: 3})
+        self.assertEqual(self.operations(self.b), [])
+
+    def test_exhausted_numbers_are_reported_per_choice(self) -> None:
+        _inventory, number, _first, _second, case_id = self.number_case()
+        with closing(connect(self.b.paths.database)) as db:
+            (document,) = db.execute("SELECT document FROM sync_base WHERE object_id = ?", (number,)).fetchone()
+            field = json.loads(document) | {"last_assigned_id": 2**53 - 1}
+            db.execute("UPDATE sync_base SET document = ? WHERE object_id = ?", (canonical_text(field), number))
+            db.commit()
+        self.assertEqual(self.choices(self.b, case_id)["choices"], [
+            {"choice": "confirmed", "error": "number-exhausted"}, {"choice": "proposed", "error": "number-exhausted"},
+        ])
+
+    # Late, stale and lost decisions
+
+    def test_a_late_different_decision_is_superseded_and_its_alternative_proposed_again(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        self.decide(self.b, case_id, "proposed")
+        self.decide(self.a, case_id, "confirmed")
+        self.a.run()
+        result = self.b.run()
+        self.assertEqual((result.outcome, self.b.binding().state), ("synchronized", "active"))
+        self.a.run()
+        self.assert_resolved(case_id)
+        (case,) = [case for case in self.cases(self.b) if case["id"] == case_id]
+        self.assertEqual(case["document"]["resolution"]["choice"], "confirmed")
+        # B's alternative was written as a local change and published by its next batch.
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "b"})
+        self.assertEqual(self.b.sql("SELECT count(*) FROM sync_marks"), [(0,)])
+
+    def test_a_decision_on_an_older_case_version_is_stale_and_decided_again(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.decide(self.b, case_id, "proposed")
+        # A confirmed change of the row gives the case its next version.
+        self.a.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 2, "values": [
+            {"field_id": text_field, "value": "a"}, {"field_id": note, "value": "n"},
+        ]})
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        shown = self.case(self.b)
+        self.assertEqual(shown["version"], 2)
+        self.assertEqual(
+            (shown["resolution"]["answer"]["error"], shown["resolution"]["answer"]["case_version"]), ("stale-case", 2),
+        )
+        self.assertEqual(self.b.binding().state, "active")
+        self.assertEqual(self.choices(self.b, case_id)["case_version"], 2)
+        self.decide(self.b, case_id, "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        self.assertEqual(self.values(self.a, inventory, item), {text_field: "b", note: "n"})
+
+    def test_a_lost_answer_is_replayed_and_the_same_late_decision_is_confirmed(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        self.decide(self.b, case_id, "proposed")
+        self.decide(self.a, case_id, "proposed")
+        answers: dict[str, list] = {"Laptop": [], "Phone": []}
+        for device in (self.a, self.b):
+            original = device.transport.request
+
+            def recording(method, path, *, headers=None, body=None, limit, device=device, original=original):
+                answer = original(method, path, headers=headers, body=body, limit=limit)
+                if path.startswith("/api/v1/sync/operations"):
+                    answers[device.paired.device.name].append(json.loads(answer.body)["status"])
+                return answer
+
+            device.transport.request = recording
+        self.b.transport.lose.append("/sync/operations")
+        self.assertEqual(self.b.run().outcome, "interrupted")
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.a.run().outcome, "synchronized")
+        # The lost answer is replayed from the receipt; A's equal late decision is confirmed.
+        self.assertEqual(answers, {"Phone": ["applied"], "Laptop": ["confirmed"]})
+        for device in (self.a, self.b):
+            (case,) = [case for case in self.cases(device) if case["id"] == case_id]
+            self.assertIsNone(case["resolution"])
+        self.b.run()
+        self.assert_resolved(case_id)
+        self.assertEqual(self.values(self.a, inventory, item), {text_field: "b"})
+        for device in (self.a, self.b):
+            self.assertEqual(self.server_sequence(device), device.sql("SELECT last_sequence FROM sync_binding")[0][0])
+
+    # Queueing and sequence
+
+    def test_offline_decisions_queue_behind_a_pending_batch_and_survive_its_refusal(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        other = self.item(self.a, inventory, text_field, "other")
+        self.a.run()
+        self.b.run()
+        last = self.b.sql("SELECT last_sequence FROM sync_binding")[0][0]
+        # B's batch is persisted but not sent; then B decides offline.
+        self.b.call("PATCH", f"/inventories/{inventory}/items/{other}", {"expected_revision": 1, "values": [
+            {"field_id": text_field, "value": "edited by b"},
+        ]})
+        self.b.transport.before.append("/sync/operations")
+        self.assertEqual(self.b.run().outcome, "interrupted")
+        self.decide(self.b, case_id, "proposed")
+        self.assertEqual([entry[:3] for entry in self.operations(self.b)], [
+            (last + 1, "batch", "pending"), (last + 2, "resolution", "pending"),
+        ])
+        # The batch's base is compacted away: it is refused and rebuilt after the resolution.
+        self.a.call("PATCH", f"/inventories/{inventory}", {"description": "moves the feed", "expected_revision": 3})
+        self.a.run()
+        sync_compaction.compact_account(self.db, self.home.id, 0, datetime.now(UTC) + timedelta(days=1))
+        sent = self.sent_operations(self.b)
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual([payload["type"] for payload in sent], ["batch", "resolution", "batch"])
+        self.assertEqual(self.server_sequence(self.b), last + 2)
+        self.assertEqual(self.b.sql("SELECT last_sequence FROM sync_binding"), [(last + 2,)])
+        self.a.run()
+        self.assert_resolved(case_id)
+        self.assertEqual(self.values(self.a, inventory, item), {text_field: "b"})
+        self.assertEqual(self.values(self.a, inventory, other), {text_field: "edited by b"})
+
+    def test_resolutions_and_batches_share_one_sequence_in_order(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        last = self.b.sql("SELECT last_sequence FROM sync_binding")[0][0]
+        self.decide(self.b, case_id, "confirmed")
+        self.b.call("PATCH", f"/inventories/{inventory}", {
+            "description": "after the decision", "expected_revision": self.b.call("GET", f"/inventories/{inventory}")["configuration_revision"],
+        })
+        sent = self.sent_operations(self.b)
+        self.b.run()
+        self.assertEqual([payload["type"] for payload in sent], ["resolution", "batch"])
+        self.assertEqual(self.server_sequence(self.b), last + 2)
+        self.a.run()
+        self.assert_resolved(case_id)
+        self.assertEqual(self.values(self.a, inventory, item), {text_field: "a"})
+
+    # Refusals
+
+    def test_decisions_are_refused_unless_they_fit_an_open_case_of_the_binding(self) -> None:
+        _inventory, _text, _item, case_id = self.content_case()
+        route = f"/sync/cases/{case_id}/resolution"
+        self.assertEqual(self.b.call("GET", "/sync/cases/unknown/choices", status=404)["detail"]["code"], "sync_case_not_found")
+        for body in (
+            [], {"choice": "proposed"}, {"case_version": True, "choice": "proposed"},
+            {"case_version": 1, "choice": "other"}, {"case_version": 1, "choice": "proposed", "numbers": {"x": 1}},
+            {"case_version": 1, "choice": "proposed", "numbers": {"x": {"y": 0}}},
+            {"case_version": 1, "choice": "proposed", "order_key": "V"},
+            {"case_version": 1, "choice": "both", "new_ids": {"x": "not-a-uuid"}, "order_key": "V"},
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.b.call("POST", route, body, 400)["detail"]["code"], "sync_resolution_invalid")
+        self.assertEqual(self.decide(self.b, case_id, "proposed", 409, case_version=2)["detail"]["code"], "sync_case_changed")
+        self.assertEqual(
+            self.decide(self.b, case_id, "both", 409, new_ids={new_id(): new_id()})["detail"]["code"], "sync_choices_outdated",
+        )
+        self.pause(self.b, "generation-changed")
+        self.assertEqual(self.b.call("GET", f"/sync/cases/{case_id}/choices", status=409)["detail"]["code"], "sync_rejoin_needed")
+        self.assertEqual(self.operations(self.b), [])
+
+    def test_earlier_conflicts_cannot_be_resolved(self) -> None:
+        _inventory, _text, _item, case_id = self.content_case()
+        asyncio.run(self.control(self.b).disconnect())
+        (case,) = self.cases(self.b)
+        self.assertEqual((case["earlier"], case["resolution"]), (True, None))
+        self.assertEqual(self.b.call("GET", f"/sync/cases/{case_id}/choices", status=409)["detail"]["code"], "sync_case_earlier")
+        refused = self.b.call("POST", f"/sync/cases/{case_id}/resolution", {"case_version": 1, "choice": "proposed"}, 409)
+        self.assertEqual(refused["detail"]["code"], "sync_case_earlier")
+
+    def test_a_resolved_case_is_not_decided_again(self) -> None:
+        _inventory, _text, _item, case_id = self.content_case()
+        self.decide(self.a, case_id, "confirmed")
+        self.a.run()
+        self.b.run()
+        self.assertEqual(self.b.call("GET", f"/sync/cases/{case_id}/choices", status=409)["detail"]["code"], "sync_case_resolved")
+
+
+class SqliteResolutionTests(ResolutionTests, SqliteDatabase, unittest.TestCase):
+    pass
+
+
+@requires_postgresql
+class PostgresResolutionTests(ResolutionTests, PostgresDatabase, unittest.TestCase):
+    pass
+
+
+if __name__ == "__main__":
+    unittest.main()

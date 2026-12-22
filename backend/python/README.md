@@ -570,15 +570,18 @@ position order, keeping a longest increasing run, so only created or moved rows 
 Rows that received equal keys from two devices keep them until their container changes locally;
 then one of them gets a new key (a move that keeps the order).
 
-**A run** (`SyncEngine.run`): hello with the binding → resend an unanswered pending operation
-(same sequence and payload) → read the feed to its head (a complete snapshot without cursor or
-after `cursor-expired`/`invalid-cursor`) → build a batch from the marks → persist it → send it →
-read the feed → … → let objects of answered operations follow the confirmed state → confirm the
-applied position and the highest answered sequence; answered operations up to the confirmed
-lower bound are dropped. After the handshake the local sequence must equal the server's
-`device.last_sequence`, or the pending operation must be the next one; otherwise the binding
-pauses (`sequence-mismatch`). A sequence is never reused for another payload; an operation the
-server refused without consuming it (`cursor-expired`) is rebuilt with the same sequence.
+**A run** (`SyncEngine.run`): hello with the binding → send the pending operations in sequence
+order (an unanswered one with the same sequence and payload, then queued resolutions) → read the
+feed to its head (a complete snapshot without cursor or after `cursor-expired`/`invalid-cursor`) →
+build a batch from the marks → persist it → send it → read the feed → … → let objects of answered
+operations follow the confirmed state → confirm the applied position and the highest answered
+sequence; answered operations up to the confirmed lower bound are dropped (except the latest
+resolution of an open case answered with an error, see "Conflicts"). After the handshake the local
+sequence must equal the server's `device.last_sequence`, or every sequence after the server's must
+be a pending operation; otherwise the binding pauses (`sequence-mismatch`). A sequence is never
+reused for another payload; a batch the server refused without consuming its sequence
+(`cursor-expired`) is rebuilt with the same sequence, and operations queued after it move down by
+one.
 
 - **Remote apply** (`sync/apply.py`) writes documents with their UUIDs and stored values, without
   today's input rules, and advances local item, configuration and template revisions, so an open
@@ -598,8 +601,10 @@ server refused without consuming it (`cursor-expired`) is rebuilt with the same 
   alternative.
 - **Answers**: `missing-file` → upload the listed originals and resend; `busy`, a transport error
   or a failed transfer → end the run, keep the operation (a `Retry-After` of the sync answer or the
-  file refusal is kept in the run result); `sequence-gap` → resend from
-  `expected` if that operation is pending, else pause; `replay-mismatch`, `sequence-compacted`,
+  file refusal is kept in the run result); `sequence-gap` → send the pending operations from
+  `expected` first, else pause; the decision answers of a resolution (`stale-case`,
+  `invalid-choice`, `invalid-resolution`, `number-changed`, `number-exhausted`) are stored as its
+  answer and never pause; `replay-mismatch`, `sequence-compacted`,
   `invalid-message` → pause; `unsupported-contract`, `client-update-required`,
   `server-update-required` → `locked`; `generation-changed`, `foreign-account-data`,
   `unknown-generation`, `unknown-device` and `401` → `paused` (the first four need a comparison). A paused or locked binding runs no
@@ -631,6 +636,8 @@ originals stay; operations of the earlier binding are never resent.
 | `POST /api/sync/disconnect`                         | Removes the binding as a backup restore does (base, cursor, marks, operations and a started replacement retired; stored cases and their originals kept as earlier conflicts) and deletes the device credential; local data stays. Answers the status. The server operator revokes the device; reconnecting needs a new pairing code                                                                                                                                                                                                                                                         |
 | `GET /api/sync/cases`                               | Every stored case with its document (both sides' values); `earlier` marks cases of another account data or generation, or all without a binding                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | `DELETE /api/sync/cases/{case_id}`                  | Dismisses an earlier conflict and releases the originals it protects (`204`); a case of the current binding is `409 sync_case_current`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `GET /api/sync/cases/{case_id}/choices`             | The choices of an open case of the binding (see "Conflicts")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `POST /api/sync/cases/{case_id}/resolution`         | Queues a decision on an open case of the binding (`202` with the case; see "Conflicts")                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 The preview is kept for 30 minutes and used up by a confirmation; a new comparison replaces it.
 With one side empty (no object or case on the server, or no active local object) the only choice is
@@ -672,7 +679,9 @@ transaction that creates the new binding.
   `sync_unauthorized`, `sync_server_refused` (`reason` is the server's code),
   `server_unreachable`, `server_certificate_untrusted`, `sync_replacement_pending` (the server is
   still replacing its data), `sync_case_not_found`, `sync_case_current`,
-  `device_credential_not_removed`, `sync_not_bound`, `sync_not_active`, `sync_rejoin_needed`; a job also ends with `sync_preview_outdated`,
+  `device_credential_not_removed`, `sync_not_bound`, `sync_not_active`, `sync_rejoin_needed`,
+  `sync_case_earlier`, `sync_case_resolved`, `sync_case_changed`, `sync_resolution_pending`,
+  `sync_resolution_invalid` (`400`), `sync_choices_outdated`; a job also ends with `sync_preview_outdated`,
   `sync_backup_failed`, `sync_replacement_failed`, `sync_original_unavailable` or `sync_failed`.
 
 **Automatic sync** (`sync/worker.py`). One worker per Local backend process (desktop, browser and
@@ -705,6 +714,25 @@ holds `enabled` (runs may start: an active binding without a rejoin, or a replac
 `running`, `next_run` (time, or `null`), `last_run` (outcome, code, end time and counts) and
 `backoff` (seconds, or `null`); `data_version` grows whenever sync work wrote server data or cases
 into the Local data, so open pages refresh what they show (it starts at 0 with the process).
+
+**Conflicts** (`sync/resolutions.py`, contract sections 10 and 11.6). Only an open case of the
+current binding is decided (`sync_case_earlier` for an earlier conflict, `sync_case_resolved`,
+`sync_rejoin_needed`). `choices` lists every choice the case allows (`confirmed`, `proposed`, and
+`both` for a row) decided over the device's confirmed base: `numbers` (`{item ID: {field ID:
+number}}`) the decision assigns, and for `both` new `new_ids` for the copy and its attachments and an
+`order_key` directly after the original; a choice that cannot be decided on that base has an
+`error` (`number-exhausted`, `invalid-resolution`) instead. The decision posts `case_version`,
+`choice` and the `numbers` shown, for `both` also the offered `new_ids` and `order_key`
+(`sync_case_changed` for another case version, `sync_choices_outdated` when the copy needs other
+IDs now, `sync_resolution_pending` while an earlier decision on the case waits or was taken). It is
+stored as an operation with the next sequence and a run is requested; offline it waits for the next
+run. `GET /api/sync/cases` shows each case's latest decision as `resolution` (`state` `pending` or
+`answered`, `case_version`, `choice`, `numbers`, `answer`). Answers never pause the binding:
+`applied` and `confirmed` are done when the feed brings the resolved case; `superseded` (another
+decision was taken) writes a `proposed` or `both` alternative as a local change, so the next batch
+proposes it again (a newer local change of an object wins); `stale-case` (decide again on the new
+version), `number-changed` (the new `numbers`; decide again), `number-exhausted`,
+`invalid-choice` and `invalid-resolution` stay with the open case until the next decision.
 
 `bind_first` (one side empty, used internally) remains; a new binding starts from fresh sync state
 and continues after the server's `device.last_sequence`. A backup restore removes the binding (see

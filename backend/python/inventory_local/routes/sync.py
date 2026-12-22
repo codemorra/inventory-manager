@@ -1,5 +1,5 @@
 """Sync control routes of the Local backend: status, comparison and its confirmation, sync now, pause and
-resume, disconnect, conflicts.
+resume, disconnect, conflicts and their resolution.
 
 Writes are protected like every Local write (own origin and ``X-Inventory-Local``, or the API token).
 No answer contains the credential secret.
@@ -72,6 +72,21 @@ def sync_routes(control: SyncControl) -> ApiRouter:
     @router.get("/sync/cases")
     async def cases() -> ApiResponse:
         return ApiResponse(await control.cases(), headers=NO_STORE)
+
+    @router.get("/sync/cases/{case_id}/choices")
+    async def choices(case_id: str) -> ApiResponse:
+        try:
+            return ApiResponse(await control.case_choices(case_id), headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
+
+    @router.post("/sync/cases/{case_id}/resolution")
+    async def resolve(case_id: str, request: Request) -> ApiResponse:
+        body = await read_json(request)
+        try:
+            return ApiResponse(await control.resolve(case_id, body), status_code=202, headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
 
     @router.delete("/sync/cases/{case_id}")
     async def dismiss(case_id: str) -> Response:

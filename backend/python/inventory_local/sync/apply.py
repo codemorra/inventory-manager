@@ -175,6 +175,30 @@ def reconcile(connection: Connection, objects: Iterable[tuple[str, str]], suppor
     return applied.written
 
 
+def write_local(connection: Connection, documents: Iterable[Document]) -> int:
+    """Write documents into the Local tables as a local change inside the caller's write transaction.
+
+    The capture triggers mark them and advance the change clock, so the next batch proposes them
+    against the base. An object with an unconfirmed local change keeps that newer change. Returns how
+    many objects were written.
+    """
+    applied = Applied()
+    now = timestamp()
+    for document in sorted(documents, key=lambda doc: (state.KINDS.index(doc["kind"]), doc["id"])):
+        if state.mark(connection, document["kind"], document["id"]) is not None:
+            continue
+        if document.get("deleted") is True:
+            _tombstone(connection, document["kind"], document["id"], now)
+        else:
+            _write(connection, document, now, applied)
+        applied.written += 1
+    for kind, container_id in sorted(applied.containers):
+        _renumber(connection, kind, container_id)
+    # Positions follow the written keys; re-keying from positions at commit would move them.
+    connection.exec_driver_sql("DELETE FROM sync_order_dirty")
+    return applied.written
+
+
 def _write(connection: Connection, doc: Document, now: str, applied: Applied) -> None:
     kind, object_id = doc["kind"], doc["id"]
 
