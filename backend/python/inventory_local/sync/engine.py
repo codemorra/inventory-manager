@@ -1,11 +1,12 @@
 """One complete sync run of the Local backend against its bound server (contract 1).
 
-A run: hello → resend an unanswered pending operation (same sequence and payload) → read the feed
-(or a snapshot) to its head and apply it → build a batch from the marks against base or edit base →
-persist it → send it → handle the answer → read the feed → … → confirm the applied position and the
-highest answered sequence. Every step that changes local state commits in one local transaction
-together with what it describes; an interrupted run leaves either the old or the new state, and the
-next run continues from the stored state (pending operations are resent, never rebuilt).
+A run: hello → send the pending operations in sequence order (unanswered ones with the same sequence
+and payload; resolutions of open cases wait here, see ``resolutions``) → read the feed (or a snapshot)
+to its head and apply it → build a batch from the marks against base or edit base → persist it →
+send it → handle the answer → read the feed → … → confirm the applied position and the highest
+answered sequence. Every step that changes local state commits in one local transaction together with
+what it describes; an interrupted run leaves either the old or the new state, and the next run
+continues from the stored state (pending operations are resent, never rebuilt).
 
 The run ends early, keeping all pending work, on a transport error or ``busy``; it pauses the
 binding (``paused`` with the error code) on a binding, device, cursor or sequence problem it cannot
@@ -31,8 +32,8 @@ from ..attachments import ManagedOriginals
 from ..device_credentials import CredentialError
 from ..sqlite import SqliteStore
 from . import originals as files
-from . import state
-from .apply import apply_documents, case_attachments, reconcile, unsupported
+from . import resolutions, state
+from .apply import apply_documents, case_attachments, reconcile, unsupported, write_local
 from .client import FileRefused, SyncClient, Unauthorized
 from .originals import OriginalMissing
 from .projection import PROJECTION_PROBLEMS, TABLES, Unpublishable, project, project_reported
@@ -225,9 +226,10 @@ class SyncEngine:
         self.client.max_message_bytes = answer["limits"]["max_message_bytes"]
         self.limits = answer["limits"]
         self._check_sequence(current, answer["device"])
-        for pending in self._read(state.pending_operations):
+        # Read one at a time: a resolution may be added meanwhile, a refused batch moves later ones down.
+        while (pending := self._read(state.pending_operations)):
             self._check_stopping()
-            self._send(pending)
+            self._send(pending[0])
         self._catch_up()
         horizon = self._read(state.clock)
         while (built := self._build(horizon)) is not None:
@@ -264,11 +266,15 @@ class SyncEngine:
         raise Stop("locked", reason)
 
     def _check_sequence(self, current: state.Binding, device: dict[str, Any]) -> None:
-        """Continue when the local counter equals the server's or the pending operation is the next one."""
+        """Continue when the local counter equals the server's or every sequence after the server's is a
+        pending operation (a batch and resolutions made meanwhile)."""
         server = device["last_sequence"]
         if current.last_sequence == server:
             return
-        if current.last_sequence == server + 1 and self._read(lambda c: state.operation(c, server + 1)) is not None:
+        pending = {operation.sequence for operation in self._read(state.pending_operations)}
+        if 0 < current.last_sequence - server <= len(pending) and all(
+            sequence in pending for sequence in range(server + 1, current.last_sequence + 1)
+        ):
             return
         logger.info("Sync sequence mismatch", extra={"local": current.last_sequence, "server": server})
         self._pause("sequence-mismatch")
@@ -285,10 +291,12 @@ class SyncEngine:
             answer = self.client.operation(message)
             self.result.sent += 1
             self.fault("answered")
-            if answer["status"] != "error":
-                self._write(lambda connection: self._answered(connection, operation, answer))
-                return
             code = answer.get("error")
+            if answer["status"] != "error" or (
+                operation.payload.get("type") == "resolution" and code in resolutions.DECISION_ERRORS
+            ):
+                self._store_answer(operation, answer)
+                return
             if code == "missing-file":
                 self._upload(operation, answer.get("files", []))
                 continue
@@ -302,15 +310,37 @@ class SyncEngine:
                 self._snapshot()
                 return
             if code == "sequence-gap" and depth == 0:
+                # Operations persisted while this one was built (resolutions) go first, in order.
                 expected = answer.get("expected")
-                earlier = self._read(lambda c: state.operation(c, expected)) if isinstance(expected, int) else None
-                if earlier is not None and earlier.state == "pending" and expected < operation.sequence:
-                    self._send(earlier, depth + 1)
+                earlier = [
+                    pending for pending in self._read(state.pending_operations)
+                    if isinstance(expected, int) and expected <= pending.sequence < operation.sequence
+                ]
+                if earlier and earlier[0].sequence == expected:
+                    for pending in earlier:
+                        self._send(pending, depth + 1)
                     continue
             self._refused(answer, "operations")
         raise Stop("interrupted", "missing-file")
 
-    def _answered(self, connection: Connection, operation: state.Operation, answer: dict[str, Any]) -> None:
+    def _store_answer(self, operation: state.Operation, answer: dict[str, Any]) -> None:
+        """Store the answer; a superseded ``proposed`` or ``both`` resolution also writes its alternative
+        as a local change in the same transaction, once the originals it needs are present."""
+        alternative: list[Document] = []
+        payload = operation.payload
+        if payload.get("type") == "resolution":
+            logger.info("Sync resolution answered", extra={
+                "sequence": operation.sequence, "outcome": answer.get("error") or answer.get("status"),
+            })
+            if answer.get("status") == "superseded" and payload.get("choice") in resolutions.ALTERNATIVES:
+                alternative = self._read(lambda connection: resolutions.alternative(connection, payload))
+        with self.provided(alternative, kept=()):
+            self._write(lambda connection: self._answered(connection, operation, answer, alternative))
+
+    def _answered(
+        self, connection: Connection, operation: state.Operation, answer: dict[str, Any],
+        alternative: Collection[Document] = (),
+    ) -> None:
         connection.exec_driver_sql(
             "UPDATE sync_operations SET state = 'answered', answer = ?, answered_at = ? WHERE sequence = ?",
             (canonical_text(answer), timestamp(), operation.sequence),
@@ -324,6 +354,8 @@ class SyncEngine:
             "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation' AND holder_id = ?",
             (str(operation.sequence),),
         )
+        if alternative:
+            self.result.applied += write_local(connection, alternative)
 
     def _retire_refused(self, connection: Connection, operation: state.Operation) -> None:
         connection.exec_driver_sql("DELETE FROM sync_operations WHERE sequence = ?", (operation.sequence,))
@@ -331,9 +363,24 @@ class SyncEngine:
             "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation' AND holder_id = ?",
             (str(operation.sequence),),
         )
-        connection.exec_driver_sql(
-            "UPDATE sync_binding SET last_sequence = ? WHERE last_sequence = ?", (operation.sequence - 1, operation.sequence),
-        )
+        # Later operations (resolutions persisted meanwhile) were never accepted: the server expects
+        # this sequence next, so they move down by one and the sequence stays without a gap.
+        later = [row[0] for row in connection.exec_driver_sql(
+            "SELECT sequence FROM sync_operations WHERE sequence > ? ORDER BY sequence", (operation.sequence,),
+        )]
+        if later:
+            connection.exec_driver_sql("PRAGMA defer_foreign_keys = ON")
+        for sequence in later:
+            connection.exec_driver_sql("UPDATE sync_operations SET sequence = ? WHERE sequence = ?", (sequence - 1, sequence))
+            connection.exec_driver_sql(
+                "UPDATE sync_operation_objects SET sequence = ? WHERE sequence = ?", (sequence - 1, sequence),
+            )
+            connection.exec_driver_sql(
+                """UPDATE sync_protected_originals SET holder_id = ? WHERE holder_kind = 'operation' AND holder_id = ?""",
+                (str(sequence - 1), str(sequence)),
+            )
+        last = operation.sequence + len(later)
+        connection.exec_driver_sql("UPDATE sync_binding SET last_sequence = ? WHERE last_sequence = ?", (last - 1, last))
 
     def _upload(self, operation: state.Operation, hashes: list[str]) -> None:
         attachments = {
@@ -641,9 +688,7 @@ class SyncEngine:
         answer = self.client.confirm(current.cursor, sequence)
         if answer["status"] != "ok":
             self._refused(answer, "confirm")
-        self._write(lambda c: c.exec_driver_sql(
-            "DELETE FROM sync_operations WHERE state = 'answered' AND sequence <= ?", (answer["lower_bound"],),
-        ))
+        self._write(lambda c: resolutions.retire_answered(c, answer["lower_bound"]))
 
 
 def local_content(connection: Connection) -> bool:

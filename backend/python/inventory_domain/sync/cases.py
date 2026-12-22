@@ -205,12 +205,9 @@ def _apply_number(case: Mapping[str, Any], choice: str, state: _State) -> Number
     return numbers
 
 
-def _apply_both(case: Mapping[str, Any], resolution: Mapping[str, Any], state: _State) -> Numbers:
-    """Keep the confirmed row and add a copy with the proposed values (spec 10.3)."""
-    item_id = case["object"]["id"]
-    original = state.get(item_id)
-    if not _live(original):
-        raise _Rejected("invalid-resolution", f"Row {item_id} is not live.")
+def _copy(case: Mapping[str, Any], original: Document, state: _State) -> tuple[dict, dict, dict]:
+    """The confirmed row with the proposed values of all conflicting members, its cells and the
+    inventory's live fields by ID."""
     copy = dict(original)
     cells = dict(_cells(original))
     for member in case["members"]:
@@ -224,15 +221,45 @@ def _apply_both(case: Mapping[str, Any], resolution: Mapping[str, Any], state: _
             copy.pop(path[0], None)
         else:
             copy[path[0]] = value
+    fields = {field["id"]: field for field in state.live("field") if field.get("inventory_id") == original["inventory_id"]}
+    return copy, cells, fields
+
+
+def _attachment_cells(cells: Mapping[str, Any], fields: Mapping[str, Document]) -> list[str]:
+    return [
+        field_id for field_id, value in cells.items()
+        if fields.get(field_id, {}).get("field_type") == "attachment" and isinstance(value, list)
+    ]
+
+
+def copied_ids(case: Mapping[str, Any], documents: Mapping[str, Document]) -> list[str]:
+    """The IDs a "both" resolution names in ``new_ids`` (spec 10.3): the row, then every attachment
+    the copy's attachment cells reference; empty when the row is not live."""
+    state = _State(documents)
+    original = state.get(case["object"]["id"])
+    if not _live(original):
+        return []
+    _copy_doc, cells, fields = _copy(case, original, state)
+    found = [original["id"]]
+    for field_id in _attachment_cells(cells, fields):
+        found += [value for value in cells[field_id] if isinstance(value, str) and value not in found]
+    return found
+
+
+def _apply_both(case: Mapping[str, Any], resolution: Mapping[str, Any], state: _State) -> Numbers:
+    """Keep the confirmed row and add a copy with the proposed values (spec 10.3)."""
+    item_id = case["object"]["id"]
+    original = state.get(item_id)
+    if not _live(original):
+        raise _Rejected("invalid-resolution", f"Row {item_id} is not live.")
+    copy, cells, fields = _copy(case, original, state)
     new_ids = resolution.get("new_ids")
     order_key = resolution.get("order_key")
     if not isinstance(new_ids, dict) or not isinstance(order_key, str) or item_id not in new_ids:
         raise _Rejected("invalid-resolution", "A copy needs new IDs and an order key.")
     candidates = {unit["object"]["id"]: unit.get("proposed") for unit in case["withheld"]}
-    fields = {field["id"]: field for field in state.live("field") if field.get("inventory_id") == original["inventory_id"]}
-    for field_id, value in list(cells.items()):
-        if fields.get(field_id, {}).get("field_type") != "attachment" or not isinstance(value, list):
-            continue
+    for field_id in _attachment_cells(cells, fields):
+        value = cells[field_id]
         mapped = []
         for attachment_id in value:
             source = candidates.get(attachment_id) or state.get(attachment_id)
