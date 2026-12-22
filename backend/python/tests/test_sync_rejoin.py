@@ -4,7 +4,6 @@ import asyncio
 import io
 import json
 import unittest
-from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,7 +11,6 @@ from tempfile import TemporaryDirectory
 from sqlalchemy import text
 
 from asgi import WRITE_HEADERS, local_app, request
-from inventory_local.database import connect
 from inventory_local.device_credentials import DeviceCredential
 from inventory_server import accounts, backups, devices, restores, sync_compaction
 from inventory_server.api import Access
@@ -329,10 +327,8 @@ class RejoinTests(ComparisonFixture):
         result = self.b.run()
         self.assertEqual((result.outcome, result.code), ("paused", "unauthorized"))
         devices.resume(self.db, self.home.id, self.b.device_id)
-        # "Retry" of a paused binding (K2a) sets it active again.
-        with closing(connect(self.b.paths.database)) as db:
-            db.execute("UPDATE sync_binding SET state = 'active', reason = NULL")
-            db.commit()
+        # "Retry" sets the paused binding active again.
+        self.assertTrue(asyncio.run(self.control(self.b).resume())["automatic"]["enabled"])
         self.assertEqual(self.b.run().code, "foreign-account-data")
         job = self.confirm(self.b, "merge")
         self.assertEqual((job.state, job.run["outcome"]), ("succeeded", "synchronized"), job)

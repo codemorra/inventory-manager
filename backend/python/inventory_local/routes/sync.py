@@ -1,4 +1,5 @@
-"""Sync control routes of the Local backend: status, comparison and its confirmation, disconnect, conflicts.
+"""Sync control routes of the Local backend: status, comparison and its confirmation, sync now, pause and
+resume, disconnect, conflicts.
 
 Writes are protected like every Local write (own origin and ``X-Inventory-Local``, or the API token).
 No answer contains the credential secret.
@@ -39,6 +40,27 @@ def sync_routes(control: SyncControl) -> ApiRouter:
         except SyncRefused as error:
             return _refused(error)
         return ApiResponse(job.public(), status_code=202, headers=NO_STORE)
+
+    @router.post("/sync/run")
+    async def run_now() -> ApiResponse:
+        try:
+            return ApiResponse(await control.run_now(), headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
+
+    @router.post("/sync/pause")
+    async def pause() -> ApiResponse:
+        try:
+            return ApiResponse(await control.pause(), headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
+
+    @router.post("/sync/resume")
+    async def resume() -> ApiResponse:
+        try:
+            return ApiResponse(await control.resume(), headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
 
     @router.post("/sync/disconnect")
     async def disconnect() -> ApiResponse:

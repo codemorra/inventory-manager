@@ -30,6 +30,7 @@ from .settings import Settings
 from .sqlite import SqliteStore
 from .sync.control import SyncControl
 from .sync.runner import SyncRunner
+from .sync.worker import SyncWorker
 from .table_imports import TableImports
 from .updates import UpdateChecker
 from .version import application_version
@@ -58,7 +59,7 @@ def create_app(
 
     ``app.state.stop`` begins an orderly shutdown; the server awaits it before it stops
     accepting connections and drains running requests. ``app.state.sync`` starts sync runs
-    (``sync.runner.SyncRunner``).
+    (``sync.runner.SyncRunner``); ``app.state.sync_worker`` decides when (``sync.worker.SyncWorker``).
 
     Args:
         paths: The prepared active locations, shared by every service and switched by a relocation.
@@ -151,6 +152,8 @@ def create_app(
         runtime.closing = True
         if maintenance is not None:
             maintenance.cancel()
+        # A running sync run ends before its next request (``closing``) and is drained with the background work.
+        await worker.stop()
         await automatic.stop()
         await runtime.settle()
 
@@ -169,6 +172,8 @@ def create_app(
         # Like Express, a due automatic backup completes before the server accepts requests.
         await automatic.tick()
         maintenance = asyncio.create_task(maintain())
+        # Sync starts in the background; startup and local work never wait for the network.
+        worker.start()
         try:
             yield
         finally:
@@ -191,7 +196,8 @@ def create_app(
     credentials = credentials or CredentialStore()
     api.include_router(device_credential_routes(credentials, server_ca_file))
     sync = SyncRunner(runtime, store, originals, credentials, server_ca_file)
-    control = SyncControl(sync, operations, credentials)
+    worker = SyncWorker(sync)
+    control = SyncControl(sync, operations, credentials, worker)
     api.include_router(sync_routes(control))
 
     def operational_routes(assets: Path | None) -> ApiRouter:
@@ -214,6 +220,7 @@ def create_app(
     app.state.stop = stop
     # Sync runs of this root; the routes control comparisons, runs start internally.
     app.state.sync = sync
+    app.state.sync_worker = worker
     app.state.sync_control = control
 
     def api_path(path: str) -> str | None:
