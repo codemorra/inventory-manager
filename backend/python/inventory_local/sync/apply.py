@@ -7,6 +7,8 @@ While the transaction holds a row in ``sync_apply_guard`` the capture triggers m
 - A marked object (an unconfirmed local change) is not overwritten: its base advances and the
   document the change was made on stays as its edit base, so the next batch merges the local edit
   against it.
+- A tombstone that replaces a live base while local changes are pending keeps that base as prior
+  document; batches send it for changes that reference the object (``state.keep_prior``).
 - An unmarked object whose local projection already equals the document only gets the new base;
   otherwise its row is written and its local revision advances (item, configuration, template), so
   an open draft gets the existing revision conflict.
@@ -115,6 +117,9 @@ def _apply_object(
     kind, object_id = document["kind"], document["id"]
     base = state.base_document(connection, kind, object_id)
     marked = state.mark(connection, kind, object_id)
+    if document.get("deleted") is True:
+        # Also for a marked object: a mark that turns out unchanged is dropped, its dependants are not.
+        state.keep_prior(connection, kind, object_id)
     if marked is not None:
         state.keep_edit_base(
             connection, kind, object_id, base if base is not None else {"kind": kind, "id": object_id, "absent": True},

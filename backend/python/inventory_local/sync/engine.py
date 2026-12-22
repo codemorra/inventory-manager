@@ -81,9 +81,12 @@ class _Entry:
     mark: state.Mark
     document: Document
     override: Document | None
+    # Prior documents of the objects the change references (``state.keep_prior``), sent as overrides.
+    dependencies: dict[str, Document] = field(default_factory=dict)
 
     def size(self) -> int:
-        return len(canonical_text(self.document)) + (0 if self.override is None else len(canonical_text(self.override)))
+        overrides = ([] if self.override is None else [self.override]) + list(self.dependencies.values())
+        return len(canonical_text(self.document)) + sum(len(canonical_text(doc)) for doc in overrides)
 
 
 @dataclass(slots=True)
@@ -91,7 +94,7 @@ class _Unit:
     entries: list[_Entry] = field(default_factory=list)
 
     def objects(self) -> int:
-        return sum(1 + (entry.override is not None) for entry in self.entries)
+        return sum(1 + (entry.override is not None) + len(entry.dependencies) for entry in self.entries)
 
     def size(self) -> int:
         return sum(entry.size() for entry in self.entries)
@@ -99,6 +102,31 @@ class _Unit:
 
 def _live_attachment(document: Document) -> bool:
     return document.get("kind") == "attachment" and document.get("deleted") is not True
+
+
+def _references(document: Document | None) -> set[str]:
+    """The IDs a document refers to: structural parents, the group, cell fields and IDs in cells."""
+    if document is None:
+        return set()
+    found = {document[key] for key in ("inventory_id", "field_id", "item_id", "group_id") if isinstance(document.get(key), str)}
+    cells = document.get("cells")
+    if isinstance(cells, dict):
+        for field_id, value in cells.items():
+            found.add(field_id)
+            found.update(entry for entry in (value if isinstance(value, list) else [value]) if isinstance(entry, str))
+    return found
+
+
+def _dependencies(document: Document, base: Document | None, priors: dict[str, Document]) -> dict[str, Document]:
+    """The prior documents of every object the change references, transitively."""
+    found: dict[str, Document] = {}
+    pending = _references(document) | _references(base)
+    while pending:
+        object_id = pending.pop()
+        if object_id not in found and object_id in priors:
+            found[object_id] = priors[object_id]
+            pending |= _references(priors[object_id])
+    return found
 
 
 class SyncEngine:
@@ -354,6 +382,7 @@ class SyncEngine:
             "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation' AND holder_id = ?",
             (str(operation.sequence),),
         )
+        state.drop_priors(connection)
         if alternative:
             self.result.applied += write_local(connection, alternative)
 
@@ -559,6 +588,7 @@ class SyncEngine:
 
     def _entries(self, connection: Connection, horizon: int) -> list[_Entry]:
         entries = []
+        priors = state.prior_documents(connection)
         for mark in state.marks(connection, horizon):
             base = mark.edit_base if mark.edit_base is not None else state.base_document(connection, mark.kind, mark.object_id)
             real = None if base is None or base.get("absent") is True else base
@@ -577,7 +607,9 @@ class SyncEngine:
             if unchanged or unknown_deleted:
                 state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
                 continue
-            entries.append(_Entry(mark, document, base if mark.edit_base is not None else None))
+            entries.append(_Entry(
+                mark, document, base if mark.edit_base is not None else None, _dependencies(document, real, priors),
+            ))
         return entries
 
     def _units(self, connection: Connection, entries: list[_Entry], verified: set[tuple[str, str, int]]) -> list[_Unit]:
@@ -637,6 +669,11 @@ class SyncEngine:
             return None
         payload: dict[str, Any] = {"type": "batch", "base_position": current.position}
         overrides = {entry.document["id"]: entry.override for entry in chosen if entry.override is not None}
+        changed = {entry.document["id"] for entry in chosen}
+        for entry in chosen:
+            for object_id, prior in entry.dependencies.items():
+                if object_id not in changed:
+                    overrides.setdefault(object_id, prior)
         if overrides:
             payload["base"] = overrides
         payload["changes"] = [entry.document for entry in chosen]
