@@ -683,34 +683,152 @@ attachment deleted through sync releases its original once the feed entry of
 its deletion is dropped. A device whose cursor fell behind reads a snapshot and
 sends its real base in `base` (section 11.5).
 
+### 11.7 Replacement of account data
+
+A device MAY replace the confirmed state of its account by its own live
+objects, after a comparison showed what the replacement discards. The
+replacement starts a new account data generation, so every other device gets
+`generation-changed` and rejoins with a comparison of its own. Vectors:
+`vectors/protocol.json` (`replacement_pages`, `replacement_digests`,
+`replacement_references`).
+
+A replacement has an ID that the starting device chooses (a new UUID). It
+belongs to that device: only it can stage, activate or query the replacement.
+Every answer of this section that is not a refusal is `{"contract", "status",
+"replacement_id", …}` with the replacement's state as `status` and that
+state's members:
+
+| State        | Members                                                                                                   |
+| ------------ | --------------------------------------------------------------------------------------------------------- |
+| `staging`    | `pages`, `objects`: the pages and documents staged so far                                                 |
+| `backing-up` | none: the server accepted the replacement and backs up the account                                        |
+| `activated`  | `account_data` (the new binding `{id, generation}`), `cursor` and `position` of the new generation's feed |
+| `failed`     | `reason`: `backup-failed`, `precondition-failed` or `interrupted`; nothing changed                        |
+
+**Start** `{"contract", "replacement_id", "account_data", "head"}` names the
+binding `{id, generation}` and the feed head the comparison was made against.
+Decided in this order:
+
+1. Malformed members: `invalid-message`.
+2. A replacement of the device with this ID: its state if `account_data` and
+   `head` are the same, otherwise `invalid-message`. An ID another device of
+   the account uses is `invalid-message`.
+3. The account data as in the handshake (section 11.1 step 5):
+   `foreign-account-data`, `generation-changed` or `unknown-generation`.
+4. A replacement of the account is backing up: `busy`.
+5. Another head than the current one: `precondition-failed` with `head`.
+6. Otherwise the replacement starts as `staging`. An earlier replacement of
+   the device that is staging or failed is dropped.
+
+**Stage** `{"contract", "replacement_id", "page", "documents"}` stages one
+page, numbered from 1, of at most `max_batch_objects` live object documents
+within `max_message_bytes`. Decided in this order:
+
+1. Malformed members, a tombstone, a structurally invalid document (as for
+   batches, section 11.5) or an object twice on the page: `invalid-message`;
+   a capability a document requires that the server lacks:
+   `server-update-required` with `missing`.
+2. A replacement the device does not have: `unknown-replacement`.
+3. A replacement that is no longer staging: its state.
+4. A page staged before: its state if the page holds the same documents in
+   the same order, otherwise `invalid-message`.
+5. An object staged on another page: `invalid-message`.
+6. Otherwise the page is staged and the answer is the state `staging`.
+
+**Activate** `{"contract", "replacement_id", "pages", "objects", "digest"}`
+names the number of pages and documents staged and their `digest`: the
+lowercase hexadecimal SHA-256 of the UTF-8 text formed by the content hashes
+(section 6) of all staged documents ordered by object ID, each followed by a
+line feed (U+000A). Decided in this order:
+
+1. Malformed members: `invalid-message`.
+2. A replacement the device does not have: `unknown-replacement`.
+3. A replacement that is no longer staging: its state (an activation sent
+   again).
+4. Staged pages other than 1 to `pages`, another number of objects or another
+   digest; a staged ID that the account holds as an object of another kind
+   or as a case; or a reference of a staged document (structural parent,
+   group, cell field, attachment of an attachment cell; section 9.6) to an
+   object that is not staged as a live object of the expected kind:
+   `invalid-message`.
+5. Another account data generation or head than at the start:
+   `precondition-failed` with `head`; the replacement fails
+   (`precondition-failed`).
+6. A staged attachment whose original the account does not hold:
+   `missing-file` with `files` (sorted SHA-256 values); the device uploads
+   them and activates again.
+7. Another replacement of the account is backing up, or the server cannot
+   back up now: `busy`.
+8. Otherwise the replacement is accepted: the answer is the state
+   `backing-up`.
+
+An accepted replacement first writes a backup of the account's confirmed
+state, cases and originals that the server operator can restore; if that
+fails, the replacement fails (`backup-failed`). The server then activates it
+in one transaction, after checking again that generation and head are those
+of the start (otherwise it fails with `precondition-failed`):
+
+- every staged document becomes its object's document; the object revision
+  advances when the document changes, a new object gets revision 1;
+- every other object of the account becomes a tombstone (tombstones stay)
+  and every case of the account is dropped;
+- the account data keeps its ID and gets the next generation with an empty
+  feed (head and `retained_after` 0); cursors, operations and confirmations
+  of earlier generations get `generation-changed` (sections 11.2, 11.4);
+- the starting device is registered in the new generation like after a
+  handshake (`last_sequence`, `lower_bound` and `position` 0);
+- staged attachments hold their originals, and the replacement becomes
+  `activated`.
+
+While a replacement backs up and activates, operations and confirmations of
+the account are answered `busy`; handshakes, feed and snapshot reads
+continue. A replacement interrupted before its activation committed, for
+example by a server stop, fails (`interrupted`) with nothing changed. Several
+devices may stage at once; the first activation wins and the others fail
+with `precondition-failed`.
+
+**Status** `{"contract", "replacement_id"}`: the replacement's state, or
+`unknown-replacement`. A device that lost an answer or restarted asks for the
+state. A replacement that is not activated within 24 hours of its start is
+dropped; an activated or failed one is kept for at least 30 days. A dropped
+replacement is unknown.
+
+After `activated` the device binds to the new account data: it reads a
+snapshot of the new generation as its base, continues with sequence 1 and
+never sends an operation of the earlier generation. Local changes made after
+it read the state it staged are proposed against the staged documents as
+their base. After `failed` or `unknown-replacement` its earlier binding is
+unchanged; it compares again before it starts another replacement.
+
 ## 12. Error codes
 
 Stable codes and what the receiving peer does next. Vectors list the same
 catalogue.
 
-| Code                     | Next step                                                 |
-| ------------------------ | --------------------------------------------------------- |
-| `invalid-message`        | fix: an implementation error, not retried unchanged       |
-| `unsupported-contract`   | update the application                                    |
-| `client-update-required` | update the device; local work continues                   |
-| `server-update-required` | update the server                                         |
-| `foreign-account-data`   | rebind (new binding, no old operations)                   |
-| `generation-changed`     | pause, protect pending work, read a new snapshot          |
-| `unknown-generation`     | rebind                                                    |
-| `invalid-cursor`         | read a complete snapshot                                  |
-| `cursor-expired`         | read a complete snapshot                                  |
-| `snapshot-incomplete`    | restart the snapshot                                      |
-| `snapshot-mixed`         | restart the snapshot                                      |
-| `snapshot-expired`       | restart the snapshot                                      |
-| `unknown-device`         | rebind                                                    |
-| `sequence-gap`           | resend from the expected sequence                         |
-| `sequence-compacted`     | fix: the device resent an operation it already confirmed  |
-| `replay-mismatch`        | fix: a sequence was reused for another payload            |
-| `stale-case`             | reload the case and decide again                          |
-| `invalid-choice`         | fix                                                       |
-| `invalid-resolution`     | fix                                                       |
-| `number-changed`         | show the new numbers and confirm again                    |
-| `number-exhausted`       | decide differently (no safe number left)                  |
-| `precondition-failed`    | the confirmed state changed: merge against it (section 9) |
-| `busy`                   | retry the same request later                              |
-| `missing-file`           | upload the listed originals, then resend the operation    |
+| Code                     | Next step                                                                                                     |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------- |
+| `invalid-message`        | fix: an implementation error, not retried unchanged                                                           |
+| `unsupported-contract`   | update the application                                                                                        |
+| `client-update-required` | update the device; local work continues                                                                       |
+| `server-update-required` | update the server                                                                                             |
+| `foreign-account-data`   | rebind (new binding, no old operations)                                                                       |
+| `generation-changed`     | pause, protect pending work, read a new snapshot                                                              |
+| `unknown-generation`     | rebind                                                                                                        |
+| `invalid-cursor`         | read a complete snapshot                                                                                      |
+| `cursor-expired`         | read a complete snapshot                                                                                      |
+| `snapshot-incomplete`    | restart the snapshot                                                                                          |
+| `snapshot-mixed`         | restart the snapshot                                                                                          |
+| `snapshot-expired`       | restart the snapshot                                                                                          |
+| `unknown-device`         | rebind                                                                                                        |
+| `sequence-gap`           | resend from the expected sequence                                                                             |
+| `sequence-compacted`     | fix: the device resent an operation it already confirmed                                                      |
+| `replay-mismatch`        | fix: a sequence was reused for another payload                                                                |
+| `stale-case`             | reload the case and decide again                                                                              |
+| `invalid-choice`         | fix                                                                                                           |
+| `invalid-resolution`     | fix                                                                                                           |
+| `number-changed`         | show the new numbers and confirm again                                                                        |
+| `number-exhausted`       | decide differently (no safe number left)                                                                      |
+| `precondition-failed`    | the confirmed state changed: merge against it (section 9) or, for a replacement, compare again (section 11.7) |
+| `busy`                   | retry the same request later                                                                                  |
+| `missing-file`           | upload the listed originals, then resend the operation                                                        |
+| `unknown-replacement`    | compare again before starting another replacement                                                             |

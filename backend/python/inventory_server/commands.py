@@ -294,6 +294,12 @@ def _print_sync_status(status: sync_service.SyncStatus, stdout: TextIO) -> None:
             f"{device.confirmed_at or '-'}",
             file=stdout,
         )
+    for replacement in status.replacements:
+        print(
+            f"replacement {replacement.replacement_id} by {replacement.device_name} ({replacement.device_id}): "
+            f"{replacement.state} since {replacement.updated_at}",
+            file=stdout,
+        )
 
 
 def report(error: Exception, stderr: TextIO = sys.stderr) -> int:

@@ -56,7 +56,8 @@ MANIFEST_LIMIT = 64 * 1024 * 1024
 # A row holds at most two documents of the sync message limit (16 MiB) plus escaping.
 LINE_LIMIT = 256 * 1024 * 1024
 KINDS = ("full", "account")
-ORIGINS = ("manual", "scheduled", "pre-restore")
+# ``pre-replacement``: written by the server before a device replaces an account's data (never pruned).
+ORIGINS = ("manual", "scheduled", "pre-restore", "pre-replacement")
 PARTIAL = ".partial"
 NAME = re.compile(r"inventory-server-(full|account)-[0-9]{8}T[0-9]{9}Z-[0-9a-f]{8}\.zip\Z")
 # Rows that hold an original in an archive; ``upload`` holds and ``backup`` references are never captured.
@@ -347,7 +348,8 @@ def create_backup(
         directory: Target directory; created owner-only if missing.
         kind: ``full`` or ``account``.
         account_id: The account of an ``account`` backup.
-        origin: ``manual``, ``scheduled`` or ``pre-restore`` (retention prunes only scheduled ones).
+        origin: ``manual``, ``scheduled``, ``pre-restore`` or ``pre-replacement`` (retention prunes only
+            scheduled ones).
         free_space_reserve: Bytes the target file system must keep free beyond the estimated size.
 
     Raises:

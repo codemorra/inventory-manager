@@ -6,7 +6,7 @@ operation against the device's stored sync state (``protocol.classify_operation`
 its receipt and advance the device's sequence, then hold the originals the result needs (file rows
 last). A replay answers the stored response without any effect. A refusal (``invalid-message``,
 ``server-update-required``, ``cursor-expired``, ``missing-file``) rolls everything back and consumes
-no sequence.
+no sequence; so does ``busy`` while a replacement of the account backs up and activates.
 
 A resolution (section 10.2) is decided by ``cases.resolve`` against the current confirmed state: an
 applied one publishes the changed documents and the resolved case together, holds the originals of
@@ -35,7 +35,7 @@ from inventory_domain.sync.merge import merge
 from inventory_domain.sync.projection import UUID, valid_order_key
 from inventory_domain.sync.protocol import batch_base, check_batch, classify_operation
 
-from . import devices
+from . import devices, replacements
 from .devices import Device
 from .files import FileError, add_reference, remove_references
 from .http import SYNC_BODY_LIMIT
@@ -80,6 +80,8 @@ def operate(engine: Engine, device: Device, message: Mapping[str, Any]) -> Answe
     try:
         with account_transaction(engine, device.account_id, generation) as transaction:
             devices.require_device(transaction.connection, device.account_id, device.id)
+            if replacements.running(transaction.connection, device.account_id):
+                return replacements.busy()
             record = _device_record(transaction.connection, device, generation, sequence)
             if record is None:
                 stale = message["device_id"] == device.id and message["generation"] != generation

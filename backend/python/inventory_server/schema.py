@@ -290,3 +290,77 @@ backup_schedule = Table(
     CheckConstraint("max_age_days IS NULL OR max_age_days >= 1", name="ck_backup_schedule_age"),
     CheckConstraint("last_result IS NULL OR last_result IN ('success', 'failure')", name="ck_backup_schedule_result"),
 )
+
+
+# Replacements of account data by a device (migration 0010, sync contract section 11.7): the record with
+# the binding and head it was started against, its staged pages and documents. Server state, never part
+# of a backup archive; a restore leaves none.
+REPLACEMENT_STATES = ("staging", "backing-up", "activated", "failed")
+REPLACEMENT_REASONS = ("backup-failed", "precondition-failed", "interrupted")
+
+replacements = Table(
+    "replacements", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("id", String(36), nullable=False),
+    Column("device_id", String(36), nullable=False),
+    Column("data_id", String(36), nullable=False),
+    Column("generation", Integer, nullable=False),
+    Column("head", Integer, nullable=False),
+    Column("state", String(10), nullable=False),
+    Column("reason", String(19)),
+    Column("new_generation", Integer),
+    Column("created_at", String(24), nullable=False),
+    Column("updated_at", String(24), nullable=False),
+    Column("expires_at", String(24), nullable=False),
+    PrimaryKeyConstraint("account_id", "id", name="pk_replacements"),
+    ForeignKeyConstraint(["account_id"], ["account_data.account_id"], name="fk_replacements_account_data"),
+    ForeignKeyConstraint(["device_id"], ["devices.id"], name="fk_replacements_device"),
+    CheckConstraint("length(id) = 36 AND id = lower(id)", name="ck_replacements_uuid"),
+    CheckConstraint("generation >= 1 AND head >= 0", name="ck_replacements_binding"),
+    CheckConstraint("state IN ('staging', 'backing-up', 'activated', 'failed')", name="ck_replacements_state"),
+    CheckConstraint(
+        "(state = 'failed') = (reason IS NOT NULL) AND (state = 'activated') = (new_generation IS NOT NULL)",
+        name="ck_replacements_outcome",
+    ),
+    CheckConstraint(
+        "reason IS NULL OR reason IN ('backup-failed', 'precondition-failed', 'interrupted')",
+        name="ck_replacements_reason",
+    ),
+    Index("ix_replacements_device", "account_id", "device_id"),
+    Index("ix_replacements_expiry", "expires_at"),
+)
+
+replacement_pages = Table(
+    "replacement_pages", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("replacement_id", String(36), nullable=False),
+    Column("page", Integer, nullable=False),
+    Column("objects", Integer, nullable=False),
+    # Content hash of the page's document list, to recognize a page sent again.
+    Column("content_hash", String(64), nullable=False),
+    PrimaryKeyConstraint("account_id", "replacement_id", "page", name="pk_replacement_pages"),
+    ForeignKeyConstraint(
+        ["account_id", "replacement_id"], ["replacements.account_id", "replacements.id"], name="fk_replacement_pages_replacement",
+    ),
+    CheckConstraint("page >= 1 AND objects >= 0", name="ck_replacement_pages_page"),
+    CheckConstraint("length(content_hash) = 64", name="ck_replacement_pages_hash"),
+)
+
+replacement_documents = Table(
+    "replacement_documents", metadata,
+    Column("account_id", String(36), nullable=False),
+    Column("replacement_id", String(36), nullable=False),
+    Column("object_id", String(36), nullable=False),
+    Column("kind", String(16), nullable=False),
+    Column("page", Integer, nullable=False),
+    Column("document", Text, nullable=False),
+    Column("content_hash", String(64), nullable=False),
+    PrimaryKeyConstraint("account_id", "replacement_id", "object_id", name="pk_replacement_documents"),
+    ForeignKeyConstraint(
+        ["account_id", "replacement_id", "page"],
+        ["replacement_pages.account_id", "replacement_pages.replacement_id", "replacement_pages.page"],
+        name="fk_replacement_documents_page",
+    ),
+    CheckConstraint("length(object_id) = 36 AND object_id = lower(object_id)", name="ck_replacement_documents_uuid"),
+    CheckConstraint("length(content_hash) = 64", name="ck_replacement_documents_hash"),
+)

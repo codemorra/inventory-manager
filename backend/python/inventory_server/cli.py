@@ -17,6 +17,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from . import backups, commands, restores, schedule, sync_compaction
 from .api import Access
 from .files import FileStore
+from .replacements import Replacements
 from .transfers import TransferSlots
 from .app import Profile, create_app
 from .configuration import check_exposure, check_tls_files, load_configuration
@@ -167,6 +168,11 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 _release_backup_references(engine, paths)
                 files.cleanup()
                 sync_compaction.compact(engine, configuration.feed_retention_days)
+                replacements = Replacements(
+                    engine, paths, backups.backup_directory(paths, configuration.backup_directory),
+                    configuration.free_space_reserve,
+                )
+                replacements.recover()
                 stop_cleanup = threading.Event()
                 threading.Thread(
                     target=files.maintain, args=(stop_cleanup,), name="file-cleanup", daemon=True,
@@ -179,7 +185,10 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                     target=schedule.maintain, args=(engine, paths, configuration, stop_cleanup),
                     name="backup-schedule", daemon=True,
                 ).start()
-                access = Access(engine, files, TransferSlots(configuration.max_transfers))
+                threading.Thread(
+                    target=replacements.maintain, args=(stop_cleanup,), name="replacement-expiry", daemon=True,
+                ).start()
+                access = Access(engine, files, TransferSlots(configuration.max_transfers), replacements)
                 app = create_app(
                     profile, readiness_checks(paths, engine), access, configuration.trusted_proxies,
                     configuration.behind_proxy,

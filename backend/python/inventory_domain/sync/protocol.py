@@ -2,15 +2,18 @@
 
 Message shapes and the decisions a peer takes on them: version and
 capability negotiation, cursor validity, snapshot completeness, replay of
-device operations, the checks of a batch and the base it is merged against.
+device operations, the checks of a batch and the base it is merged against,
+and the checks of a replacement of account data (section 11.7).
 No transport, storage or clock.
 """
 
+import hashlib
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from .merge import Document
+from .canonical import content_hash
+from .merge import PARENTS, Document
 from .projection import document_problem, valid_requires
 
 
@@ -42,7 +45,10 @@ ERRORS: dict[str, str] = {
     "precondition-failed": "merge",
     "busy": "retry",
     "missing-file": "upload",
+    "unknown-replacement": "compare",
 }
+# The kind each reference member of a live document names (spec section 9.6).
+REFERENCE_KINDS = {"inventory_id": "inventory", "field_id": "field", "item_id": "item", "group_id": "group"}
 
 
 def _error(code: str, **details: Any) -> dict[str, Any]:
@@ -55,7 +61,7 @@ def _names(value: object) -> set[str] | None:
     return set(value)
 
 
-def _account_data(client: object, server: Mapping[str, Any]) -> dict[str, Any] | None:
+def check_account_data(client: object, server: Mapping[str, Any]) -> dict[str, Any] | None:
     """Compare a binding with the server's account data; ``None`` when they match."""
     if client is None:
         return None
@@ -101,7 +107,7 @@ def negotiate(client: Mapping[str, Any], server: Mapping[str, Any]) -> dict[str,
     missing = sorted(requires - set(server["capabilities"]))
     if missing:
         return _error("server-update-required", missing=missing)
-    mismatch = _account_data(client.get("account_data"), server["account_data"])
+    mismatch = check_account_data(client.get("account_data"), server["account_data"])
     if mismatch:
         return mismatch
     return {
@@ -127,7 +133,7 @@ def check_cursor(cursor: Mapping[str, Any], feed: Mapping[str, Any]) -> dict[str
         snapshot compared against the device's base; nothing is deleted because
         entries are missing.
     """
-    mismatch = _account_data({"id": cursor.get("data_id"), "generation": cursor.get("generation")},
+    mismatch = check_account_data({"id": cursor.get("data_id"), "generation": cursor.get("generation")},
                              {"id": feed["data_id"], "generation": feed["generation"]})
     if mismatch:
         return mismatch
@@ -293,3 +299,89 @@ def check_batch(payload: Mapping[str, Any], server: Mapping[str, Any]) -> dict[s
     if position < server["retained_after"]:
         return _error("cursor-expired")
     return {"status": "ok"}
+
+
+def check_replacement_page(message: Mapping[str, Any], server: Mapping[str, Any]) -> dict[str, Any]:
+    """Decide whether the server may stage a page of a replacement, before it reads any stored state.
+
+    A page is ``{"page", "documents"}`` (spec section 11.7): live object documents only.
+
+    Args:
+        server: ``capabilities`` and ``max_batch_objects``.
+
+    Returns:
+        ``ok``, or an error: ``invalid-message`` (a page number below 1, malformed documents, a
+        tombstone, an object twice, more than ``max_batch_objects`` documents) or
+        ``server-update-required`` with the ``missing`` capabilities the documents require.
+    """
+    page, documents = message.get("page"), message.get("documents")
+    if not isinstance(page, int) or isinstance(page, bool) or page < 1 or not isinstance(documents, list):
+        return _error("invalid-message")
+    if len(documents) > server["max_batch_objects"]:
+        return _error("invalid-message")
+    required: set[str] = set()
+    for doc in documents:
+        if isinstance(doc, dict) and "requires" in doc:
+            if not valid_requires(doc["requires"]):
+                return _error("invalid-message")
+            required.update(doc["requires"])
+    missing = sorted(required - set(server["capabilities"]))
+    if missing:
+        return _error("server-update-required", missing=missing)
+    if any(document_problem(doc) or doc.get("deleted") is True for doc in documents):
+        return _error("invalid-message")
+    if len({doc["id"] for doc in documents}) != len(documents):
+        return _error("invalid-message")
+    return {"status": "ok"}
+
+
+def replacement_digest(documents: Iterable[Mapping[str, Any]]) -> str:
+    """The ``digest`` of a replacement's staged documents (spec section 11.7).
+
+    Returns:
+        The lowercase hexadecimal SHA-256 of the documents' content hashes, ordered by object ID,
+        each followed by a line feed (U+000A); for no documents the SHA-256 of the empty text.
+    """
+    digest = hashlib.sha256()
+    for doc in sorted(documents, key=lambda doc: doc["id"]):
+        digest.update(f"{content_hash(doc)}\n".encode("ascii"))
+    return digest.hexdigest()
+
+
+def unresolved_references(documents: Mapping[str, Document]) -> list[dict[str, Any]]:
+    """The references of a complete state's live documents that name no live document of the expected kind.
+
+    A reference is a structural parent, an inventory's ``group_id``, a cell's field and every
+    attachment an attachment cell names (spec section 9.6). A replacement whose staged state has one is
+    refused, because every object it does not stage becomes a tombstone.
+
+    Args:
+        documents: The state by object ID.
+
+    Returns:
+        ``{"object": {"kind", "id"}, "reference": ID}`` per unresolved reference, ordered by object ID
+        and reference.
+    """
+    def live(object_id: object, kind: str) -> bool:
+        doc = documents.get(object_id) if isinstance(object_id, str) else None
+        return doc is not None and doc.get("deleted") is not True and doc.get("kind") == kind
+
+    found: set[tuple[str, str, str]] = set()
+    for object_id, doc in documents.items():
+        if doc.get("deleted") is True:
+            continue
+        kind = doc.get("kind")
+        members = [*PARENTS.get(kind, ()), *(("group_id",) if kind == "inventory" else ())]
+        wanted = [(doc[member], REFERENCE_KINDS[member]) for member in members if isinstance(doc.get(member), str)]
+        cells = doc.get("cells") if kind == "item" else None
+        for field_id, value in (cells.items() if isinstance(cells, dict) else ()):
+            wanted.append((field_id, "field"))
+            field = documents.get(field_id)
+            if live(field_id, "field") and field.get("field_type") == "attachment":
+                names = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+                wanted += [(name, "attachment") for name in names if isinstance(name, str)]
+        found.update((object_id, str(kind), reference) for reference, expected in wanted if not live(reference, expected))
+    return [
+        {"object": {"kind": kind, "id": object_id}, "reference": reference}
+        for object_id, kind, reference in sorted(found, key=lambda entry: (entry[0], entry[2]))
+    ]

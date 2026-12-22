@@ -21,14 +21,17 @@ from inventory_domain.sync.protocol import ERRORS
 
 from . import sync_compaction, sync_operations, sync_service
 from .devices import Device
+from .http import ApiError
+from .replacements import Replacements
 from .sync_service import CONTRACTS, Answer, error
 
 logger = logging.getLogger("inventory_server.sync")
 # HTTP status by the next step of an error code (``protocol.ERRORS``): the device must fix or update
 # itself (400), its binding, cursor or read set is no longer valid (410), the confirmed state
-# conflicts with the request (409), or the server is busy (503).
+# conflicts with the request (409), or the server is busy (503). An unknown replacement means
+# comparing again (410).
 STATUS_BY_ACTION = {
-    "fix": 400, "update": 400, "rebind": 410, "snapshot": 410, "restart-snapshot": 410, "retry": 503,
+    "fix": 400, "update": 400, "rebind": 410, "snapshot": 410, "restart-snapshot": 410, "compare": 410, "retry": 503,
 }
 CONFLICT = 409
 RETRY_SECONDS = 1
@@ -39,7 +42,7 @@ BUSY_STATES = {"55P03", "40001", "40P01"}
 def respond(answer: Answer) -> Response:
     code = answer.error
     status = 200 if code is None else STATUS_BY_ACTION.get(ERRORS.get(code, ""), CONFLICT)
-    headers = {"Retry-After": str(RETRY_SECONDS)} if code == "busy" else None
+    headers = {"Retry-After": str(answer.retry_after or RETRY_SECONDS)} if code == "busy" else None
     return Response(answer.body(), status_code=status, media_type="application/json", headers=headers)
 
 
@@ -74,12 +77,13 @@ def _contract(request: Request) -> Answer | None:
     return None
 
 
-def add_sync_routes(router: APIRouter, engine, current_device) -> None:
+def add_sync_routes(router: APIRouter, engine, current_device, replacements: Replacements | None = None) -> None:
     """Add the sync routes to the device ``router``.
 
     Args:
         engine: The server database.
         current_device: The dependency that authenticates the device bearer.
+        replacements: The replacement service; without it the replacement routes answer ``503 unavailable``.
     """
 
     def finish(device: Device, route: str, answer: Answer) -> Response:
@@ -97,6 +101,20 @@ def add_sync_routes(router: APIRouter, engine, current_device) -> None:
                 raise
             answer = error("busy")
         return finish(device, route, answer)
+
+    async def body(request: Request, device: Device, route: str) -> dict | Response:
+        """The parsed message of a supported contract, or the response refusing it."""
+        message = await _message(request)
+        if isinstance(message, Answer):
+            return finish(device, route, message)
+        if message["contract"] not in CONTRACTS:
+            return finish(device, route, error("unsupported-contract", contracts=list(CONTRACTS)))
+        return message
+
+    def service() -> Replacements:
+        if replacements is None:
+            raise ApiError(503, "unavailable", "Replacements of account data are not available.")
+        return replacements
 
     @router.post("/sync/hello")
     async def hello(request: Request, device: Device = Depends(current_device)) -> Response:
@@ -142,3 +160,33 @@ def add_sync_routes(router: APIRouter, engine, current_device) -> None:
             device, "snapshot", sync_service.snapshot_page, engine, device.account_id, request.query_params.get("snapshot"),
             int(page),
         )
+
+    # Replacement of account data (contract section 11.7).
+
+    @router.post("/sync/replacements")
+    async def start_replacement(request: Request, device: Device = Depends(current_device)) -> Response:
+        message = await body(request, device, "replacements")
+        if isinstance(message, Response):
+            return message
+        return await run(device, "replacements", service().start, device, message)
+
+    @router.post("/sync/replacements/stage")
+    async def stage_replacement(request: Request, device: Device = Depends(current_device)) -> Response:
+        message = await body(request, device, "replacements/stage")
+        if isinstance(message, Response):
+            return message
+        return await run(device, "replacements/stage", service().stage, device, message)
+
+    @router.post("/sync/replacements/activate")
+    async def activate_replacement(request: Request, device: Device = Depends(current_device)) -> Response:
+        message = await body(request, device, "replacements/activate")
+        if isinstance(message, Response):
+            return message
+        return await run(device, "replacements/activate", service().activate, device, message)
+
+    @router.get("/sync/replacements")
+    async def replacement_status(request: Request, device: Device = Depends(current_device)) -> Response:
+        refused = _contract(request)
+        if refused is not None:
+            return finish(device, "replacements", refused)
+        return await run(device, "replacements", service().status, device, request.query_params.get("replacement_id"))
