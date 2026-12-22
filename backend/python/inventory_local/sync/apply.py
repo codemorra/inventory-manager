@@ -180,7 +180,11 @@ def _write(connection: Connection, doc: Document, now: str, applied: Applied) ->
 
     def upsert(table: str, values: dict, on_update: str = "") -> None:
         columns = ", ".join(values)
-        updates = ", ".join(f"{column} = excluded.{column}" for column in values if column not in ("id", "created_at"))
+        # An update keeps the position until the container is renumbered: SQLite ignores the trigger's
+        # INSERT OR IGNORE into sync_order_dirty inside the DO UPDATE of an upsert.
+        updates = ", ".join(
+            f"{column} = excluded.{column}" for column in values if column not in ("id", "created_at", "position")
+        )
         connection.exec_driver_sql(
             f"""INSERT INTO {table} ({columns}) VALUES ({", ".join("?" * len(values))})
             ON CONFLICT (id) DO UPDATE SET {updates}{on_update}""",

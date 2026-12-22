@@ -225,15 +225,44 @@ class StorageOperations:
 
     def _finish(self, restore_id: str, receipt: RestoreReceipt) -> RestoreReceipt:
         """Invalidate sessions of the replaced data; cleanup failures are retried later."""
-        for reset in (
-            self.imports.reset, self.tables.reset, self.exports.reset,
-            lambda: self.restores.complete(restore_id, receipt),
-        ):
+        self._reset(lambda: self.restores.complete(restore_id, receipt))
+        return receipt
+
+    def _reset(self, *more: Callable[[], None]) -> None:
+        for reset in (self.imports.reset, self.tables.reset, self.exports.reset, *more):
             try:
                 reset()
             except Exception:
                 logger.exception("Restore session cleanup will be retried")
-        return receipt
+
+    async def replace_data(self, replace: Callable[[], None], backed_up: Callable[[], None] = lambda: None) -> bool:
+        """Back up the data, then replace it by ``replace`` while requests and background work are held.
+
+        Sync's "take server": a ``pre-restore`` backup first, as before a restore; after the
+        replacement the data generation changes and prepared imports and exports are reset.
+
+        Args:
+            replace: Replaces the data in one transaction; it runs in a worker thread.
+            backed_up: Called once the backup is published, before ``replace``.
+
+        Returns:
+            ``False`` without doing anything while another storage operation runs, after storage
+            became unavailable or once shutdown has begun.
+
+        Raises:
+            DomainError, OSError, sqlite3.Error: The backup failed; nothing changed.
+            Exception: What ``replace`` raises; its transaction rolled back.
+        """
+
+        async def operation() -> None:
+            await asyncio.to_thread(create_backup, self.paths, "pre-restore")
+            backed_up()
+            await asyncio.to_thread(replace)
+            logger.info("Application data replaced by the sync server's")
+            self.runtime.generation = str(uuid4())
+            await asyncio.to_thread(self._reset)
+
+        return await self.runtime.attempt(operation)
 
     @staticmethod
     def _log_cleanup(error: Exception) -> None:

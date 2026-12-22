@@ -24,9 +24,11 @@ from .relocation import StorageLocations
 from .restores import Restores
 from .routes import local_routes
 from .routes.device_credentials import device_credential_routes
+from .routes.sync import sync_routes
 from .runtime import RequestBarrier, Runtime, StorageOperations
 from .settings import Settings
 from .sqlite import SqliteStore
+from .sync.control import SyncControl
 from .sync.runner import SyncRunner
 from .table_imports import TableImports
 from .updates import UpdateChecker
@@ -172,6 +174,7 @@ def create_app(
         finally:
             # Runs after the server has drained its connections.
             await stop()
+            await control.close()
             await asyncio.gather(maintenance, return_exceptions=True)
             await asyncio.to_thread(close_files)
             await asyncio.gather(*runtime.background(), return_exceptions=True)
@@ -187,6 +190,9 @@ def create_app(
     )
     credentials = credentials or CredentialStore()
     api.include_router(device_credential_routes(credentials, server_ca_file))
+    sync = SyncRunner(runtime, store, originals, credentials, server_ca_file)
+    control = SyncControl(sync, operations, credentials)
+    api.include_router(sync_routes(control))
 
     def operational_routes(assets: Path | None) -> ApiRouter:
         router = ApiRouter()
@@ -206,8 +212,9 @@ def create_app(
         # Operational endpoints stay available outside the API prefix; the assets do not.
         app.include_router(operational_routes(None))
     app.state.stop = stop
-    # Sync runs of this root; started internally only (no route in this version).
-    app.state.sync = SyncRunner(runtime, store, originals, credentials, server_ca_file)
+    # Sync runs of this root; the routes control comparisons, runs start internally.
+    app.state.sync = sync
+    app.state.sync_control = control
 
     def api_path(path: str) -> str | None:
         """Return the path below the API mount, or ``None`` outside the API."""

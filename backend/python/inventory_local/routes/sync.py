@@ -1,0 +1,43 @@
+"""Sync control routes of the Local backend: status, comparison and its confirmation.
+
+Writes are protected like every Local write (own origin and ``X-Inventory-Local``, or the API token).
+No answer contains the credential secret.
+"""
+
+from fastapi import Request
+
+from ..contract import ApiResponse, ApiRouter, error_response, read_json
+from ..sync.control import SyncControl, SyncRefused
+
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _refused(error: SyncRefused) -> ApiResponse:
+    return error_response(error.status, error.detail(), headers=NO_STORE)
+
+
+def sync_routes(control: SyncControl) -> ApiRouter:
+    router = ApiRouter()
+
+    @router.get("/sync/status")
+    async def status() -> ApiResponse:
+        return ApiResponse(await control.status(), headers=NO_STORE)
+
+    @router.post("/sync/comparison")
+    async def compare() -> ApiResponse:
+        try:
+            return ApiResponse(await control.compare(), headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
+
+    @router.post("/sync/comparison/{preview_id}/confirm")
+    async def confirm(preview_id: str, request: Request) -> ApiResponse:
+        body = await read_json(request)
+        choice = body.get("choice") if isinstance(body, dict) else None
+        try:
+            job = control.confirm(preview_id, choice)
+        except SyncRefused as error:
+            return _refused(error)
+        return ApiResponse(job.public(), status_code=202, headers=NO_STORE)
+
+    return router

@@ -2,8 +2,8 @@
 
 At most one run per data root at a time. A run is tracked background work of the runtime barrier:
 it does not start while an exclusive storage operation (restore, relocation, backup) runs or after
-storage became unavailable, and such an operation waits until a running run has finished. There is
-no route or timer for it in this version; the desktop host's sync control comes later.
+storage became unavailable, and such an operation waits until a running run has finished. The
+comparison of ``control.SyncControl`` runs its network and binding work the same way.
 """
 
 import asyncio
@@ -17,6 +17,14 @@ from ..runtime import Runtime
 from ..sqlite import SqliteStore
 from .engine import RunResult, SyncEngine, bind_first
 from .transport import HttpsTransport, Transport
+
+
+class SyncBusy(Exception):
+    """Sync work cannot start now; ``code`` is ``running`` (other sync work) or ``storage-busy``."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 class SyncRunner:
@@ -37,21 +45,28 @@ class SyncRunner:
         self.transport = transport or (lambda origin: HttpsTransport(origin, credentials, ca_file))
         self._lock = threading.Lock()
 
-    def _engine(self, origin: str, **options) -> SyncEngine:
+    def engine(self, origin: str, **options) -> SyncEngine:
+        """An engine for ``origin`` with the device ID of the current credential."""
         credential = self.credentials.current()
         return SyncEngine(
             self.store, self.originals, self.transport(origin), None if credential is None else credential.device_id,
             **options,
         )
 
-    async def _start(self, work: Callable[[], RunResult]) -> RunResult:
+    async def call[T](self, work: Callable[[], T]) -> T:
+        """Run ``work`` in a worker thread as the only sync work of this root, tracked by the runtime barrier.
+
+        Raises:
+            SyncBusy: Other sync work runs, an exclusive storage operation runs, storage became
+                unavailable or shutdown has begun.
+        """
         runtime = self.runtime
         if runtime.paused or runtime.unavailable or runtime.closing:
-            return RunResult("unavailable", "storage-busy")
+            raise SyncBusy("storage-busy")
         if not self._lock.acquire(blocking=False):
-            return RunResult("unavailable", "running")
+            raise SyncBusy("running")
 
-        def guarded() -> RunResult:
+        def guarded() -> T:
             try:
                 return work()
             finally:
@@ -64,6 +79,12 @@ class SyncRunner:
             raise
         return await asyncio.shield(future)
 
+    async def _start(self, work: Callable[[], RunResult]) -> RunResult:
+        try:
+            return await self.call(work)
+        except SyncBusy as busy:
+            return RunResult("unavailable", busy.code)
+
     async def run(self, **options) -> RunResult:
         """Run once against the bound server; ``unbound`` without a binding."""
 
@@ -72,7 +93,7 @@ class SyncRunner:
                 origin = tx.connection.exec_driver_sql("SELECT origin FROM sync_binding").scalar()
             if origin is None:
                 return RunResult("unbound", "unbound")
-            return self._engine(origin, **options).run()
+            return self.engine(origin, **options).run()
 
         return await self._start(work)
 
@@ -89,6 +110,6 @@ class SyncRunner:
             credential = self.credentials.current()
             if credential is None:
                 raise CredentialError("No device credential is stored.")
-            return bind_first(self._engine(credential.origin, **options), credential.origin)
+            return bind_first(self.engine(credential.origin, **options), credential.origin)
 
         return await self._start(work)
