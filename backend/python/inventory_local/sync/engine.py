@@ -14,7 +14,8 @@ Local work continues in every case.
 """
 
 import logging
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ from . import state
 from .apply import apply_documents, case_attachments, reconcile, unsupported
 from .client import FileRefused, SyncClient, Unauthorized
 from .originals import OriginalMissing
-from .projection import PROJECTION_PROBLEMS, project_reported
+from .projection import PROJECTION_PROBLEMS, TABLES, Unpublishable, project, project_reported
 from .transport import Transport, TransportError
 
 # Capabilities this version supports beyond contract 1.
@@ -362,31 +363,76 @@ class SyncEngine:
         if missing:
             logger.info("Sync content needs capabilities", extra={"missing": missing, "position": position})
             self._lock("unsupported-requires", missing)
-        needed = self._read(lambda c: self._needed_originals(c, documents))
+        with self.provided(documents):
+            self.commit(documents, cursor, position)
+
+    @contextmanager
+    def provided(self, documents: list[Document], kept: Collection[str] | None = None) -> Iterator[None]:
+        """Verify, copy or download the originals an apply of ``documents`` needs and keep them from cleanup.
+
+        Args:
+            kept: IDs of objects whose local version the apply keeps; by default the marked ones.
+        """
+        needed = self.needed_originals(documents, kept)
         with self.originals.retain(needed):
-            for attachment_id, (sha256, byte_size) in needed.items():
-                source = None
-                if not files.verified(self.directory, attachment_id, sha256, byte_size):
-                    source = self._read(lambda c: files.local_source(c, self.directory, sha256, byte_size))
-                outcome = files.provide(self.client, self.directory, attachment_id, sha256, byte_size, source, self.fault)
-                self.result.downloaded += outcome == "downloaded"
+            self.provide(needed)
+            yield
+
+    def needed_originals(self, documents: list[Document], kept: Collection[str] | None = None) -> dict[str, tuple[str, int]]:
+        """``{attachment ID: (sha256, byte size)}`` an apply of ``documents`` needs (see ``provided``)."""
+        return self._read(lambda c: self._needed_originals(c, documents, kept))
+
+    def provide(self, needed: dict[str, tuple[str, int]]) -> None:
+        """Make every needed original present: kept, copied from a local original or downloaded.
+
+        Raises:
+            TransportError, FileRefused, Unauthorized, OriginalMissing: A download failed.
+        """
+        for attachment_id, (sha256, byte_size) in needed.items():
+            source = None
+            if not files.verified(self.directory, attachment_id, sha256, byte_size):
+                source = self._read(lambda c: files.local_source(c, self.directory, sha256, byte_size))
+            outcome = files.provide(self.client, self.directory, attachment_id, sha256, byte_size, source, self.fault)
+            self.result.downloaded += outcome == "downloaded"
+
+    def commit(
+        self, documents: list[Document], cursor: str, position: int, *, account_data: dict | None = None,
+        prepare: Callable[[Connection], None] | None = None, finish: Callable[[Connection], None] | None = None,
+    ) -> None:
+        """Apply ``documents`` and move to ``position`` in one local transaction; the originals are provided.
+
+        Args:
+            account_data: Recorded with stored cases; by default the binding's.
+            prepare: Runs first in the same transaction (a new binding).
+            finish: Runs after the apply in the same transaction.
+        """
+        if account_data is None:
             current = self.binding()
             account_data = {"id": current.account_data_id, "generation": current.generation}
 
-            def apply(connection: Connection) -> None:
-                applied = apply_documents(connection, documents, self.supported, account_data)
-                self.fault("apply")
-                state.set_position(connection, cursor, position)
-                self.result.applied += applied.written
-                self.result.cases += applied.cases
+        def apply(connection: Connection) -> None:
+            if prepare is not None:
+                prepare(connection)
+            applied = apply_documents(connection, documents, self.supported, account_data)
+            if finish is not None:
+                finish(connection)
+            self.fault("apply")
+            state.set_position(connection, cursor, position)
+            self.result.applied += applied.written
+            self.result.cases += applied.cases
 
-            self._write(apply)
+        self._write(apply)
 
-    def _needed_originals(self, connection: Connection, documents: list[Document]) -> dict[str, tuple[str, int]]:
+    def _needed_originals(
+        self, connection: Connection, documents: list[Document], kept: Collection[str] | None = None,
+    ) -> dict[str, tuple[str, int]]:
         """Originals the apply needs: live attachments it writes and the attachments open cases hold."""
         needed: dict[str, tuple[str, int]] = {}
+        def keeps(object_id: str) -> bool:
+            return state.mark(connection, "attachment", object_id) is not None if kept is None else object_id in kept
+
         for doc in documents:
-            if _live_attachment(doc) and state.mark(connection, "attachment", doc["id"]) is None:
+            if _live_attachment(doc) and not keeps(doc["id"]):
                 needed[doc["id"]] = (doc["sha256"], doc["byte_size"])
             elif doc.get("kind") not in state.KINDS and doc.get("status") == "open":
                 for attachment_id, held in case_attachments(doc).items():
@@ -581,6 +627,32 @@ class FirstBindingRefused(Exception):
         self.code = code
 
 
+def read_server(engine: SyncEngine) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """Handshake without account data, then read a complete snapshot of the server's account data.
+
+    Returns:
+        The hello answer, the assembled snapshot (``objects`` by ID, cases included, and ``cursor``)
+        and the snapshot's position.
+
+    Raises:
+        FirstBindingRefused: The server's refusal code of the handshake or snapshot.
+        TransportError, Unauthorized: The server could not be asked.
+    """
+    answer = engine.client.hello(list(engine.supported), None)
+    if answer["status"] != "ok":
+        raise FirstBindingRefused(answer.get("error", "invalid-answer"))
+    engine.client.max_message_bytes = answer["limits"]["max_message_bytes"]
+    pages = [engine.client.snapshot()]
+    while pages[-1]["status"] == "ok" and pages[-1].get("last") is not True:
+        pages.append(engine.client.snapshot(pages[0]["snapshot"], len(pages) + 1))
+    if pages[-1]["status"] != "ok":
+        raise FirstBindingRefused(pages[-1].get("error", "invalid-answer"))
+    assembled = assemble_snapshot(pages)
+    if assembled["status"] != "complete":
+        raise FirstBindingRefused(assembled.get("error", "snapshot-incomplete"))
+    return answer, assembled, pages[-1]["position"]
+
+
 def bind_first(engine: SyncEngine, origin: str) -> RunResult:
     """Bind the Local data to the server's account data when one side is empty, then run once.
 
@@ -597,18 +669,7 @@ def bind_first(engine: SyncEngine, origin: str) -> RunResult:
         raise FirstBindingRefused("already-bound")
     if engine.device_id is None:
         raise FirstBindingRefused("device-mismatch")
-    answer = engine.client.hello(list(engine.supported), None)
-    if answer["status"] != "ok":
-        raise FirstBindingRefused(answer.get("error", "invalid-answer"))
-    engine.client.max_message_bytes = answer["limits"]["max_message_bytes"]
-    pages = [engine.client.snapshot()]
-    while pages[-1]["status"] == "ok" and pages[-1].get("last") is not True:
-        pages.append(engine.client.snapshot(pages[0]["snapshot"], len(pages) + 1))
-    if pages[-1]["status"] != "ok":
-        raise FirstBindingRefused(pages[-1].get("error", "invalid-answer"))
-    assembled = assemble_snapshot(pages)
-    if assembled["status"] != "complete":
-        raise FirstBindingRefused(assembled.get("error", "snapshot-incomplete"))
+    answer, assembled, position = read_server(engine)
     server_data = bool(assembled["objects"])
     if server_data and engine._read(local_content):
         raise FirstBindingRefused("data-on-both-sides")
@@ -618,16 +679,119 @@ def bind_first(engine: SyncEngine, origin: str) -> RunResult:
             connection, origin, answer["account_data"], engine.device_id, answer["device"]["last_sequence"], timestamp(),
         )
         if not server_data:
-            state.set_position(connection, assembled["cursor"], pages[-1]["position"])
+            state.set_position(connection, assembled["cursor"], position)
             connection.exec_driver_sql("UPDATE sync_clock SET value = value + 1")
             for statement in MARK_ALL:
                 connection.exec_driver_sql(statement)
 
     engine._write(bind)
-    logger.info("Sync binding created", extra={"server_data": server_data, "position": pages[-1]["position"]})
+    logger.info("Sync binding created", extra={"server_data": server_data, "position": position})
     if server_data:
         try:
-            engine._apply(list(assembled["objects"].values()), assembled["cursor"], pages[-1]["position"])
+            engine._apply(list(assembled["objects"].values()), assembled["cursor"], position)
         except Stop as stop:
             return RunResult(stop.outcome, stop.code)
     return engine.run()
+
+
+def _settle_equal(connection: Connection, supported: Collection[str]) -> None:
+    """Drop the marks of objects whose local document equals their new base: nothing is sent for them."""
+    for mark in state.marks(connection):
+        base = state.base_document(connection, mark.kind, mark.object_id)
+        if base is None or base.get("deleted") is True:
+            continue
+        try:
+            local = project(connection, mark.kind, mark.object_id, base, supported)
+        except Unpublishable:
+            continue
+        if local is not None and canonical_text(local) == canonical_text(base):
+            connection.exec_driver_sql(
+                "DELETE FROM sync_marks WHERE kind = ? AND object_id = ?", (mark.kind, mark.object_id),
+            )
+
+
+def bind_merged(
+    engine: SyncEngine, origin: str, account_data: dict, last_sequence: int, documents: list[Document], cursor: str,
+    position: int,
+) -> None:
+    """Bind anew at a snapshot and merge it with the Local data as a union (spec section 9 on the server).
+
+    In one local transaction: fresh sync state at the snapshot's position (earlier marks, base and
+    operations retired; stored cases kept), every active local object marked, then the snapshot
+    applied. A marked object keeps its local version with an absent edit base, so the server opens a
+    ``creation`` case where it holds it differently; an object equal on both sides gets its base and no
+    mark; server-only objects are written, also over a local deletion. The next run sends the marks.
+    With one side empty this is the first binding of ``bind_first``.
+
+    Raises:
+        FirstBindingRefused: ``unsupported-requires`` when the snapshot needs capabilities this version lacks.
+        TransportError, FileRefused, Unauthorized, OriginalMissing: An original could not be provided; nothing changed.
+    """
+    if unsupported(documents, engine.supported):
+        raise FirstBindingRefused("unsupported-requires")
+
+    def bind(connection: Connection) -> None:
+        state.create_binding(connection, origin, account_data, engine.device_id, last_sequence, timestamp())
+        connection.exec_driver_sql("UPDATE sync_clock SET value = value + 1")
+        for statement in MARK_ALL:
+            connection.exec_driver_sql(statement)
+
+    # Every active local object is marked by the bind and keeps its local version.
+    kept = {object_id for _kind, object_id in engine._read(live_objects)}
+    with engine.provided(documents, kept):
+        engine.commit(
+            documents, cursor, position, account_data=account_data, prepare=bind,
+            finish=lambda connection: _settle_equal(connection, engine.supported),
+        )
+    logger.info("Sync binding created by merge", extra={"position": position, "objects": len(documents)})
+
+
+def live_objects(connection: Connection) -> list[tuple[str, str]]:
+    """``(kind, id)`` of every active synchronized object of the Local data."""
+    found = []
+    for kind, table in TABLES.items():
+        condition = " AND item_id IS NOT NULL" if kind == "attachment" else ""
+        found += [(kind, row[0]) for row in connection.exec_driver_sql(f"SELECT id FROM {table} WHERE deleted_at IS NULL{condition}")]
+    return found
+
+
+def bind_replacing(
+    engine: SyncEngine, origin: str, account_data: dict, last_sequence: int, documents: list[Document], cursor: str,
+    position: int, check: Callable[[Connection], None] | None = None,
+) -> None:
+    """Replace the Local data by a snapshot and bind at its position, in one local transaction.
+
+    The caller runs this as an exclusive storage operation after a Local backup, with the originals
+    provided (``engine.provided(documents, kept=())``). Every active local object the
+    snapshot lacks as a live object is removed as a tombstone apply would; every snapshot document is
+    written and its open cases stored; fresh sync state replaces the binding (marks, base and
+    operations retired, stored cases kept). Capture marks nothing.
+
+    Args:
+        check: Runs first in the transaction; what it raises leaves everything unchanged.
+
+    Raises:
+        FirstBindingRefused: ``unsupported-requires`` when the snapshot needs capabilities this version lacks.
+    """
+    if unsupported(documents, engine.supported):
+        raise FirstBindingRefused("unsupported-requires")
+    # Objects the snapshot holds as tombstones are removed by their own document.
+    known = {doc["id"] for doc in documents if doc.get("kind") in state.KINDS}
+    removed: list[Document] = []
+
+    def bind(connection: Connection) -> None:
+        if check is not None:
+            check(connection)
+        state.create_binding(connection, origin, account_data, engine.device_id, last_sequence, timestamp())
+        removed.extend(
+            {"kind": kind, "id": object_id, "deleted": True}
+            for kind, object_id in live_objects(connection) if object_id not in known
+        )
+        applied = apply_documents(connection, removed, engine.supported, account_data)
+        engine.result.applied += applied.written
+        # The server never confirmed these objects: they get no base.
+        for doc in removed:
+            connection.exec_driver_sql("DELETE FROM sync_base WHERE kind = ? AND object_id = ?", (doc["kind"], doc["id"]))
+
+    engine.commit(documents, cursor, position, account_data=account_data, prepare=bind)
+    logger.info("Local data replaced by the server's", extra={"position": position, "removed": len(removed)})

@@ -285,6 +285,25 @@ class SyncClientTests:
         self.assertEqual(self.a.cases(), [])
         self.assertEqual(len(rows), 4)
 
+    def test_remote_changes_of_several_rows_of_one_container_apply_in_one_transaction(self) -> None:
+        inventory, text_field, _files = self.bind_both()
+        items = [
+            self.a.call("POST", f"/inventories/{inventory}/items", {"values": [{"field_id": text_field, "value": str(n)}]}, 201)["id"]
+            for n in range(3)
+        ]
+        self.a.run()
+        self.b.run()
+        # Rows not at position 0 are rewritten by the apply; the upsert must not trip the order trigger.
+        for item in items:
+            self.b.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1, "values": [
+                {"field_id": text_field, "value": f"changed {item}"},
+            ]})
+        self.b.run()
+        self.assertEqual(self.a.run().outcome, "synchronized")
+        self.assert_converged()
+        positions = self.a.sql("SELECT id, position FROM inventory_items WHERE deleted_at IS NULL ORDER BY position")
+        self.assertEqual([row[0] for row in positions], list(reversed(items)))
+
     def test_parent_deletion_with_an_offline_child_edit_is_a_deletion_case(self) -> None:
         inventory, text_field, _files = self.bind_both()
         item = self.a.call("POST", f"/inventories/{inventory}/items", {"values": [{"field_id": text_field, "value": "x"}]}, 201)["id"]

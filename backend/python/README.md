@@ -540,9 +540,9 @@ keychain can no longer decrypt is reported without its content; pair the device 
 ## Local sync client
 
 The Local backend synchronizes its data with one Sync server account (contract 1,
-`contracts/sync/spec.md`); the sync runs only inside the Local backend process. This version has no
-route, timer or UI for it: `app.state.sync` (`inventory_local.sync.runner.SyncRunner`) starts a run
-or a first binding internally. Without a binding every Local function behaves as before.
+`contracts/sync/spec.md`); the sync runs only inside the Local backend process. A binding is made
+through the comparison routes below; `app.state.sync` (`inventory_local.sync.runner.SyncRunner`)
+starts runs internally (no timer yet). Without a binding every Local function behaves as before.
 
 **Sync state** (Local revisions `0002`–`0004`): `sync_binding` (origin, account data ID and
 generation, device ID, state `active`/`paused`/`locked` with reason and missing capabilities,
@@ -611,11 +611,47 @@ server refused without consuming it (`cursor-expired`) is rebuilt with the same 
   plus `--server-ca-file`), with the stored device credential, without following redirects and
   with an answer size limit. Tests drive the real server app in-process.
 
-**First binding** (`bind_first`) is possible when one side is empty: local data and empty server
-account data → bind at the snapshot's position and propose every active local object; empty local
-data → bind and apply the snapshot. Data on both sides is refused (`data-on-both-sides`). A new
-binding starts from fresh sync state and continues after the server's `device.last_sequence`. A
-backup restore removes the binding (see "Backups and restore").
+**Comparison and binding.** A binding is made, and a binding paused by `generation-changed`,
+`foreign-account-data`, `unknown-generation`, `unknown-device` or `device-mismatch` is rejoined,
+only through a comparison (`inventory_local/sync/control.py`, `comparison.py`):
+
+| Route                                               | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /api/sync/status`                              | Credential (as `GET /api/device-credential`), suggested device name (the host name), binding (origin, account data, device, state, reason, missing capabilities, position, whether a rejoin is needed), pending changes and operations, open cases of the binding, earlier conflicts (stored cases of another account data or generation), integrity reports, the kept preview and the last confirmation job                                                                                                                                                                                |
+| `POST /api/sync/comparison`                         | Hello without account data and a complete snapshot, compared object by object with the local projection: counts per kind of `equal`, `local_only`, `server_only`, `deleted_here` (live on the server, deleted locally), `deleted_on_server` and `different`; originals to upload (local live attachments the server lacks; take local and merge) and to download (server live attachments without a local copy; take server, merge and connect) with bytes; pending changes and operations, open server cases, earlier conflicts, unpublishable objects and capabilities the snapshot needs |
+| `POST /api/sync/comparison/{id}/confirm` `{choice}` | Starts the confirmation as a background job (`202` with the job); its phase and result appear in the status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+
+The preview is kept for 30 minutes and used up by a confirmation; a new comparison replaces it.
+With one side empty (no object or case on the server, or no active local object) the only choice is
+`connect`; with data on both sides `take-local`, `take-server` and `merge` (`take-local` is not
+available yet). Comparisons and jobs never run beside a sync run or an exclusive storage
+operation, and one job at a time.
+
+- **Connect and merge** bind anew at the snapshot's position in one transaction: fresh sync state
+  (earlier marks, base and operations retired with their protected originals; stored cases kept),
+  every active local object marked, then the snapshot applied. Objects equal on both sides get their
+  base and lose their mark; differing ones keep the local version with an absent edit base, so the
+  server opens a `creation` case (or a `deletion` case against its tombstone); server-only objects
+  and server-live objects deleted locally are written. Then a run sends the marks. Merge needs no
+  re-check and no backup.
+- **Take server** re-checks the server (account data and head unchanged since the preview) and the
+  local change clock, downloads the originals of the snapshot's live attachments, then runs as an
+  exclusive storage operation: a Local `pre-restore` backup (a failure changes nothing), then one
+  transaction re-checks the change clock, removes every active local object the snapshot lacks (as
+  a remote tombstone does), writes every snapshot document, stores the server's cases and binds at
+  the snapshot's position. Afterwards the data generation changes (stale writes get
+  `409 application_data_changed`), prepared imports and exports are reset, and a run catches up.
+  A changed side fails the job with `sync_preview_outdated`; compare again.
+- **Errors** (`detail.code`): `sync_not_paired`, `sync_already_bound`, `sync_busy` (a sync run or
+  storage operation; `reason` `running` or `storage-busy`), `sync_job_running`,
+  `sync_preview_not_found` (expired, used or replaced), `invalid_sync_choice`,
+  `sync_unauthorized`, `sync_server_refused` (`reason` is the server's code),
+  `server_unreachable`, `server_certificate_untrusted`; a job also ends with
+  `sync_preview_outdated`, `sync_backup_failed`, `sync_original_unavailable` or `sync_failed`.
+
+`bind_first` (one side empty, used internally) remains; a new binding starts from fresh sync state
+and continues after the server's `device.last_sequence`. A backup restore removes the binding (see
+"Backups and restore").
 
 At most one run per data root runs at a time; a run does not start during an exclusive storage
 operation, and such an operation waits for a running run. Each run logs one line with its outcome
