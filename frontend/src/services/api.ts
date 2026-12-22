@@ -44,11 +44,14 @@ export class ApiError extends Error {
  *
  * @param path - API path relative to the configured backend URL.
  * @param options - Fetch request options.
+ * @param expectDataChange - The caller started an action that replaces the application data and
+ *   handles the resulting `application_data_changed` itself, so the global reload prompt stays closed.
  * @returns Parsed API response data.
  */
 export async function request<T>(
   path: string,
   options: RequestInit = {},
+  expectDataChange = false,
 ): Promise<T> {
   const response = await fetch(`${apiBaseUrl}${path}`, {
     ...options,
@@ -64,7 +67,7 @@ export async function request<T>(
   const generation = response.headers?.get("X-Inventory-Generation");
   if (generation) {
     if (dataGeneration && generation !== dataGeneration) {
-      if (typeof window !== "undefined")
+      if (!expectDataChange && typeof window !== "undefined")
         window.dispatchEvent(new Event(dataChangedEvent));
       throw new ApiError(
         409,

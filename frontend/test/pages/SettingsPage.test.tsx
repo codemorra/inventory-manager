@@ -21,6 +21,7 @@ import * as schedules from "../../src/services/automaticBackups";
 import * as backups from "../../src/services/backups";
 import * as updates from "../../src/services/applicationUpdates";
 import * as templates from "../../src/services/inventoryTemplates";
+import * as sync from "../../src/services/sync";
 import { automaticSchedule } from "../helpers/automaticBackups";
 import { deferred } from "../helpers/inventoryArchives";
 import type { CreatedBackup } from "../../src/types/backup";
@@ -38,6 +39,9 @@ vi.mock("../../src/services/automaticBackups", () => ({
 }));
 vi.mock("../../src/services/applicationUpdates", () => ({
   checkForUpdates: vi.fn(),
+}));
+vi.mock("../../src/services/sync", () => ({
+  readSyncStatus: vi.fn(),
 }));
 vi.mock("../../src/services/inventoryTemplates", async (original) => ({
   ...(await original<object>()),
@@ -123,18 +127,20 @@ function show() {
   return router;
 }
 
-test("offers five keyboard-accessible sections and loads management data only when opened", async () => {
+test("offers six keyboard-accessible sections and loads management data only when opened", async () => {
   const user = userEvent.setup();
   show();
   expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
     "General",
     "Storage locations",
     "Backups",
+    "Synchronization",
     "Templates",
     "About",
   ]);
   expect(storage.getStorageLocations).not.toHaveBeenCalled();
   expect(backups.listBackups).not.toHaveBeenCalled();
+  expect(sync.readSyncStatus).not.toHaveBeenCalled();
   const general = screen.getByRole("tab", { name: "General" });
   general.focus();
   await user.keyboard("{ArrowRight}");

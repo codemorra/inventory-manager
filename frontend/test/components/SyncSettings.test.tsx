@@ -1,0 +1,279 @@
+import { act, cleanup, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, test, vi } from "vitest";
+import { SyncComparisonDialog } from "../../src/components/SyncComparisonDialog";
+import { SyncSettings } from "../../src/components/SyncSettings";
+import { ApiError } from "../../src/services/api";
+import * as sync from "../../src/services/sync";
+import { deferred } from "../helpers/inventoryArchives";
+import { syncJob, syncPreview, syncStatus } from "../helpers/sync";
+
+vi.mock("../../src/services/sync", () => ({
+  readSyncStatus: vi.fn(),
+  pairDevice: vi.fn(),
+  compareSyncData: vi.fn(),
+  confirmSyncComparison: vi.fn(),
+  disconnectSync: vi.fn(),
+}));
+afterEach(() => {
+  cleanup();
+  vi.resetAllMocks();
+});
+
+const unpaired = syncStatus({
+  credential: {
+    storage: "memory",
+    persistent: false,
+    protected: false,
+    credential: null,
+  },
+});
+
+test("pairs with the suggested device name and explains a refused code", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(unpaired);
+  vi.mocked(sync.pairDevice).mockRejectedValueOnce(
+    new ApiError(409, "invalid", "pairing_code_invalid"),
+  );
+  const user = userEvent.setup();
+  render(<SyncSettings />);
+  const form = await screen.findByRole("region", {
+    name: "Pair with a server",
+  });
+  expect(within(form).getByLabelText("Device name")).toHaveValue("laptop");
+  await user.clear(within(form).getByLabelText(/Server address/));
+  await user.type(
+    within(form).getByLabelText(/Server address/),
+    " https://sync.example ",
+  );
+  await user.type(within(form).getByLabelText("Pairing code"), "ABCD-EFGH");
+  await user.click(within(form).getByRole("button", { name: "Pair" }));
+  expect(sync.pairDevice).toHaveBeenCalledWith(
+    "https://sync.example",
+    "ABCD-EFGH",
+    "laptop",
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "The pairing code is not valid, already used or expired.",
+  );
+  vi.mocked(sync.pairDevice).mockResolvedValueOnce();
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({
+      credential: { ...syncStatus().credential, protected: false },
+    }),
+  );
+  await user.click(within(form).getByRole("button", { name: "Pair" }));
+  expect(
+    await screen.findByText("Paired. Compare the data to connect."),
+  ).toBeVisible();
+  expect(
+    screen.getByText(/No system keychain protects the credential/),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Compare data" })).toBeVisible();
+});
+
+test("warns about a credential kept in memory only", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({
+      credential: {
+        ...syncStatus().credential,
+        storage: "memory",
+        persistent: false,
+        protected: false,
+      },
+    }),
+  );
+  render(<SyncSettings />);
+  expect(await screen.findByText(/kept in memory only/)).toBeVisible();
+  expect(screen.queryByText(/No system keychain/)).not.toBeInTheDocument();
+});
+
+test("shows the connection, explains a rejoin and disconnects after showing what is unsent", async () => {
+  const binding = {
+    origin: "https://sync.example",
+    account_data: { id: "data-1", generation: 1 },
+    device_id: "device-1",
+    state: "paused" as const,
+    reason: "generation-changed",
+    missing: null,
+    position: 4,
+    rejoin: true,
+  };
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({
+      binding,
+      pending_changes: 3,
+      pending_operations: 1,
+      open_cases: 2,
+    }),
+  );
+  vi.mocked(sync.disconnectSync).mockResolvedValue(unpaired);
+  const user = userEvent.setup();
+  render(<SyncSettings />);
+  expect(await screen.findByText("Paused")).toBeVisible();
+  expect(
+    screen.getByText(/The server's data was replaced or restored/),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Compare data" })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Disconnect" }));
+  const dialog = screen.getByRole("dialog", {
+    name: "Disconnect from the server?",
+  });
+  expect(
+    within(dialog).getByText("Unsent changes").nextSibling,
+  ).toHaveTextContent("3");
+  expect(
+    within(dialog).getByText("Unanswered sends").nextSibling,
+  ).toHaveTextContent("1");
+  expect(
+    within(dialog).getByText("Open conflicts").nextSibling,
+  ).toHaveTextContent("2");
+  expect(
+    within(dialog).getByText(/The data of this device stays/),
+  ).toBeVisible();
+  await user.click(within(dialog).getByRole("button", { name: "Disconnect" }));
+  expect(sync.disconnectSync).toHaveBeenCalledOnce();
+  expect(
+    await screen.findByText("Disconnected. The data of this device stays."),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("region", { name: "Pair with a server" }),
+  ).toBeVisible();
+});
+
+test("a replacing choice needs an explicit confirmation and a finished take server asks for a reload", async () => {
+  vi.mocked(sync.compareSyncData).mockResolvedValue(
+    syncPreview(
+      { equal: 2, local_only: 1, server_only: 2, different: 1 },
+      {
+        local: {
+          empty: false,
+          pending_changes: 4,
+          pending_operations: 0,
+          earlier_conflicts: 0,
+          unpublishable: [],
+        },
+      },
+    ),
+  );
+  const status = deferred<never>();
+  vi.mocked(sync.confirmSyncComparison).mockResolvedValue(
+    syncJob({ choice: "take-server", phase: "backing-up" }),
+  );
+  vi.mocked(sync.readSyncStatus).mockReturnValue(status.promise);
+  const user = userEvent.setup();
+  render(<SyncComparisonDialog onClose={() => {}} pollInterval={0} />);
+  const table = await screen.findByRole("table");
+  const items = within(table).getByRole("row", { name: /Items/ });
+  expect(
+    within(items)
+      .getAllByRole("cell")
+      .map((cell) => cell.textContent),
+  ).toEqual(["2", "1", "2", "0", "0", "1"]);
+  const confirm = screen.getByRole("button", { name: "Confirm" });
+  expect(confirm).toBeDisabled();
+  await user.click(
+    screen.getByRole("radio", { name: /Keep the server's data/ }),
+  );
+  expect(
+    screen.getByText(
+      /Objects replaced or removed here: 2; unsent changes discarded: 4\./,
+    ),
+  ).toBeVisible();
+  expect(confirm).toBeDisabled();
+  await user.click(
+    screen.getByRole("checkbox", {
+      name: /A backup of this device is created first/,
+    }),
+  );
+  await user.click(confirm);
+  expect(sync.confirmSyncComparison).toHaveBeenCalledWith(
+    "preview-1",
+    "take-server",
+  );
+  expect(
+    await screen.findByText("Creating the backup of this device…"),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Close dialog" })).toBeDisabled();
+  // The status read after the replacement reports the new data generation.
+  expect(sync.readSyncStatus).toHaveBeenCalledWith(undefined, true);
+  await act(async () =>
+    status.reject(new ApiError(409, "changed", "application_data_changed")),
+  );
+  expect(
+    await screen.findByText(/Reload the application to continue/),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Reload application" }),
+  ).toBeVisible();
+});
+
+test("an outdated comparison is reported and compared again", async () => {
+  vi.mocked(sync.compareSyncData).mockResolvedValue(
+    syncPreview({ different: 1 }),
+  );
+  vi.mocked(sync.confirmSyncComparison).mockResolvedValue(
+    syncJob({ phase: "binding" }),
+  );
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({
+      job: syncJob({
+        state: "failed",
+        error: { code: "sync_preview_outdated", message: "changed" },
+      }),
+    }),
+  );
+  const user = userEvent.setup();
+  render(<SyncComparisonDialog onClose={() => {}} pollInterval={0} />);
+  await user.click(await screen.findByRole("radio", { name: /Merge both/ }));
+  expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Confirm" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "The data changed since the comparison. Compare again.",
+  );
+  expect(
+    screen.queryByRole("button", { name: "Confirm" }),
+  ).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Compare again" }));
+  expect(sync.compareSyncData).toHaveBeenCalledTimes(2);
+});
+
+test("with one empty side the only choice is to connect", async () => {
+  vi.mocked(sync.compareSyncData).mockResolvedValue(
+    syncPreview(
+      { local_only: 3 },
+      {
+        mode: "connect",
+        choices: ["connect"],
+        server: {
+          account_data: { id: "data-1", generation: 1 },
+          empty: true,
+          open_cases: 0,
+          requires: [],
+        },
+        transfers: {
+          upload: { files: 2, bytes: 2048 },
+          download: { files: 0, bytes: 0 },
+        },
+      },
+    ),
+  );
+  vi.mocked(sync.confirmSyncComparison).mockResolvedValue(
+    syncJob({ choice: "connect", state: "succeeded" }),
+  );
+  const user = userEvent.setup();
+  render(<SyncComparisonDialog onClose={() => {}} pollInterval={0} />);
+  expect(
+    await screen.findByText(
+      /The server holds no data yet\. The data of this device is sent \(files: 2, 2 KiB\)/,
+    ),
+  ).toBeVisible();
+  expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Connect" }));
+  expect(sync.confirmSyncComparison).toHaveBeenCalledWith(
+    "preview-1",
+    "connect",
+  );
+  expect(
+    await screen.findByText("Done. This device is connected."),
+  ).toBeVisible();
+});
