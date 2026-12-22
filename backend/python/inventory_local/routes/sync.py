@@ -1,10 +1,10 @@
-"""Sync control routes of the Local backend: status, comparison and its confirmation.
+"""Sync control routes of the Local backend: status, comparison and its confirmation, disconnect, conflicts.
 
 Writes are protected like every Local write (own origin and ``X-Inventory-Local``, or the API token).
 No answer contains the credential secret.
 """
 
-from fastapi import Request
+from fastapi import Request, Response
 
 from ..contract import ApiResponse, ApiRouter, error_response, read_json
 from ..sync.control import SyncControl, SyncRefused
@@ -39,5 +39,24 @@ def sync_routes(control: SyncControl) -> ApiRouter:
         except SyncRefused as error:
             return _refused(error)
         return ApiResponse(job.public(), status_code=202, headers=NO_STORE)
+
+    @router.post("/sync/disconnect")
+    async def disconnect() -> ApiResponse:
+        try:
+            return ApiResponse(await control.disconnect(), headers=NO_STORE)
+        except SyncRefused as error:
+            return _refused(error)
+
+    @router.get("/sync/cases")
+    async def cases() -> ApiResponse:
+        return ApiResponse(await control.cases(), headers=NO_STORE)
+
+    @router.delete("/sync/cases/{case_id}")
+    async def dismiss(case_id: str) -> Response:
+        try:
+            await control.dismiss(case_id)
+        except SyncRefused as error:
+            return _refused(error)
+        return Response(status_code=204)
 
     return router

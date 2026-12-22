@@ -1566,15 +1566,15 @@
     },
     {
       "code": "foreign-account-data",
-      "action": "rebind"
+      "action": "rejoin"
     },
     {
       "code": "generation-changed",
-      "action": "snapshot"
+      "action": "rejoin"
     },
     {
       "code": "unknown-generation",
-      "action": "rebind"
+      "action": "rejoin"
     },
     {
       "code": "invalid-cursor",
@@ -1598,7 +1598,7 @@
     },
     {
       "code": "unknown-device",
-      "action": "rebind"
+      "action": "rejoin"
     },
     {
       "code": "sequence-gap",

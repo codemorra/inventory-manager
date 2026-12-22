@@ -25,7 +25,8 @@ answers `{"status":"ok"}` like the TypeScript backend.
 installed as `inventory_local/drizzle`) stay byte-exact, as does their ledger
 `__drizzle_migrations`. On top of their head, Local has its own Alembic chain in
 `inventory_local/migrations` (revision `0001` = Drizzle head, `0002` sync client
-tables, `0003` order keys and change capture, `0004` base without server revision) with its own `alembic_version`; its revisions are fixed SQL text, so the
+tables, `0003` order keys and change capture, `0004` base without server revision, `0005` a started
+replacement of the server's data) with its own `alembic_version`; its revisions are fixed SQL text, so the
 stored schema never depends on the installed Alembic or SQLAlchemy version.
 At every start the database must equal an in-memory build of a state this
 version knows: empty, a Drizzle prefix, the Drizzle head or a known Local
@@ -486,7 +487,7 @@ that server identity, the devices come from it (revocations and new devices kept
 archive dropped, devices of accounts not in the archive dropped with their accounts). Otherwise every
 non-revoked device of the archive is restored **suspended**: it gets `401` until `device resume` or a
 new pairing. In that case the generations the devices hold are unknown, so every restored account also gets a
-new account data ID: a resumed device gets `foreign-account-data` and rebinds without old operations. An account restore replaces only that
+new account data ID: a resumed device gets `foreign-account-data`, pauses and rejoins through a comparison, without old operations. An account restore replaces only that
 account's account data, objects, inventory domain rows and `attachment`/`case` references; it keeps
 the account, its profile, devices and pairing codes, reuses a published instance of the same content,
 and leaves every other account untouched.
@@ -544,7 +545,7 @@ The Local backend synchronizes its data with one Sync server account (contract 1
 through the comparison routes below; `app.state.sync` (`inventory_local.sync.runner.SyncRunner`)
 starts runs internally (no timer yet). Without a binding every Local function behaves as before.
 
-**Sync state** (Local revisions `0002`–`0004`): `sync_binding` (origin, account data ID and
+**Sync state** (Local revisions `0002`–`0005`): `sync_binding` (origin, account data ID and
 generation, device ID, state `active`/`paused`/`locked` with reason and missing capabilities,
 cursor, feed position, last used device sequence), `sync_base` (the last confirmed document of
 every object as canonical text with its content hash), `sync_marks` (unconfirmed local changes
@@ -552,8 +553,10 @@ with a change counter and edit base), `sync_operations` with `sync_operation_obj
 operations, persisted before the first send, with their answer), `sync_cases` (cases received
 from the server), `sync_protected_originals` (originals an operation or a case still needs) and
 `sync_integrity_reports` (local objects that cannot be published: `missing-hash`,
-`duplicate-cell`, `unsupported-requires`, `original-missing`, `batch-limit`). Each changes in one
-local transaction together with what it describes.
+`duplicate-cell`, `unsupported-requires`, `original-missing`, `batch-limit`) and
+`sync_replacement` (a replacement of the server's data this device started: ID, origin, device,
+replaced account data, compared head, change-clock horizon, phase). Each changes in one local
+transaction together with what it describes.
 
 **Change capture.** Triggers on the domain tables mark every changed synchronized object (group,
 inventory, field, option, template, item including its cells, bound attachment) in `sync_marks`
@@ -597,7 +600,7 @@ server refused without consuming it (`cursor-expired`) is rebuilt with the same 
   `expected` if that operation is pending, else pause; `replay-mismatch`, `sequence-compacted`,
   `invalid-message` → pause; `unsupported-contract`, `client-update-required`,
   `server-update-required` → `locked`; `generation-changed`, `foreign-account-data`,
-  `unknown-generation`, `unknown-device` and `401` → `paused`. A paused or locked binding runs no
+  `unknown-generation`, `unknown-device` and `401` → `paused` (the first four need a comparison). A paused or locked binding runs no
   more requests; local work and capture continue.
 - **Originals**: before a batch the original of every attachment it makes live is verified (size,
   SHA-256); a missing one holds back the item with its attachments and is reported. Uploads use
@@ -612,20 +615,27 @@ server refused without consuming it (`cursor-expired`) is rebuilt with the same 
   with an answer size limit. Tests drive the real server app in-process.
 
 **Comparison and binding.** A binding is made, and a binding paused by `generation-changed`,
-`foreign-account-data`, `unknown-generation`, `unknown-device` or `device-mismatch` is rejoined,
-only through a comparison (`inventory_local/sync/control.py`, `comparison.py`):
+`foreign-account-data`, `unknown-generation`, `unknown-device` or `device-mismatch` (also a
+binding whose device differs from the paired credential, after pairing with another server) is
+rejoined, only through a comparison (`inventory_local/sync/control.py`, `comparison.py`; contract
+section 11.8). Until then nothing is sent and pending changes, operations, cases and protected
+originals stay; operations of the earlier binding are never resent.
 
 | Route                                               | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /api/sync/status`                              | Credential (as `GET /api/device-credential`), suggested device name (the host name), binding (origin, account data, device, state, reason, missing capabilities, position, whether a rejoin is needed), pending changes and operations, open cases of the binding, earlier conflicts (stored cases of another account data or generation), integrity reports, the kept preview and the last confirmation job                                                                                                                                                                                |
 | `POST /api/sync/comparison`                         | Hello without account data and a complete snapshot, compared object by object with the local projection: counts per kind of `equal`, `local_only`, `server_only`, `deleted_here` (live on the server, deleted locally), `deleted_on_server` and `different`; originals to upload (local live attachments the server lacks; take local and merge) and to download (server live attachments without a local copy; take server, merge and connect) with bytes; pending changes and operations, open server cases, earlier conflicts, unpublishable objects and capabilities the snapshot needs |
 | `POST /api/sync/comparison/{id}/confirm` `{choice}` | Starts the confirmation as a background job (`202` with the job); its phase and result appear in the status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| `POST /api/sync/disconnect`                         | Removes the binding as a backup restore does (base, cursor, marks, operations and a started replacement retired; stored cases and their originals kept as earlier conflicts) and deletes the device credential; local data stays. Answers the status. The server operator revokes the device; reconnecting needs a new pairing code                                                                                                                                                                                                                                                         |
+| `GET /api/sync/cases`                               | Every stored case with its document (both sides' values); `earlier` marks cases of another account data or generation, or all without a binding                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| `DELETE /api/sync/cases/{case_id}`                  | Dismisses an earlier conflict and releases the originals it protects (`204`); a case of the current binding is `409 sync_case_current`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 
 The preview is kept for 30 minutes and used up by a confirmation; a new comparison replaces it.
 With one side empty (no object or case on the server, or no active local object) the only choice is
-`connect`; with data on both sides `take-local`, `take-server` and `merge` (`take-local` is not
-available yet). Comparisons and jobs never run beside a sync run or an exclusive storage
-operation, and one job at a time.
+`connect`; with data on both sides `take-local`, `take-server` and `merge`. Comparisons and jobs
+never run beside a sync run or an exclusive storage operation, and one job at a time. Confirming any
+choice retires the earlier binding's operations; their originals are released in the same
+transaction that creates the new binding.
 
 - **Connect and merge** bind anew at the snapshot's position in one transaction: fresh sync state
   (earlier marks, base and operations retired with their protected originals; stored cases kept),
@@ -642,12 +652,26 @@ operation, and one job at a time.
   the snapshot's position. Afterwards the data generation changes (stale writes get
   `409 application_data_changed`), prepared imports and exports are reset, and a run catches up.
   A changed side fails the job with `sync_preview_outdated`; compare again.
+- **Take local** (`replacement.py`, contract section 11.7) re-checks the server's account data and
+  the change clock, reads the live local projection with the clock (the horizon), records the
+  replacement, starts it at the compared head (a changed head is `sync_preview_outdated`), stages
+  pages within `max_batch_objects` and `max_message_bytes`, activates it with the digest and uploads
+  originals the server reports missing. The server backs up the account and activates a new
+  generation; the job asks for the state until `activated`, then binds in one transaction: the new
+  generation's snapshot becomes the base, marks up to the horizon are confirmed, later changes stay
+  marked and are proposed against the uploaded documents, and objects the server does not hold live
+  (unpublishable ones) stay local and marked. `failed`, an unknown replacement or a lost staging
+  after a restart remove the record and leave the earlier binding unchanged
+  (`sync_replacement_failed` with the reason). While the record exists no batch is sent; a lost
+  answer or a restart is resolved by the next run or comparison, which asks for the state.
 - **Errors** (`detail.code`): `sync_not_paired`, `sync_already_bound`, `sync_busy` (a sync run or
   storage operation; `reason` `running` or `storage-busy`), `sync_job_running`,
   `sync_preview_not_found` (expired, used or replaced), `invalid_sync_choice`,
   `sync_unauthorized`, `sync_server_refused` (`reason` is the server's code),
-  `server_unreachable`, `server_certificate_untrusted`; a job also ends with
-  `sync_preview_outdated`, `sync_backup_failed`, `sync_original_unavailable` or `sync_failed`.
+  `server_unreachable`, `server_certificate_untrusted`, `sync_replacement_pending` (the server is
+  still replacing its data), `sync_case_not_found`, `sync_case_current`,
+  `device_credential_not_removed`; a job also ends with `sync_preview_outdated`,
+  `sync_backup_failed`, `sync_replacement_failed`, `sync_original_unavailable` or `sync_failed`.
 
 `bind_first` (one side empty, used internally) remains; a new binding starts from fresh sync state
 and continues after the server's `device.last_sequence`. A backup restore removes the binding (see
@@ -782,8 +806,8 @@ known Local revision; anything newer is `invalid_backup_archive`) on the
 private copy as a start does, without upgrade backup, and checks it against the
 installed schema and the saved-data rules; it expires after 30 minutes. The
 restored data has no sync binding, on the same and on any other installation:
-binding, base, cursor, change marks and outgoing operations are retired;
-stored cases and the originals they protect stay. Besides every active
+binding, base, cursor, change marks, outgoing operations and a started
+replacement of the server's data are retired; stored cases and the originals they protect stay. Besides every active
 original a backup holds every original sync protects (`attachments/<id>.blob`,
 format `version 1` unchanged), and cleanup keeps those originals. Confirming verifies the copy again, creates a
 `pre-restore` backup of the current data, stages the database and originals

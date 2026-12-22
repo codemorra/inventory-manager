@@ -31,7 +31,7 @@ logger = logging.getLogger("inventory_server.sync")
 # conflicts with the request (409), or the server is busy (503). An unknown replacement means
 # comparing again (410).
 STATUS_BY_ACTION = {
-    "fix": 400, "update": 400, "rebind": 410, "snapshot": 410, "restart-snapshot": 410, "compare": 410, "retry": 503,
+    "fix": 400, "update": 400, "rejoin": 410, "snapshot": 410, "restart-snapshot": 410, "compare": 410, "retry": 503,
 }
 CONFLICT = 409
 RETRY_SECONDS = 1

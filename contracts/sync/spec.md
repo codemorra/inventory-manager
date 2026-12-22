@@ -488,9 +488,10 @@ answers with the same members plus `limits` (`max_batch_objects`,
 4. A capability the device requires that the server lacks:
    `server-update-required` with `missing`.
 5. Binding: another account data ID is `foreign-account-data`; an older
-   generation on the device is `generation-changed` (the device pauses,
-   protects its pending work and needs a new snapshot); a newer generation
-   than the server's is `unknown-generation`.
+   generation on the device is `generation-changed`; a newer generation than
+   the server's is `unknown-generation`. In each case the device pauses,
+   protects its pending work and rejoins only through a comparison (section
+   11.8).
 6. Otherwise `ok` with the contract, the common capabilities, `binding`
    (`first-connection` or `bound`), the account data, the limits and
    `device`. Optional capabilities only one side knows are compatible. A first
@@ -519,9 +520,11 @@ The server keeps every entry after `retained_after`. A cursor continues at
 `position + 1` if it names the current data and generation and
 `retained_after ≤ position ≤ head`; otherwise: `foreign-account-data`,
 `generation-changed`/`unknown-generation`, `invalid-cursor` (beyond the head
-or malformed) or `cursor-expired`. After `cursor-expired` or
-`generation-changed` the device reads a complete snapshot and compares it with
-its base (section 9); entries that are gone never count as deletions.
+or malformed) or `cursor-expired`. After `cursor-expired` or `invalid-cursor`
+the device reads a complete snapshot and its pending changes keep their real
+base (section 9); entries that are gone never count as deletions. After
+`generation-changed` (or `foreign-account-data`, `unknown-generation`) the
+device pauses and rejoins through a comparison (section 11.8).
 
 Message: `{"contract", "cursor"}`. Answer (`status` `ok`): `objects`, the
 documents of every object changed after the cursor position up to the page end
@@ -800,6 +803,28 @@ it read the state it staged are proposed against the staged documents as
 their base. After `failed` or `unknown-replacement` its earlier binding is
 unchanged; it compares again before it starts another replacement.
 
+### 11.8 Rejoining
+
+A device whose binding no longer matches the server's account data
+(`generation-changed`, `foreign-account-data`, `unknown-generation`,
+`unknown-device`, or a new pairing with another server or device) pauses: it
+sends nothing more and keeps its pending changes with their edit bases, its
+pending operations, its stored cases and the originals they protect. It never
+resends an operation of the earlier binding. It resumes only after a
+comparison of its local data with a complete snapshot of the current account
+data that the user confirms with one of these choices:
+
+- a union merge: a new binding at the snapshot's position on which every live
+  local object is proposed without a base (section 9.2 rule 1 decides; objects
+  equal on both sides are not proposed);
+- a replacement of the server's data by the device's (section 11.7);
+- a replacement of the device's data by the snapshot.
+
+When one side holds no data, the new binding needs no choice. A new binding
+retires the earlier binding's operations; their originals are released only
+after it committed. Cases stored under the earlier binding stay with the
+device as earlier conflicts: they are never sent and can only be dismissed.
+
 ## 12. Error codes
 
 Stable codes and what the receiving peer does next. Vectors list the same
@@ -811,15 +836,15 @@ catalogue.
 | `unsupported-contract`   | update the application                                                                                        |
 | `client-update-required` | update the device; local work continues                                                                       |
 | `server-update-required` | update the server                                                                                             |
-| `foreign-account-data`   | rebind (new binding, no old operations)                                                                       |
-| `generation-changed`     | pause, protect pending work, read a new snapshot                                                              |
-| `unknown-generation`     | rebind                                                                                                        |
+| `foreign-account-data`   | pause, protect pending work, rejoin through a comparison (section 11.8)                                       |
+| `generation-changed`     | pause, protect pending work, rejoin through a comparison (section 11.8)                                       |
+| `unknown-generation`     | pause, protect pending work, rejoin through a comparison (section 11.8)                                       |
 | `invalid-cursor`         | read a complete snapshot                                                                                      |
 | `cursor-expired`         | read a complete snapshot                                                                                      |
 | `snapshot-incomplete`    | restart the snapshot                                                                                          |
 | `snapshot-mixed`         | restart the snapshot                                                                                          |
 | `snapshot-expired`       | restart the snapshot                                                                                          |
-| `unknown-device`         | rebind                                                                                                        |
+| `unknown-device`         | pause, protect pending work, rejoin through a comparison (section 11.8)                                       |
 | `sequence-gap`           | resend from the expected sequence                                                                             |
 | `sequence-compacted`     | fix: the device resent an operation it already confirmed                                                      |
 | `replay-mismatch`        | fix: a sequence was reused for another payload                                                                |

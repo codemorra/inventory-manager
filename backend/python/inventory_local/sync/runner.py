@@ -15,6 +15,7 @@ from ..attachments import ManagedOriginals
 from ..device_credentials import CredentialError, CredentialStore
 from ..runtime import Runtime
 from ..sqlite import SqliteStore
+from . import state
 from .engine import RunResult, SyncEngine, bind_first
 from .transport import HttpsTransport, Transport
 
@@ -86,14 +87,17 @@ class SyncRunner:
             return RunResult("unavailable", busy.code)
 
     async def run(self, **options) -> RunResult:
-        """Run once against the bound server; ``unbound`` without a binding."""
+        """Run once against the bound server; ``unbound`` without a binding or a started replacement."""
 
         def work() -> RunResult:
             with self.store.transaction() as tx:
-                origin = tx.connection.exec_driver_sql("SELECT origin FROM sync_binding").scalar()
-            if origin is None:
+                current, pending = state.binding(tx.connection), state.replacement(tx.connection)
+            # A replacement this device started is settled first, also without a binding.
+            if pending is not None:
+                return self.engine(pending.origin, **options).run()
+            if current is None:
                 return RunResult("unbound", "unbound")
-            return self.engine(origin, **options).run()
+            return self.engine(current.origin, **options).run()
 
         return await self._start(work)
 
