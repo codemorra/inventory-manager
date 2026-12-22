@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { GeneralSettings } from "../components/GeneralSettings";
 import { StorageSettings } from "../components/StorageSettings";
 import { BackupSettings } from "../components/BackupSettings";
+import { SyncSettings } from "../components/SyncSettings";
 import { TemplatesSettings } from "../components/TemplatesSettings";
 import { AboutSettings } from "../components/AboutSettings";
 import { UnsavedTableChanges } from "../components/UnsavedTableChanges";
@@ -11,6 +12,7 @@ const sections = [
   "general",
   "storage",
   "backups",
+  "sync",
   "templates",
   "about",
 ] as const;
@@ -134,6 +136,7 @@ export function SettingsPage() {
                   />
                 </fieldset>
               )}
+              {section === "sync" && <SyncSettings />}
               {section === "templates" && <TemplatesSettings />}
               {section === "about" && <AboutSettings />}
             </>
