@@ -142,7 +142,7 @@ def _apply_object(
     applied.written += 1
 
 
-def _differing_base(
+def differing_base(
     connection: Connection, kind: str, object_id: str, supported: Collection[str],
 ) -> tuple[bool, Document | None]:
     """Whether the object's local content differs from its confirmed base, and that base.
@@ -172,7 +172,7 @@ def returning_attachments(
     for kind, object_id in objects:
         if kind != "attachment":
             continue
-        differs, base = _differing_base(connection, kind, object_id, supported)
+        differs, base = differing_base(connection, kind, object_id, supported)
         if differs and base is not None and base.get("deleted") is not True:
             found.append(base)
     return found
@@ -193,7 +193,7 @@ def reconcile(connection: Connection, objects: Iterable[tuple[str, str]], suppor
     for kind, object_id in sorted(set(objects), key=lambda pair: (state.KINDS.index(pair[0]), pair[1])):
         if state.mark(connection, kind, object_id) is not None:
             continue
-        differs, base = _differing_base(connection, kind, object_id, supported)
+        differs, base = differing_base(connection, kind, object_id, supported)
         if not differs:
             continue
         if base is None or base.get("deleted") is True:
