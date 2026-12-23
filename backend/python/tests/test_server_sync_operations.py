@@ -384,6 +384,35 @@ class OperationTests(OperationFixture):
         (case,) = self.cases()
         self.assertEqual((case["id"], case["version"], case["status"]), (opened["id"], 2, "open"))
 
+    def test_a_change_under_a_kept_deletion_gives_its_case_the_next_version(self) -> None:
+        inv, other_inv, name, note, row, home = (new_id() for _ in range(6))
+        documents = [
+            group(home, "Home"), inventory(inv), inventory(other_inv), field(name, inv), field(note, inv, order_key="b"),
+            item(row, inv, {name: "x"}),
+        ]
+        self.publish(*documents)
+        head = self.head()
+        self.publish(inventory(inv, "Renamed"), item(row, inv, {name: "x", note: "seen"}), {**inventory(other_inv), "group_id": home})
+        status, answer, _ = self.operation(batch(
+            head, tombstone("group", home), tombstone("inventory", inv), tombstone("field", name), tombstone("field", note), tombstone("item", row),
+        ), 1)
+        self.assertEqual((status, {case["version"] for case in answer["cases"]}), (200, {1}))
+        roots = {case["id"]: case["root"]["id"] for case in self.cases()}
+        self.assertEqual(sorted(roots.values()), sorted([home, inv]))
+        added, outside = new_id(), new_id()
+        for sequence, (document, touched) in enumerate((
+            (item(added, inv, {name: "new"}), inv),  # A new row the device did not see when it deleted.
+            (item(added, inv, {name: "newer"}), inv),
+            (item(outside, other_inv, {}), None),
+            ({**inventory(new_id()), "group_id": home}, home),
+        ), 2):
+            with self.subTest(document=document):
+                before = {case["id"]: case["version"] for case in self.cases()}
+                status, answer, _ = self.operation(batch(self.head(), document), sequence)
+                self.assertEqual(status, 200, answer)
+                self.assertEqual([(roots[case["id"]], case["version"] - before[case["id"]]) for case in answer["cases"]],
+                                 [] if touched is None else [(touched, 1)])
+
     def test_two_clients_sending_concurrently_both_apply_and_conflict_in_exactly_one_case(self) -> None:
         inv, first_field, second_field = new_id(), new_id(), new_id()
         items = [new_id() for _ in range(4)]

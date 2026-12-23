@@ -503,6 +503,28 @@ class _Merge:
                     raise ContractError("inconsistent-merge", f"{i} references deleted {reference}.")
 
 
+def changes_below(root: str, before: Mapping[str, Document], changed: Mapping[str, Document]) -> bool:
+    """Whether a change depends on an object or on something it is a structural ancestor of (spec section 9.3).
+
+    Args:
+        root: The object ID, for example the root of a withheld deletion.
+        before: The confirmed state before the change, by object ID.
+        changed: The changed documents by object ID.
+    """
+    sides = _Merge({i: before[i] for i in changed if i in before}, changed, {})
+    pending = {target for _, target in sides.changes(sides.c)}
+    seen: set[str] = set()
+    while pending:
+        object_id = pending.pop()
+        if object_id == root:
+            return True
+        seen.add(object_id)
+        doc = changed.get(object_id, before.get(object_id))
+        if _live(doc):
+            pending |= {doc[key] for key in PARENTS.get(str(doc.get("kind")), ()) if isinstance(doc.get(key), str)} - seen
+    return False
+
+
 def merge(base: Mapping[str, Document], confirmed: Mapping[str, Document],
           proposed: Mapping[str, Document]) -> MergeResult:
     """Merge the proposed changes onto the confirmed state relative to the base.

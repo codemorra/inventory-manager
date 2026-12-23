@@ -7,7 +7,7 @@ next sequence and is sent in sequence order with the batches. Every answer is st
 operation and none pauses the binding; the latest resolution of an open case keeps an error answer
 the user acts on until a later resolution or the resolved case replaces it. A ``superseded`` answer
 to ``proposed`` or ``both`` writes that alternative as a local change (``apply.write_local``), so the
-next batch proposes it again.
+next batch proposes it again; objects it restores are proposed on their state before the deletion.
 """
 
 import logging
@@ -192,6 +192,43 @@ def retire_answered(connection: Connection, lower_bound: int) -> None:
                 AND json_extract(later.payload, '$.case_id') = json_extract(sync_operations.payload, '$.case_id')))""",
         (lower_bound,),
     )
+
+
+def propose_restored(connection: Connection, payload: Mapping[str, Any], documents: list[Document]) -> None:
+    """Base the written ``documents`` of a superseded restore on what the deletion removed.
+
+    The confirmed state holds these objects as deleted. Proposed on that they would be revived
+    tombstones; proposed on the document the case kept (or on none), they are changes of an object
+    deleted meanwhile, so the server opens a ``deletion`` case that can be decided again.
+
+    A file the alternative had to leave out was not removed by it. The base does not name it either,
+    so the proposal takes no file from a row that another decision restored with it.
+    """
+    fields = {document["id"]: document for document in documents if document["kind"] == "field"}
+
+    def without_left_out(base: Document, document: Document) -> Document:
+        cells = {}
+        for field_id, value in base["cells"].items():
+            field = fields.get(field_id) or state.base_document(connection, "field", field_id) or {}
+            if field.get("field_type") == "attachment":
+                value = [entry for entry in value if entry in document["cells"].get(field_id, [])]
+                if not value:
+                    continue
+            cells[field_id] = value
+        return {**base, "cells": cells}
+
+    text = connection.exec_driver_sql("SELECT document FROM sync_cases WHERE id = ?", (payload["case_id"],)).scalar_one()
+    bases = {unit["object"]["id"]: unit["base"] for unit in state.parse(text).get("deleted", []) if not unit["path"]}
+    for document in documents:
+        kind, object_id = document["kind"], document["id"]
+        confirmed = state.base_document(connection, kind, object_id)
+        if not _live(document) or confirmed is None or _live(confirmed):
+            continue
+        base = bases.get(object_id)
+        if base is not None:
+            base = without_left_out(base, document) if kind == "item" else base
+            state.set_prior(connection, base)
+        state.keep_edit_base(connection, kind, object_id, base or {"kind": kind, "id": object_id, "absent": True})
 
 
 def alternative(connection: Connection, payload: Mapping[str, Any]) -> list[Document]:

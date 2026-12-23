@@ -145,6 +145,14 @@ def keep_prior(connection: Connection, kind: str, object_id: str) -> None:
     )
 
 
+def set_prior(connection: Connection, document: Document) -> None:
+    """Keep ``document`` as the prior document of an object the confirmed state holds as deleted, unless one is kept."""
+    connection.exec_driver_sql(
+        "UPDATE sync_base SET prior_document = ? WHERE kind = ? AND object_id = ? AND deleted = 1 AND prior_document IS NULL",
+        (canonical_text(document), document["kind"], document["id"]),
+    )
+
+
 def prior_documents(connection: Connection) -> dict[str, Document]:
     """Kept prior documents by object ID."""
     return {

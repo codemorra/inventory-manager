@@ -12,6 +12,7 @@ from sqlalchemy import text
 from inventory_domain.identity import new_id
 from inventory_domain.sync.canonical import canonical_text
 from inventory_local.database import connect
+from inventory_local.sync.transport import Response
 from inventory_server import sync_compaction
 from server_dialects import PostgresDatabase, SqliteDatabase, requires_postgresql
 from test_sync_client import Device
@@ -330,6 +331,20 @@ class ResolutionTests(ComparisonFixture):
         self.assert_consistent()
         self.assertEqual(self.values(self.a, inventory, item), {text_field: "x", note: "offline"})
 
+    def limit_batches(self, device: Device, objects: int) -> None:
+        """The handshake announces ``objects`` objects per batch from now on."""
+        original = device.transport.request
+
+        def limited(method, path, *, headers=None, body=None, limit):
+            response = original(method, path, headers=headers, body=body, limit=limit)
+            if path != "/api/v1/sync/hello":
+                return response
+            answer = json.loads(response.body)
+            answer["limits"]["max_batch_objects"] = objects
+            return Response(response.status, response.headers, json.dumps(answer).encode())
+
+        device.transport.request = limited
+
     # Decisions after something the case needs is gone
 
     def save(self, device: Device, inventory: str, item: str, values: dict) -> None:
@@ -553,6 +568,136 @@ class ResolutionTests(ComparisonFixture):
         for device in (self.a, self.b):
             self.assertEqual(self.values(device, inventory, item), {text_field: "b"})
         self.assertEqual(self.b.sql("SELECT count(*) FROM sync_marks"), [(0,)])
+
+    def test_a_superseded_restore_is_a_deletion_case_again(self) -> None:
+        for batch_objects in (500, 5):
+            with self.subTest(batch_objects=batch_objects):
+                inventory, text_field, _files = self.inventory(self.a, f"Limit {batch_objects}")
+                note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+                if self.a.binding() is None:
+                    self.a.bind()
+                    self.b.bind()
+                rows = [self.item(self.a, inventory, text_field, str(number)) for number in range(4)]
+                self.a.run()
+                self.b.run()
+                self.a.call("DELETE", f"/inventories/{inventory}/fields/{note}", status=204)
+                self.a.run()
+                for row in rows:
+                    self.save(self.b, inventory, row, {text_field: "kept", note: "alternative"})
+                self.b.run()
+                self.a.run()
+                case_id = self.case(self.b)["id"]
+                self.decide(self.b, case_id, "proposed")
+                self.decide(self.a, case_id, "confirmed")
+                self.a.run()
+                self.limit_batches(self.b, batch_objects)
+                self.assertEqual((self.b.run().outcome, self.b.binding().state), ("synchronized", "active"))
+                self.a.run()
+                self.assert_resolved(case_id)
+                again = [case for case in self.cases(self.a) if case["status"] == "open"]
+                self.assertEqual({(case["document"]["kind"], case["document"]["root"]["id"]) for case in again}, {("deletion", note)})
+                self.assertEqual(sorted(
+                    unit["object"]["id"] for case in again for unit in case["document"]["withheld"] if unit["path"] == ["cells", note]
+                ), sorted(rows))
+                for case in again:
+                    self.decide(self.a, case["id"], "proposed")
+                    self.a.run()
+                self.b.run()
+                self.a.run()
+                for device in (self.a, self.b):
+                    self.assertEqual([self.values(device, inventory, row) for row in rows], [{text_field: "kept", note: "alternative"}] * 4)
+                self.assert_account_goes_on()
+
+    def test_a_superseded_restore_removes_no_file_another_decision_restored(self) -> None:
+        inventory, text_field, files = self.bound()
+        row = self.with_file(self.a, inventory, text_field, files, "x", b"first")
+        (first,) = self.values(self.a, inventory, row)[files]
+        self.a.run()
+        self.b.run()
+        # B deletes the row while A replaces its files twice: two cases, the later one based on a file
+        # only the earlier one holds.
+        revision = self.b.call("GET", f"/inventories/{inventory}/items/{row}")["revision"]
+        self.b.call("DELETE", f"/inventories/{inventory}/items/{row}", {"expected_revision": revision}, 204)
+        self.b.run()
+        second = self.a.upload(inventory, files, b"second")
+        self.save(self.a, inventory, row, {text_field: "one", files: [first, second]})
+        original, changed = self.a.transport.request, []
+
+        def change_meanwhile(method, path, *, headers=None, body=None, limit):
+            response = original(method, path, headers=headers, body=body, limit=limit)
+            if path == "/api/v1/sync/operations" and response.status == 200 and not changed:
+                changed.append(self.a.upload(inventory, files, b"third"))
+                self.save(self.a, inventory, row, {text_field: "two", files: [second, changed[0]]})
+            return response
+
+        self.a.transport.request = change_meanwhile
+        self.a.run()
+        self.a.transport.request = original
+        self.a.run()
+        self.b.run()
+        (third,) = changed
+        opened = {case["id"]: case["document"] for case in self.cases(self.b) if case["status"] == "open"}
+        self.assertEqual({document["kind"] for document in opened.values()}, {"deletion"})
+        later = next(case_id for case_id, document in opened.items() if third in json.dumps(document["withheld"]))
+        (earlier,) = opened.keys() - {later}
+        # B restores both, A was faster and kept the deletion of the later one.
+        self.decide(self.b, later, "proposed")
+        self.decide(self.a, later, "confirmed")
+        self.a.run()
+        self.decide(self.b, earlier, "proposed")
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_converged()
+        server = {key: json.loads(document) for key, document in self.server_documents().items()}
+        self.assertEqual(
+            sorted(key for key, document in server.items() if document["kind"] == "attachment" and not document.get("deleted")),
+            sorted(server[row]["cells"][files]),
+        )
+        self.assertLessEqual({first, second}, set(server[row]["cells"][files]))
+        # What B wanted on top is a case of its own.
+        case = self.case(self.b)
+        self.assertEqual((case["document"]["kind"], case["document"]["object"]["id"]), ("content", row))
+        self.decide(self.b, case["id"], "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case["id"])
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, row), {text_field: "two", files: [third]})
+        self.assert_account_goes_on()
+
+    def test_delete_now_is_asked_again_when_another_device_added_a_row(self) -> None:
+        inventory, text_field, _item, case_id = self.inventory_deletion_kept()
+        added = self.item(self.a, inventory, text_field, "added meanwhile")
+        self.a.run()
+        # B decides without having seen the new row.
+        self.decide(self.b, case_id, "proposed")
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.case(self.b)["resolution"]["answer"]["error"], "stale-case")
+        self.a.run()
+        for device in (self.a, self.b):
+            self.assertIn(added, [row["id"] for row in device.call("GET", f"/inventories/{inventory}/items")])
+        self.decide(self.b, case_id, "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            self.assertNotIn(inventory, [entry["id"] for entry in device.call("GET", "/inventories")])
+
+    def inventory_deletion_kept(self) -> tuple[str, str, str, str]:
+        """B deleted an inventory in which A changed a row: B's deletion waits in an open case. Returns the
+        inventory, text field, row and case IDs."""
+        inventory, text_field, _files = self.bound()
+        item = self.item(self.a, inventory, text_field, "x")
+        self.a.run()
+        self.b.run()
+        self.save(self.a, inventory, item, {text_field: "edited"})
+        self.a.run()
+        self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.b.run()
+        self.a.run()
+        case = self.case(self.b)
+        self.assertEqual((case["document"]["deleted_by"], case["document"]["root"]["id"]), ("proposed", inventory))
+        return inventory, text_field, item, case["id"]
 
     def test_a_decision_on_an_older_case_version_is_stale_and_decided_again(self) -> None:
         inventory, text_field, item, case_id = self.content_case()

@@ -16,10 +16,11 @@ attachments it makes live and drops the case's own file references. Its other an
 A batch is merged on the server (``merge.merge``) against the base the device names: the state at
 its ``base_position``, rebuilt from the current documents and the feed, overlaid by its base
 overrides. Every merged document that differs from the confirmed one is published; every case of
-the merge is opened as an object of kind ``case``; open cases that list a changed object get their
-next version. Live attachments that the batch makes new hold their original (``attachment``
-reference), opened cases hold every original they list (``case`` reference). References of deleted
-attachments stay until their deletion entry is compacted.
+the merge is opened as an object of kind ``case``; open cases that list a changed object, and withheld
+deletions that would now also delete something of it, get their next version. Live attachments that
+the batch makes new hold their original (``attachment`` reference), opened cases hold every original
+they list (``case`` reference). References of deleted attachments stay until their deletion entry is
+compacted.
 """
 
 import logging
@@ -31,7 +32,7 @@ from sqlalchemy import Connection, Engine, insert, select, update
 from inventory_domain.identity import new_id
 from inventory_domain.sync.canonical import ContractError, canonical_text, content_hash, parse_message
 from inventory_domain.sync.cases import choices, open_case, resolve
-from inventory_domain.sync.merge import merge
+from inventory_domain.sync.merge import changes_below, merge
 from inventory_domain.sync.projection import UUID, valid_order_key
 from inventory_domain.sync.protocol import batch_base, check_batch, classify_operation
 
@@ -181,15 +182,25 @@ def listed_objects(case: Mapping[str, Any]) -> set[str]:
 
 
 def touch_cases(
-    transaction: AccountTransaction, cases: Mapping[str, tuple[int, dict]], changed: Iterable[str],
+    transaction: AccountTransaction, cases: Mapping[str, tuple[int, dict]], confirmed: Mapping[str, dict],
+    documents: Iterable[dict],
 ) -> list[Confirmed]:
-    """Publish the next version of every open case that lists an object of ``changed`` (spec section 10.1)."""
-    changed = set(changed)
-    touched = [
-        ObjectChange("case", {**case, "version": revision + 1})
-        for _, (revision, case) in sorted(cases.items()) if listed_objects(case) & changed
-    ]
-    return transaction.publish(touched)
+    """Publish the next version of every open case that the changed ``documents`` touch (spec section 10.1):
+    it lists one of them, or it is a withheld deletion that would now also delete something of them.
+
+    Args:
+        confirmed: The confirmed state before the change, by object ID.
+    """
+    changed = {doc["id"]: doc for doc in documents}
+
+    def touched(case: Mapping[str, Any]) -> bool:
+        if listed_objects(case) & changed.keys():
+            return True
+        return case["kind"] == "deletion" and case["deleted_by"] == "proposed" and changes_below(case["root"]["id"], confirmed, changed)
+
+    return transaction.publish([
+        ObjectChange("case", {**case, "version": revision + 1}) for _, (revision, case) in sorted(cases.items()) if touched(case)
+    ])
 
 
 def hold_originals(transaction: AccountTransaction, holders: Iterable[tuple[str, str, str, int | None]]) -> None:
@@ -270,7 +281,7 @@ def apply_batch(transaction: AccountTransaction, payload: Mapping[str, Any]) -> 
     published = transaction.publish([ObjectChange(doc["kind"], doc) for doc in changed])
     opened = [open_case(found, new_id()) for found in result.cases]
     case_versions = transaction.publish([ObjectChange("case", case) for case in opened])
-    case_versions += touch_cases(transaction, open_cases, (doc["id"] for doc in changed))
+    case_versions += touch_cases(transaction, open_cases, confirmed, changed)
     hold_originals(transaction, [
         *_attachment_holders(changed), *((sha256, "case", case["id"], None) for case in opened for sha256 in case["files"]),
     ])
@@ -331,7 +342,7 @@ def apply_resolution(transaction: AccountTransaction, payload: Mapping[str, Any]
     published = transaction.publish([ObjectChange(doc["kind"], doc) for doc in documents])
     case_versions = transaction.publish([ObjectChange("case", resolved)])
     others = {case_id: entry for case_id, entry in _open(cases).items() if case_id != resolved["id"]}
-    case_versions += touch_cases(transaction, others, (doc["id"] for doc in documents))
+    case_versions += touch_cases(transaction, others, confirmed, documents)
     hold_originals(transaction, _attachment_holders(documents))
     remove_references(transaction.connection, transaction.account_id, "case", [resolved["id"]])
     return Answer({
