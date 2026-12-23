@@ -114,7 +114,8 @@ backend.
 ## Sync server
 
 `inventory_server` holds the Sync server (`python -m inventory_server.sync`); it has no web
-interface and is operated by its command line. Dependencies are the optional extra `server`
+interface and is operated by its command line. Installation, updates and backups for operators are
+described in [`docs/sync-server.md`](../../docs/sync-server.md); this section is the reference. Dependencies are the optional extra `server`
 (`uv run --locked --extra server python -m inventory_server.sync --data-root /srv/inventory`).
 A server root is separate from a Local root: startup refuses a root with Local markers before it
 changes anything, and a second server on the same root is refused by its exclusive lock

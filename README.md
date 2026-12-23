@@ -2,7 +2,7 @@
 
 Inventory Manager is a local application for organizing personal inventories. Create lists with your own fields, manage items and attachments, and reuse inventory structures as templates.
 
-Run it in a desktop window on Linux or Windows, or in your browser with Docker. Data stays in your local storage.
+Run it in a desktop window on Linux or Windows, or in your browser with Docker. Data stays in your local storage unless you connect it to a sync server of your own.
 
 ![Cable inventory with typed field values and grouped inventories in the sidebar](docs/screenshots/inventory.png)
 
@@ -14,6 +14,7 @@ Run it in a desktop window on Linux or Windows, or in your browser with Docker. 
 - **Table layouts:** Choose visible columns, adjust their widths, and wrap long text. Each inventory keeps its own view settings.
 - **Attachments and exchange:** Keep copies of documents and photos with your items, and click supported images to preview them in a modal. Exchange complete inventories with attachments as ZIP archives, or import and export CSV and Markdown tables with field mapping and validation on import.
 - **Backups and storage:** Create and restore data backups, schedule daily or weekly backups, and choose where data and backup files are stored.
+- **Synchronization:** Optionally keep several devices in step through a sync server that you run yourself. Every device keeps working offline, and conflicting changes are kept for you to decide.
 - **Appearance and language:** Switch between German and English, light and dark themes, and several accent colors.
 
 ## How it works
@@ -28,7 +29,7 @@ Attach files to keep managed copies with an item. Click a PNG, JPEG, GIF or WebP
 
 Choose **New > Import inventory** to select a ZIP archive, CSV file or Markdown table and review it before creating an independent inventory. For table imports, choose field names and types, skip unwanted columns and resolve validation errors before confirming. Use **Settings > Backups** to back up or restore data across all inventories.
 
-See the [user guide](docs/usage.md) for field types, table controls, templates and backup instructions.
+See the [user guide](docs/usage.md) for field types, table controls, templates, backup instructions and synchronization.
 
 ## Technology
 
@@ -76,6 +77,10 @@ docker compose up --build -d
 ```
 
 Open `http://localhost:8000`. Settings, data, attachments, backups and logs persist in a Docker volume. See [Docker setup](docs/docker.md) for the port, storage, timezone configuration and host-directory mounts.
+
+### Sync server
+
+To keep several devices in step, run the optional sync server with Docker Compose or as a systemd service on a Linux machine. See the [sync server guide](docs/sync-server.md) for the setup and the [user guide](docs/usage.md#synchronization) for connecting devices.
 
 ## Data and backups
 

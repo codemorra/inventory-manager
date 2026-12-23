@@ -82,6 +82,18 @@ The first start with an existing 1.1.0 volume backs up `config/` and the data fo
 
 To go back to 1.1.0, stop the app, replace the contents of `config/` and the data folder in the volume with the same-named folders from that copy, check out the 1.1.0 sources and run `docker compose up --build -d`. What the new version wrote after its first start is not part of the copy and is lost. See [storage](storage.md#first-start-after-an-upgrade-from-110) for the details.
 
+## Synchronize with other devices
+
+This installation can connect to a [sync server](sync-server.md) like any other device; see [Synchronization](usage.md#synchronization). By default it keeps the credential from pairing only in memory and has to be paired again after every restart of the container. To keep it in the volume, add this under `services.app.environment` in `compose.yaml` before pairing and recreate the container:
+
+```yaml
+INVENTORY_DEVICE_CREDENTIAL_FILE: /app/InventoryData/config/device-credential.json
+```
+
+The file is readable only by the container user but not encrypted. Whoever can read the volume or a copy of `config/` can use the connection of this device until the device is revoked on the server.
+
+If the server's certificate comes from your own certificate authority, also mount its certificate into the container and set `INVENTORY_SERVER_CA_FILE` to its path there.
+
 ## Logs
 
 For startup errors and container output:
