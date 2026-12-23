@@ -648,9 +648,10 @@ class SyncClientTests:
         reports = self.b.sql("SELECT object_id, problem FROM sync_integrity_reports")
         self.assertEqual(sorted(reports), sorted((object_id, "batch-limit") for object_id in {item, *staged}))
         self.assertIn((inventory,), self.b.sql("SELECT object_id FROM sync_marks"))
-        # Nothing is lost: with room for the row the whole deletion goes out.
+        # Nothing is lost: with room for the row the whole deletion goes out, and nothing is reported any more.
         self.b.transport.request = original
         self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.sql("SELECT object_id, problem FROM sync_integrity_reports"), [])
         self.a.run()
         self.assert_settled()
         self.assertEqual(self.a.call("GET", "/inventories"), [])
@@ -780,6 +781,19 @@ class SyncClientTests:
                     self.assertTrue((self.b.paths.attachments / f"{staged}.blob").exists())
                 self.decide(self.b, case, "confirmed")
 
+    def test_a_missing_file_is_not_reported_after_the_row_gave_it_up(self) -> None:
+        inventory, _text_field, files, item, staged = self.row_with_file()
+        new = self.b.upload(inventory, files, b"new")
+        (self.b.paths.attachments / f"{new}.blob").unlink()
+        self.save(self.b, inventory, item, {files: [staged, new]})
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.sql("SELECT object_id, problem FROM sync_integrity_reports"), [(new, "original-missing")])
+        self.save(self.b, inventory, item, {files: [staged]})
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.sql("SELECT object_id, problem FROM sync_integrity_reports"), [])
+        self.a.run()
+        self.assert_settled()
+
     def test_a_field_deletion_waits_for_a_row_that_is_held_back(self) -> None:
         inventory, text_field, files, item, staged = self.row_with_file()
         new = self.b.upload(inventory, files, b"new")
@@ -794,6 +808,7 @@ class SyncClientTests:
         self.assertNotIn('"deleted":true', self.server_documents()[text_field])
         original.write_bytes(content)
         self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.sql("SELECT object_id, problem FROM sync_integrity_reports"), [])
         self.a.run()
         self.assert_settled()
         self.assertIn('"deleted":true', self.server_documents()[text_field])

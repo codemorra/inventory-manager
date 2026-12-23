@@ -95,7 +95,7 @@ class ManagedOriginals:
 
     @contextmanager
     def retain(self, file_ids: Iterable[str]) -> Iterator[None]:
-        """Protect originals that are written before their metadata is committed from the sweep."""
+        """Protect originals that are written or reused before their metadata is committed from cleanup."""
         file_ids = set(file_ids)
         with self._inflight_lock:
             self._inflight.update(file_ids)
@@ -262,8 +262,12 @@ class ManagedOriginals:
         errors: list[Exception] = []
         for file_id in deleted:
             try:
-                blob_path(self.directory, file_id).unlink(missing_ok=True)
+                # Sync may need a listed original again: it retains the file, then makes the record live.
                 with self.store.transaction(write=True) as tx:
+                    with self._inflight_lock:
+                        if file_id in self._inflight or not tx.attachments.purgeable(file_id):
+                            continue
+                        blob_path(self.directory, file_id).unlink(missing_ok=True)
                     tx.attachments.mark_purged(file_id)
             except Exception as error:
                 errors.append(error)

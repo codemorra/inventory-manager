@@ -1035,7 +1035,7 @@
         },
         "deletion-confirmed": {
           "confirmed": "The object stays deleted; the changes are discarded.",
-          "proposed": "The object is restored with everything the deletion removed, and the changes are applied."
+          "proposed": "The object is restored with the changed items and everything they need, and the changes are applied. Other deleted items stay deleted."
         },
         "deletion-proposed": {
           "confirmed": "The object stays with its changes; the deletion is discarded.",
