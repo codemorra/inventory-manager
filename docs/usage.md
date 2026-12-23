@@ -61,10 +61,66 @@ Automatic backups are disabled by default. Choose daily or weekly backups and a 
 
 Data backups include inventories, groups, fields, items, templates, table views and managed attachments. Application settings, storage paths, window state and logs are separate. See [storage and configuration](storage.md) for a complete installation copy.
 
+## Synchronization
+
+Several devices can keep the same inventories in step through a sync server, for example a desktop computer and a laptop. This is optional and needs a server that you or someone else runs; see the [sync server guide](sync-server.md). Every device keeps its own complete copy, so you can keep working without a connection.
+
+Inventories, groups, fields, items, templates and attached files are synchronized. Table views, application settings, storage locations and backups belong to each device.
+
+### Connect a device
+
+1. Ask the person who runs the server for its address and a pairing code. A code is valid for one device and only for ten minutes.
+2. Open **Settings > Synchronization**, enter **Server address**, **Pairing code** and **Device name**, and choose **Pair**.
+3. Choose **Compare data**. Nothing is sent or changed before you confirm.
+4. If only one side holds data, choose **Connect**. If both do, choose what should happen and then **Confirm**:
+
+| Choice                           | Effect                                                                                                       |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| **Merge both**                   | Keeps everything from both sides. Where they differ, conflicts are created for you to decide                 |
+| **Keep the server's data**       | Replaces the data of this device. A backup of this device is created first                                   |
+| **Keep the data of this device** | Replaces the data on the server, which backs it up first. All other devices have to compare their data again |
+
+Pair every device with its own code. After the data of a device was replaced, reload the application.
+
+### Daily use
+
+Changes are sent a few seconds after you save them. Changes from other devices arrive at the start of the application and every five minutes while it is running. To synchronize at once, use the arrow button beside the status at the bottom of the sidebar, or **Synchronize now** in the settings.
+
+The status itself opens the synchronization settings:
+
+| Status                     | Meaning                                                                                                    |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| **Synchronized**           | The last run was completed                                                                                 |
+| **Offline**                | The server could not be reached. Changes are kept and sent later; the application tries again by itself    |
+| **Synchronization paused** | You chose **Pause**. **Resume** continues                                                                  |
+| **Not connected**          | The device is paired, but its data has not been compared yet. Choose **Compare data**                      |
+| **Comparison needed**      | The data on the server was replaced or restored, or the device was paired again. Choose **Compare data**   |
+| **Update needed**          | The application or the server is too old for the other. The settings say which one to update               |
+| **Sync stopped**           | Something needs your attention, for example because the server refused the device. The settings explain it |
+| **1 open conflict**        | Changes contradict each other and wait for your decision                                                   |
+
+If the settings list **Objects that cannot be sent**, follow the note beside each object. Everything else is still synchronized.
+
+### Resolve conflicts
+
+Different changes are combined automatically if they affect different values, for example two fields of the same item. A conflict arises if two devices change the same value differently, or if one deletes something that the other changes. The state that reached the server first stays in place, and the other change is kept as an alternative.
+
+Choose the status or **Settings > Synchronization**, then **Decide…** beside the conflict. The dialog shows both versions. **Keep the current state** discards the alternative, **Apply the alternative** uses it instead, and **Keep both**, where offered, adds a copy of the item. Any connected device can decide, and the result reaches all of them. The settings show **Conflict resolved.** when the server has carried it out.
+
+### Disconnect or change the server
+
+**Disconnect** ends synchronization on this device and removes its credential. Its data stays, but unsent changes are no longer sent. Conflicts are kept under **Earlier conflicts**, where you can look at them and **Dismiss** them. Ask the person who runs the server to revoke the device, especially if it was lost.
+
+**Change server** pairs the device with another address or pairs it again. The data is then compared as on the first connection.
+
+Restoring a data backup also ends the connection, so that old data does not overwrite newer data unnoticed. Choose **Compare data** afterwards to connect again.
+
 ## Settings
 
 **General** controls language, theme, accent color and large-file warnings. System language selects German for a German locale and English otherwise; system theme follows the operating system.
 
 **Storage locations** moves data and backups to selected folders after confirmation. **Use default** fills in the default path; save the change to apply it. See [storage locations](storage.md#change-storage-locations) before moving an existing installation.
+
+**Synchronization** connects this device to a sync server; see [Synchronization](#synchronization).
 
 **About** shows the application version, author, project link and MIT license, and offers a manual GitHub release check. It opens release and update links without installing updates.
