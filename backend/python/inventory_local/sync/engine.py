@@ -645,10 +645,14 @@ class SyncEngine:
             entries.append(Entry(mark, document, override, _dependencies(document, real, priors)))
         return entries, outdated
 
-    def _live_units(self, connection: Connection, live: list[Entry], verified: set[tuple[str, str, int]]) -> list[Unit]:
-        """The units of live changes by kind (an item with its new attachments), without those an original
-        is missing for."""
+    def _live_units(
+        self, connection: Connection, live: list[Entry], verified: set[tuple[str, str, int]], limit_objects: int, limit_bytes: int,
+    ) -> list[Unit]:
+        """The units of live changes by kind (an item with its new attachments, a new field with its options),
+        without those an original is missing for."""
         items = {entry.document["id"]: Unit([entry]) for entry in live if entry.document["kind"] == "item"}
+        # The server withholds a new field together with its options only if they arrive together.
+        fields: dict[str, tuple[Unit, int]] = {}
         units: list[Unit] = []
         for entry in live:
             kind = entry.document["kind"]
@@ -656,8 +660,18 @@ class SyncEngine:
                 units.append(items[entry.document["id"]])
             elif kind == "attachment" and entry.document["item_id"] in items:
                 items[entry.document["item_id"]].entries.append(entry)
+            elif kind == "option" and entry.document["field_id"] in fields:
+                unit, size = fields[entry.document["field_id"]]
+                size += entry.size()
+                if unit.objects() + Unit([entry]).objects() <= limit_objects and size <= limit_bytes:
+                    unit.entries.append(entry)
+                    fields[entry.document["field_id"]] = unit, size
+                else:
+                    units.append(Unit([entry]))
             else:
                 units.append(Unit([entry]))
+                if kind == "field" and state.base_document(connection, kind, entry.document["id"]) is None:
+                    fields[entry.document["id"]] = units[-1], entry.size()
         sendable = []
         for unit in units:
             missing = [
@@ -694,7 +708,7 @@ class SyncEngine:
             {entry.id: entry.document for entry in live}, self.supported, limit_objects, limit_bytes,
         )
         returning += [entry.mark for entry in withdrawn]
-        units = self._live_units(connection, live, verified) + deletions
+        units = self._live_units(connection, live, verified, limit_objects, limit_bytes) + deletions
         chosen: list[Entry] = []
         objects = size = 0
         for unit in units:
