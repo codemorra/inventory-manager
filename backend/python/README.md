@@ -607,7 +607,7 @@ one.
   `ok` answer is stored and clears every mark not changed again since the batch was built (a
   newer change keeps the proposed document as its edit base). A proposal the server withheld into
   a case leaves the confirmed state; the device's rows follow it and the case keeps the
-  alternative.
+  alternative. If that brings back an attachment, its original is provided first (see "Originals").
 - **Answers**: `missing-file` → upload the listed originals and resend; `busy`, a transport error
   or a failed transfer → end the run, keep the operation (a `Retry-After` of the sync answer or the
   file refusal is kept in the run result); `sequence-gap` → send the pending operations from
@@ -623,7 +623,10 @@ one.
   the server file protocol (create, `PATCH` with `Upload-Offset`, `HEAD` after a lost request,
   complete). An attachment received for the first time is copied from a local original with the
   same verified content or downloaded by its SHA-256 into `<id>.upload` (resumed with one byte
-  range), verified and published as `<id>.blob` before the apply commits. Originals of pending
+  range), verified and published as `<id>.blob` before the apply commits. The same applies to an
+  attachment that returns to the confirmed state, for example after a withheld deletion whose
+  original was already removed; without its original nothing is written and the next run tries
+  again. Originals of pending
   operations and stored open cases are protected from cleanup (also after unbinding) and included
   in Local backups.
 - **Transport**: `HttpsTransport` sends requests only to the bound origin over TLS (system trust
