@@ -1,6 +1,7 @@
 import { StrictMode } from "react";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, test, vi } from "vitest";
 import { SettingsPage } from "../../src/pages/SettingsPage";
 import { UpdateSettings } from "../../src/components/UpdateSettings";
@@ -31,6 +32,7 @@ test("Settings shows its build version in About without checking, even under Str
     <StrictMode>
       <SettingsPage />
     </StrictMode>,
+    { wrapper: MemoryRouter },
   );
   await userEvent.click(screen.getByRole("tab", { name: "About" }));
   expect(screen.getByText(`Version ${APP_VERSION}`)).toBeInTheDocument();

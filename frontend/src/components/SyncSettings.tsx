@@ -375,10 +375,15 @@ function SyncRuns({
 
 /**
  * Show and control the connection of this installation to a sync server.
+ * @param conflictsLink Identifies the followed link to the open conflicts, if any.
  * @returns Pairing, credential warnings, the comparison entry, the connected state, automatic
  *   runs, conflicts, integrity reports and disconnect.
  */
-export function SyncSettings() {
+export function SyncSettings({
+  conflictsLink = null,
+}: {
+  conflictsLink?: string | null;
+}) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const query = useSyncStatus();
@@ -556,7 +561,7 @@ export function SyncSettings() {
           </div>
         </section>
       )}
-      <SyncConflicts status={status} />
+      <SyncConflicts status={status} link={conflictsLink} />
       <SyncIntegrityReports status={status} />
       {comparing && (
         <SyncComparisonDialog

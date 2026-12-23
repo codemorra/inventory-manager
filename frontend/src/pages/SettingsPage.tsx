@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { useLocation } from "react-router-dom";
 import { GeneralSettings } from "../components/GeneralSettings";
 import { StorageSettings } from "../components/StorageSettings";
 import { BackupSettings } from "../components/BackupSettings";
@@ -7,6 +8,7 @@ import { SyncSettings } from "../components/SyncSettings";
 import { TemplatesSettings } from "../components/TemplatesSettings";
 import { AboutSettings } from "../components/AboutSettings";
 import { UnsavedTableChanges } from "../components/UnsavedTableChanges";
+import type { SettingsLinkState } from "../types/settings";
 
 const sections = [
   "general",
@@ -19,14 +21,18 @@ const sections = [
 type Section = (typeof sections)[number];
 
 /**
- * Present application preferences and management tools in persistent settings panels.
+ * Present application preferences and management tools in persistent settings panels. A link with
+ * `SettingsLinkState` opens its section, also when the settings are already shown.
  * @returns The settings page with guarded navigation and independent section drafts.
  */
 export function SettingsPage() {
   const { t } = useTranslation();
   const id = useId();
-  const [active, setActive] = useState<Section>("general");
-  const [visited, setVisited] = useState<Section[]>(["general"]);
+  const location = useLocation();
+  const link = location.state as SettingsLinkState | null;
+  const [active, setActive] = useState<Section>(link?.section ?? "general");
+  const [visited, setVisited] = useState<Section[]>([active]);
+  const [followed, setFollowed] = useState(location.key);
   const [storageBusy, setStorageBusy] = useState(false);
   const [backupBusy, setBackupBusy] = useState(false);
   const [storageDirty, setStorageDirty] = useState(false);
@@ -43,6 +49,11 @@ export function SettingsPage() {
       current.includes(section) ? current : [...current, section],
     );
     setActive(section);
+  }
+
+  if (followed !== location.key) {
+    setFollowed(location.key);
+    if (link) select(link.section);
   }
 
   return (
@@ -136,7 +147,11 @@ export function SettingsPage() {
                   />
                 </fieldset>
               )}
-              {section === "sync" && <SyncSettings />}
+              {section === "sync" && (
+                <SyncSettings
+                  conflictsLink={link?.conflicts ? location.key : null}
+                />
+              )}
               {section === "templates" && <TemplatesSettings />}
               {section === "about" && <AboutSettings />}
             </>

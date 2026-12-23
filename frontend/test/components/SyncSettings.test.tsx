@@ -490,16 +490,116 @@ test("an open conflict is decided with the numbers and copy IDs it offered", asy
     new_ids: { [caseItem]: copy },
     order_key: "aV",
   });
-  expect(
-    await screen.findByText("Decision saved. It is sent with the next run."),
-  ).toBeVisible();
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
   expect(
     within(conflicts).getByText(
       'Your decision "Keep both" waits to be sent to the server.',
     ),
   ).toBeVisible();
   expect(within(conflicts).getByRole("button", { name: "Show" })).toBeVisible();
+});
+
+test("a decision is followed until the conflict is resolved, also after a failed run", async () => {
+  /**
+   * The status after a run.
+   * @param end The end of the last run.
+   * @param outcome How it ended.
+   * @param open The number of open conflicts.
+   * @returns The status.
+   */
+  const ran = (end: string, outcome: string, open: number) =>
+    syncStatus({
+      binding: syncBinding(),
+      open_cases: open,
+      automatic: {
+        enabled: true,
+        running: false,
+        next_run: null,
+        last_run: {
+          outcome,
+          code: null,
+          sent: 0,
+          applied: 0,
+          uploaded: 0,
+          downloaded: 0,
+          cases: 0,
+          finished_at: end,
+        },
+        backoff: null,
+      },
+    });
+  const decided = syncCase({
+    resolution: {
+      sequence: 7,
+      state: "pending",
+      case_version: 2,
+      choice: "proposed",
+      numbers: {},
+      answer: null,
+    },
+  });
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    ran("2030-01-01T10:00:00.000Z", "interrupted", 1),
+  );
+  vi.mocked(sync.readSyncCases).mockResolvedValue([syncCase()]);
+  vi.mocked(sync.readSyncCaseChoices).mockResolvedValue({
+    case_id: "case-1",
+    case_version: 2,
+    choices: [{ choice: "proposed", numbers: {} }],
+  });
+  vi.mocked(sync.resolveSyncCase).mockResolvedValue(decided);
+  const user = userEvent.setup();
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  renderView(
+    <QueryClientProvider client={client}>
+      <SyncSettings />
+    </QueryClientProvider>,
+  );
+  await user.click(await screen.findByRole("button", { name: "Decide…" }));
+  const dialog = screen.getByRole("dialog");
+  await user.click(await within(dialog).findByRole("radio"));
+  vi.mocked(sync.readSyncCases).mockResolvedValue([decided]);
+  await user.click(within(dialog).getByRole("button", { name: "Decide" }));
+  const sending = "Decision saved. It is being sent…";
+  expect(await screen.findByText(sending)).toBeVisible();
+
+  // The server was not reached: only the conflict says that the decision waits.
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    ran("2030-01-01T10:01:00.000Z", "interrupted", 1),
+  );
+  await act(() => client.refetchQueries({ queryKey: ["sync-status"] }));
+  await vi.waitFor(() =>
+    expect(screen.queryByText(sending)).not.toBeInTheDocument(),
+  );
+  expect(screen.getByText(/waits to be sent to the server/)).toBeVisible();
+
+  // The last conflict is resolved: the list is read once more and does not keep it.
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    ran("2030-01-01T10:02:00.000Z", "synchronized", 0),
+  );
+  vi.mocked(sync.readSyncCases).mockResolvedValue([
+    syncCase({ status: "resolved" }),
+  ]);
+  await act(() => client.refetchQueries({ queryKey: ["sync-status"] }));
+  expect(await screen.findByText("Conflict resolved.")).toBeVisible();
+  expect(
+    screen.queryByRole("region", { name: "Open conflicts" }),
+  ).not.toBeInTheDocument();
+});
+
+test("a followed link shows the open conflicts once they are loaded", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({ binding: syncBinding(), open_cases: 1 }),
+  );
+  vi.mocked(sync.readSyncCases).mockResolvedValue([syncCase()]);
+  render(<SyncSettings conflictsLink="link-1" />);
+  expect(
+    await screen.findByRole("region", { name: "Open conflicts" }),
+  ).toHaveFocus();
 });
 
 test("an earlier conflict is shown read-only and dismissed", async () => {

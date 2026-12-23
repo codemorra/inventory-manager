@@ -22,7 +22,13 @@ function RouterDraftGuard({
   onDiscard,
 }: UnsavedTableChangesProps) {
   const { t } = useTranslation();
-  const blocker = useBlocker(dirty || saving);
+  const blocker = useBlocker(
+    ({ currentLocation, nextLocation }) =>
+      (dirty || saving) &&
+      // A link to another settings section keeps the drafts, as the tabs do.
+      (context !== "settings" ||
+        currentLocation.pathname !== nextLocation.pathname),
+  );
   const prefix = context === "settings" ? "settings.leave" : "table.edit";
   if (blocker.state !== "blocked") return null;
   return (

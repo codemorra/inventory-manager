@@ -898,6 +898,7 @@
       "unsupported-requires": "Die Daten des Servers nutzen Funktionen, die diese Anwendung noch nicht unterstützt. Aktualisiere diese Anwendung; deine Arbeit auf diesem Gerät geht weiter."
     },
     "indicator": {
+      "open": "Synchronisationseinstellungen öffnen",
       "synchronized": "Synchronisiert",
       "syncing": "Synchronisiere…",
       "offline": "Offline",
@@ -939,7 +940,8 @@
       "close": "Schließen",
       "decide": "Entscheiden",
       "deciding": "Wird gespeichert…",
-      "decided": "Entscheidung gespeichert. Sie wird mit dem nächsten Lauf gesendet.",
+      "decided": "Entscheidung gespeichert. Sie wird gesendet…",
+      "resolved": "Konflikt gelöst.",
       "dismiss": "Verwerfen",
       "dismissing": "Wird verworfen…",
       "dismissed": "Früheren Konflikt verworfen.",
