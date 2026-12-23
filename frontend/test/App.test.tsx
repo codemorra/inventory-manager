@@ -9,6 +9,11 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 
+// The navigation polls the sync status; these views show no sync state.
+vi.mock("../src/services/sync", async (original) => ({
+  ...(await original<object>()),
+  readSyncStatus: vi.fn(() => new Promise(() => {})),
+}));
 vi.mock("../src/services/inventories", async (original) => ({
   ...(await original<object>()),
   getInventories: vi.fn().mockResolvedValue([

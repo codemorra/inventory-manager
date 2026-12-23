@@ -45,6 +45,21 @@ PREVIEW_LIFETIME = 30 * 60
 # Waiting for the server to back up and activate a replacement.
 POLL_START, POLL_MAX = 1.0, 10.0
 MAX_NUMBER = 2**53 - 1
+# The local object's own name (file name of an attachment) and its inventory's name, so a report
+# can be found in the app; an object reported by an attachment's hash has neither.
+REPORT_LABELS = {
+    "group": "SELECT name, NULL FROM inventory_groups WHERE id = ?",
+    "inventory": "SELECT name, NULL FROM inventories WHERE id = ?",
+    "template": "SELECT name, NULL FROM inventory_templates WHERE id = ?",
+    "field": """SELECT f.name, i.name FROM inventory_fields f LEFT JOIN inventories i ON i.id = f.inventory_id
+        WHERE f.id = ?""",
+    "option": """SELECT o.name, i.name FROM inventory_field_options o LEFT JOIN inventory_fields f ON f.id = o.field_id
+        LEFT JOIN inventories i ON i.id = f.inventory_id WHERE o.id = ?""",
+    "item": """SELECT NULL, i.name FROM inventory_items t LEFT JOIN inventories i ON i.id = t.inventory_id
+        WHERE t.id = ?""",
+    "attachment": """SELECT a.filename, i.name FROM inventory_attachments a
+        LEFT JOIN inventories i ON i.id = a.inventory_id WHERE a.id = ?""",
+}
 logger = logging.getLogger("inventory_local.sync")
 
 
@@ -558,7 +573,8 @@ class SyncControl:
 
     async def cases(self) -> list[dict[str, Any]]:
         """Every stored case with its document; ``earlier`` marks those of another binding (or none),
-        ``resolution`` the latest decision sent or waiting to be sent (``resolutions.latest``)."""
+        ``resolution`` the latest decision sent or waiting to be sent (``resolutions.latest``),
+        ``objects`` the confirmed documents it names (``resolutions.context``)."""
 
         def read(connection: Connection) -> list[dict[str, Any]]:
             current = state.binding(connection)
@@ -571,9 +587,30 @@ class SyncControl:
                 "account_data": {"id": row["account_data_id"], "generation": row["generation"]},
                 "earlier": current is None
                 or (row["account_data_id"], row["generation"]) != (current.account_data_id, current.generation),
-                "document": state.parse(row["document"]),
+                "document": (document := state.parse(row["document"])),
                 "resolution": decided.get(row["id"]),
+                "objects": resolutions.context(connection, document),
             } for row in rows]
+
+        return await asyncio.to_thread(self._read, read)
+
+    async def integrity_reports(self) -> list[dict[str, Any]]:
+        """Local objects that cannot be published as they are, with the problem and its detail."""
+
+        def read(connection: Connection) -> list[dict[str, Any]]:
+            rows = connection.exec_driver_sql(
+                """SELECT kind, object_id, problem, detail, reported_at FROM sync_integrity_reports
+                ORDER BY reported_at, kind, object_id, problem"""
+            ).mappings().all()
+            reports = []
+            for row in rows:
+                label = connection.exec_driver_sql(REPORT_LABELS[row["kind"]], (row["object_id"],)).first()
+                reports.append({
+                    "kind": row["kind"], "id": row["object_id"], "problem": row["problem"], "detail": row["detail"],
+                    "reported_at": row["reported_at"],
+                    "name": label[0] if label else None, "inventory": label[1] if label else None,
+                })
+            return reports
 
         return await asyncio.to_thread(self._read, read)
 

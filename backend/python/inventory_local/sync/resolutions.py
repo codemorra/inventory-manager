@@ -20,7 +20,7 @@ from inventory_domain.identity import new_id, timestamp
 from inventory_domain.sync import cases
 from inventory_domain.sync.canonical import canonical_text, content_hash
 from inventory_domain.sync.order import key_between
-from inventory_domain.sync.projection import Document
+from inventory_domain.sync.projection import UUID, Document
 
 from . import state
 
@@ -92,6 +92,46 @@ def choices(connection: Connection, case: Mapping[str, Any]) -> list[dict[str, A
             "choice": choice, "numbers": resolution.get("numbers", {}),
             **({"new_ids": resolution["new_ids"], "order_key": resolution["order_key"]} if choice == "both" else {}),
         })
+    return found
+
+
+def _ids(value: object, found: set[str]) -> None:
+    if isinstance(value, str):
+        if UUID.match(value):
+            found.add(value)
+    elif isinstance(value, dict):
+        for key, member in value.items():
+            _ids(key, found)
+            _ids(member, found)
+    elif isinstance(value, list):
+        for member in value:
+            _ids(member, found)
+
+
+def context(connection: Connection, case: Mapping[str, Any]) -> dict[str, Document]:
+    """The confirmed documents a case names, with their structural parents and the fields of named
+    rows, for showing it: names of objects and fields, field types, options and attachment file
+    names. A deleted object is shown by its kept prior document, when there is one."""
+    pending: set[str] = set()
+    _ids(dict(case), pending)
+    found: dict[str, Document] = {}
+    looked: set[str] = set()
+    while pending:
+        # One query per round of IDs; a round adds the parents of what it found.
+        wanted = sorted(pending)[:500]
+        pending.difference_update(wanted)
+        looked.update(wanted)
+        rows = connection.exec_driver_sql(
+            f"SELECT object_id, document, prior_document FROM sync_base WHERE object_id IN ({', '.join('?' * len(wanted))})",
+            tuple(wanted),
+        )
+        for object_id, text, prior in rows:
+            document = state.parse(prior if prior is not None else text)
+            found[object_id] = document
+            # A row's fields too, so its values can be shown with their names and types.
+            related = [document.get(key) for key in ("inventory_id", "field_id", "item_id")]
+            related += list(document["cells"]) if isinstance(document.get("cells"), dict) else []
+            pending.update(key for key in related if isinstance(key, str) and key not in looked)
     return found
 
 
