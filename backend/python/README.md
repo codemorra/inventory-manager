@@ -601,11 +601,18 @@ one.
   restoring brings back the inventory with the edited rows and what they reference. Prior documents
   are dropped once no change is pending. Remote apply marks nothing. Absence from a page or
   snapshot never deletes.
-- **Batches** hold at most `max_batch_objects` objects and `max_message_bytes`: live changes in
-  kind order (an item with its new attachments), then deletions children first (a deleted item with
-  its attachments). An object that exceeds one batch with its attachments is reported (`batch-limit`)
-  and held back; if it is a deletion, the deletions after it wait too, because its parents cannot be
-  deleted without it. A local object is
+- **Batches** (`sync/units.py`) hold at most `max_batch_objects` objects and `max_message_bytes`:
+  live changes in kind order (an item with its new attachments), then deletions children first. An
+  object that exceeds one batch with its attachments is reported (`batch-limit`) and held back. The
+  server refuses a batch after which a live object refers to a deleted one, so a deletion goes out
+  only when no live confirmed object outside it needs what it deletes. If such an object is held back
+  here, the deletion waits. If the server kept it against this device's proposal (in a case), the
+  deletion is withdrawn: everything it covers returns to the confirmed state, and the user decides
+  the case and deletes again. If this device had not seen it when deleting (a new row, value or
+  group assignment), its base without the reference is sent along, so the server opens a `deletion`
+  case. An object and everything deleted under it go out together; only a deletion larger than one
+  batch is split, rows with their attachments first and those changed elsewhere before all others. A
+  local object is
   projected from its rows plus the members of its base this version does not know, byte-exact. An
   `ok` answer is stored and clears every mark not changed again since the batch was built (a
   newer change keeps the proposed document as its edit base). A proposal the server withheld into

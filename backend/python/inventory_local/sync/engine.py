@@ -17,7 +17,7 @@ Local work continues in every case.
 import logging
 from collections.abc import Callable, Collection, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +38,7 @@ from .client import FileRefused, SyncClient, Unauthorized
 from .originals import OriginalMissing
 from .projection import PROJECTION_PROBLEMS, TABLES, Unpublishable, project, project_reported
 from .transport import Transport, TransportError
+from .units import Entry, Unit, deletion_units
 
 # Capabilities this version supports beyond contract 1.
 CAPABILITIES: tuple[str, ...] = ()
@@ -74,30 +75,6 @@ class RunResult:
     downloaded: int = 0
     cases: int = 0
     retry_after: float | None = None
-
-
-@dataclass(slots=True)
-class _Entry:
-    mark: state.Mark
-    document: Document
-    override: Document | None
-    # Prior documents of the objects the change references (``state.keep_prior``), sent as overrides.
-    dependencies: dict[str, Document] = field(default_factory=dict)
-
-    def size(self) -> int:
-        overrides = ([] if self.override is None else [self.override]) + list(self.dependencies.values())
-        return len(canonical_text(self.document)) + sum(len(canonical_text(doc)) for doc in overrides)
-
-
-@dataclass(slots=True)
-class _Unit:
-    entries: list[_Entry] = field(default_factory=list)
-
-    def objects(self) -> int:
-        return sum(1 + (entry.override is not None) + len(entry.dependencies) for entry in self.entries)
-
-    def size(self) -> int:
-        return sum(entry.size() for entry in self.entries)
 
 
 def _live_attachment(document: Document) -> bool:
@@ -586,28 +563,29 @@ class SyncEngine:
         verified = {
             key for key in candidates if files.verified(self.directory, key[0], key[1], key[2])
         }
-        returning = self._read(lambda c: returning_attachments(c, self._outdated_attachments(c, horizon), self.supported))
-        with self.provided(returning, kept=()):
-            return self._write(lambda c: self._persist_batch(c, horizon, verified))
+        while True:
+            built, returning = self._write(lambda c: self._persist_batch(c, horizon, verified))
+            if returning:
+                self._return(returning)
+            if built is not None or not returning:
+                return built
 
-    def _outdated_attachments(self, connection: Connection, horizon: int) -> list[tuple[str, str]]:
-        """The attachments whose mark ``_entries`` will clear although their base advanced meanwhile.
+    def _return(self, marks: list[state.Mark]) -> None:
+        """Clear marks whose change is not sent and bring their objects to the confirmed state, in one
+        transaction, with the originals of returning attachments provided first. An object changed
+        again meanwhile keeps its mark and content."""
+        objects = [(mark.kind, mark.object_id) for mark in marks]
 
-        A change made before the batch is built only takes objects from this list: it moves their mark
-        past ``horizon``.
-        """
-        found = []
-        for mark in state.marks(connection, horizon):
-            if mark.kind != "attachment" or mark.edit_base is None:
-                continue
-            real = None if mark.edit_base.get("absent") is True else mark.edit_base
-            try:
-                document = project(connection, mark.kind, mark.object_id, real, self.supported)
-            except Unpublishable:
-                continue
-            if document is not None and _unchanged(connection, document, real):
-                found.append((mark.kind, mark.object_id))
-        return found
+        def work(connection: Connection) -> None:
+            cleared = [
+                (mark.kind, mark.object_id) for mark in marks
+                if state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
+            ]
+            self.result.applied += reconcile(connection, cleared, self.supported)
+            state.drop_priors(connection)
+
+        with self.provided(self._read(lambda c: returning_attachments(c, objects, self.supported)), kept=()):
+            self._write(work)
 
     def _attachment_candidates(self, connection: Connection, horizon: int) -> set[tuple[str, str, int]]:
         found = set()
@@ -622,19 +600,21 @@ class SyncEngine:
                 found.add((mark.object_id, row.sha256, row.byte_size))
         return found
 
-    def _entries(self, connection: Connection, horizon: int) -> tuple[list[_Entry], list[tuple[str, str]]]:
+    def _entries(self, connection: Connection, horizon: int) -> tuple[list[Entry], list[state.Mark]]:
         """The changes to send; clears the marks of unchanged objects.
 
         Returns:
-            The changes, and the objects whose mark was cleared although their base advanced while they
-            were marked: the caller writes the confirmed state that remote apply kept from them.
+            The changes, and the still marked objects that are unchanged although their base advanced
+            while they were marked: remote apply kept the confirmed state from them (``_return``).
         """
         entries = []
-        outdated: list[tuple[str, str]] = []
+        outdated: list[state.Mark] = []
 
         def clear(mark: state.Mark) -> None:
-            if state.clear_mark(connection, mark.kind, mark.object_id, mark.counter) and mark.edit_base is not None:
-                outdated.append((mark.kind, mark.object_id))
+            if mark.edit_base is not None:
+                outdated.append(mark)
+            else:
+                state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
 
         priors = state.prior_documents(connection)
         for mark in state.marks(connection, horizon):
@@ -653,19 +633,16 @@ class SyncEngine:
             if _unchanged(connection, document, real):
                 clear(mark)
                 continue
-            entries.append(_Entry(
+            entries.append(Entry(
                 mark, document, base if mark.edit_base is not None else None, _dependencies(document, real, priors),
             ))
         return entries, outdated
 
-    def _units(self, connection: Connection, entries: list[_Entry], verified: set[tuple[str, str, int]]) -> list[_Unit]:
-        """Batch units in send order: live changes by kind (an item with its new attachments), then
-        deletions children first (a deleted item with its deleted attachments: the server refuses a
-        deleted attachment whose live row still names it)."""
-        live = [entry for entry in entries if entry.document.get("deleted") is not True]
-        dead = [entry for entry in entries if entry.document.get("deleted") is True]
-        items = {entry.document["id"]: _Unit([entry]) for entry in live if entry.document["kind"] == "item"}
-        units: list[_Unit] = []
+    def _live_units(self, connection: Connection, live: list[Entry], verified: set[tuple[str, str, int]]) -> list[Unit]:
+        """The units of live changes by kind (an item with its new attachments), without those an original
+        is missing for."""
+        items = {entry.document["id"]: Unit([entry]) for entry in live if entry.document["kind"] == "item"}
+        units: list[Unit] = []
         for entry in live:
             kind = entry.document["kind"]
             if kind == "item":
@@ -673,7 +650,7 @@ class SyncEngine:
             elif kind == "attachment" and entry.document["item_id"] in items:
                 items[entry.document["item_id"]].entries.append(entry)
             else:
-                units.append(_Unit([entry]))
+                units.append(Unit([entry]))
         sendable = []
         for unit in units:
             missing = [
@@ -688,36 +665,33 @@ class SyncEngine:
                 )
             if not missing:
                 sendable.append(unit)
-        dead.sort(key=lambda entry: (-state.KINDS.index(entry.document["kind"]), entry.document["id"]))
-        deleted_items = {entry.document["id"]: _Unit([entry]) for entry in dead if entry.document["kind"] == "item"}
-        deletions: list[_Unit] = []
-        for entry in dead:
-            kind, object_id = entry.document["kind"], entry.document["id"]
-            if kind == "item":
-                deletions.append(deleted_items[object_id])
-                continue
-            # A deleted attachment keeps its row's ID.
-            row = connection.exec_driver_sql(
-                "SELECT item_id FROM inventory_attachments WHERE id = ?", (object_id,)
-            ).scalar() if kind == "attachment" else None
-            if row in deleted_items:
-                deleted_items[row].entries.append(entry)
-            else:
-                deletions.append(_Unit([entry]))
-        return sendable + deletions
+        return sendable
 
-    def _persist_batch(self, connection: Connection, horizon: int, verified: set[tuple[str, str, int]]) -> state.Operation | None:
+    def _persist_batch(
+        self, connection: Connection, horizon: int, verified: set[tuple[str, str, int]],
+    ) -> tuple[state.Operation | None, list[state.Mark]]:
+        """Persist the next batch, if anything can be sent.
+
+        Returns:
+            The operation, and the marks whose objects return to the confirmed state (``_return``).
+        """
         current = state.binding(connection)
-        entries, outdated = self._entries(connection, horizon)
-        if outdated:
-            self.result.applied += reconcile(connection, outdated, self.supported)
-        state.drop_priors(connection)
-        units = self._units(connection, entries, verified)
         limit_objects = self.limits["max_batch_objects"]
         limit_bytes = self.limits["max_message_bytes"] - ENVELOPE
-        chosen: list[_Entry] = []
+        entries, returning = self._entries(connection, horizon)
+        state.drop_priors(connection)
+        live = [entry for entry in entries if entry.document.get("deleted") is not True]
+        deletions, withdrawn = deletion_units(
+            connection, [entry for entry in entries if entry.document.get("deleted") is True],
+            {entry.id: entry.document for entry in live}, self.supported, limit_objects, limit_bytes,
+        )
+        returning += [entry.mark for entry in withdrawn]
+        units = self._live_units(connection, live, verified) + deletions
+        chosen: list[Entry] = []
         objects = size = 0
         for unit in units:
+            if not unit.needs <= {entry.id for entry in chosen}:
+                continue
             if unit.objects() > limit_objects or unit.size() > limit_bytes:
                 for entry in unit.entries:
                     connection.exec_driver_sql(
@@ -725,9 +699,6 @@ class SyncEngine:
                         VALUES (?, ?, 'batch-limit', ?, ?)""",
                         (entry.mark.kind, entry.mark.object_id, "The object with its attachments exceeds one batch.", timestamp()),
                     )
-                if unit.entries[0].document.get("deleted") is True:
-                    # The later deletions may be its parents, which the server refuses without it.
-                    break
                 continue
             if objects + unit.objects() > limit_objects or size + unit.size() > limit_bytes:
                 break
@@ -735,7 +706,7 @@ class SyncEngine:
             objects += unit.objects()
             size += unit.size()
         if not chosen:
-            return None
+            return None, returning
         payload: dict[str, Any] = {"type": "batch", "base_position": current.position}
         overrides = {entry.document["id"]: entry.override for entry in chosen if entry.override is not None}
         changed = {entry.document["id"] for entry in chosen}
@@ -770,7 +741,7 @@ class SyncEngine:
         connection.exec_driver_sql("UPDATE sync_binding SET last_sequence = ?", (sequence,))
         built = state.Operation(sequence, state.parse(canonical_text(payload)), digest, "pending", None)
         self.fault("persisted")
-        return built
+        return built, returning
 
     def _reconcile(self) -> None:
         """Let objects of answered operations follow the confirmed state once the feed is applied; the

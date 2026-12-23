@@ -582,8 +582,8 @@ class SyncClientTests:
         original = device.transport.request
 
         def limited(method, path, *, headers=None, body=None, limit):
-            if path == "/api/v1/sync/operations":
-                sent.append([change["id"] for change in json.loads(body)["payload"]["changes"]])
+            if path == "/api/v1/sync/operations" and (payload := json.loads(body)["payload"])["type"] == "batch":
+                sent.append([change["id"] for change in payload["changes"]])
             response = original(method, path, headers=headers, body=body, limit=limit)
             if path != "/api/v1/sync/hello":
                 return response
@@ -628,7 +628,7 @@ class SyncClientTests:
         self.assertEqual(self.b.run().outcome, "synchronized")
         self.assertGreater(len(sent), 3)
         self.assertLessEqual(max(map(len, sent)), 4)
-        self.assertEqual(sent[-1][-1], inventory)
+        self.assertIn(inventory, sent[-1])
         for item, staged in rows.items():
             self.assertTrue(any({item, *staged} <= set(batch) for batch in sent))
         self.a.run()
@@ -654,6 +654,150 @@ class SyncClientTests:
         self.a.run()
         self.assert_settled()
         self.assertEqual(self.a.call("GET", "/inventories"), [])
+
+    # Deletions of objects the server still needs
+
+    def assert_deletion_case(self, root: str) -> dict:
+        """One open case for the deletion of ``root``; both devices are settled and still show the object."""
+        self.assertEqual(self.b.binding().state, "active")
+        self.a.run()
+        self.assert_settled()
+        (case,) = self.b.cases()
+        self.assertEqual((case["kind"], case["deleted_by"], case["root"]["id"]), ("deletion", "proposed", root))
+        self.assertEqual(self.a.cases(), [case])
+        self.assertNotIn('"deleted":true', self.server_documents()[root])
+        return case
+
+    def decide(self, device: Device, case: dict, choice: str) -> None:
+        device.call("POST", f"/sync/cases/{case['id']}/resolution", {
+            "case_version": case["version"], "choice": choice, "numbers": {},
+        }, 202)
+        self.assertEqual(device.run().outcome, "synchronized")
+        self.a.run()
+        self.b.run()
+        self.assert_settled()
+
+    def test_an_inventory_deleted_here_that_got_a_new_row_is_a_deletion_case(self) -> None:
+        inventory, text_field, files, _item, staged = self.row_with_file()
+        self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.b.originals.cleanup()
+        new = self.a.upload(inventory, files, b"new bytes")
+        added = self.a.call("POST", f"/inventories/{inventory}/items", {"values": [
+            {"field_id": text_field, "value": "new"}, {"field_id": files, "value": [new]},
+        ]}, 201)["id"]
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        case = self.assert_deletion_case(inventory)
+        self.assertIn(added, {unit["object"]["id"] for unit in case["confirmed"]})
+        self.assertEqual(len(self.b.call("GET", f"/inventories/{inventory}/items")), 2)
+        for attachment, content in ((staged, b"original bytes"), (new, b"new bytes")):
+            self.assertEqual((self.b.paths.attachments / f"{attachment}.blob").read_bytes(), content)
+        self.decide(self.b, case, "proposed")
+        self.assertEqual((self.a.call("GET", "/inventories"), self.b.call("GET", "/inventories")), ([], []))
+
+    def delete_field(self, device: Device, inventory: str, field: str) -> None:
+        revision = device.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        device.call("DELETE", f"/inventories/{inventory}/fields/{field}", {"expected_revision": revision}, 204)
+
+    def test_a_field_deleted_here_that_got_a_new_value_is_a_deletion_case(self) -> None:
+        inventory, _text, _files, item, _staged = self.row_with_file()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.delete_field(self.b, inventory, note)
+        self.save(self.a, inventory, item, {note: "from a"})
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        case = self.assert_deletion_case(note)
+        self.assertEqual(self.row(self.b, inventory, item)[1][note], "from a")
+        self.decide(self.b, case, "proposed")
+        self.assertNotIn(note, self.row(self.a, inventory, item)[1])
+
+    def test_a_group_deleted_here_that_got_an_inventory_is_a_deletion_case(self) -> None:
+        inventory, _text, _files = self.bind_both()
+        group = self.a.call("POST", "/inventory-groups", {"name": "Home"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.b.call("DELETE", f"/inventory-groups/{group}", status=204)
+        revision = self.a.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        self.a.call("PATCH", f"/inventories/{inventory}", {"group_id": group, "expected_revision": revision})
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        case = self.assert_deletion_case(group)
+        self.assertEqual(self.b.call("GET", f"/inventories/{inventory}")["group_id"], group)
+        self.decide(self.b, case, "proposed")
+        self.assertIsNone(self.a.call("GET", f"/inventories/{inventory}")["group_id"])
+
+    def test_a_field_deleted_with_a_row_that_was_edited_elsewhere_returns_with_the_row(self) -> None:
+        inventory, text_field, _files, item, _staged = self.row_with_file()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        self.save(self.a, inventory, item, {note: "kept"})
+        self.a.run()
+        self.b.run()
+        self.remove(self.b, inventory, item)
+        self.delete_field(self.b, inventory, note)
+        self.save(self.a, inventory, item, {text_field: "from a"})
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assert_deletion_case(item)
+        _, shown = self.row(self.b, inventory, item)
+        self.assertEqual((shown[text_field], shown[note]), ("from a", "kept"))
+
+    def test_a_group_deleted_with_an_inventory_that_was_edited_elsewhere_returns_with_it(self) -> None:
+        inventory, _text, _files = self.bind_both()
+        group = self.a.call("POST", "/inventory-groups", {"name": "Home"}, 201)["id"]
+        revision = self.a.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        self.a.call("PATCH", f"/inventories/{inventory}", {"group_id": group, "expected_revision": revision})
+        self.a.run()
+        self.b.run()
+        self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.b.call("DELETE", f"/inventory-groups/{group}", status=204)
+        self.rename(self.a, inventory, "Workshop")
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assert_deletion_case(inventory)
+        shown = self.b.call("GET", f"/inventories/{inventory}")
+        self.assertEqual((shown["name"], shown["group_id"]), ("Workshop", group))
+
+    def test_a_large_inventory_deletion_returns_with_a_row_edited_elsewhere(self) -> None:
+        inventory, rows = self.rows_with_files(3, 2)
+        ((text_field,),) = self.a.sql("SELECT id FROM inventory_fields WHERE name = 'Name'")
+        for item in rows:
+            with self.subTest(item=list(rows).index(item)):
+                self.save(self.a, inventory, item, {text_field: "from a"})
+                self.a.run()
+                sent = self.limit_batches(self.b, 4)
+                self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+                self.b.originals.cleanup()
+                self.assertEqual(self.b.run().outcome, "synchronized")
+                self.assertEqual([set(batch) for batch in sent], [{item, *rows[item]}], "the edited row goes first")
+                self.a.run()
+                self.assert_settled()
+                case = next(case for case in self.b.cases() if case["status"] == "open")
+                self.assertEqual((case["kind"], case["root"]["id"]), ("deletion", item))
+                self.assertEqual(len(self.b.call("GET", f"/inventories/{inventory}/items")), 3)
+                for staged in set().union(*rows.values()):
+                    self.assertTrue((self.b.paths.attachments / f"{staged}.blob").exists())
+                self.decide(self.b, case, "confirmed")
+
+    def test_a_field_deletion_waits_for_a_row_that_is_held_back(self) -> None:
+        inventory, text_field, files, item, staged = self.row_with_file()
+        new = self.b.upload(inventory, files, b"new")
+        original = self.b.paths.attachments / f"{new}.blob"
+        content = original.read_bytes()
+        original.unlink()
+        self.save(self.b, inventory, item, {files: [staged, new]})
+        self.delete_field(self.b, inventory, text_field)
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.sql("SELECT object_id, problem FROM sync_integrity_reports"), [(new, "original-missing")])
+        self.assertEqual(self.b.sql("SELECT object_id FROM sync_marks WHERE kind = 'field'"), [(text_field,)])
+        self.assertNotIn('"deleted":true', self.server_documents()[text_field])
+        original.write_bytes(content)
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_settled()
+        self.assertIn('"deleted":true', self.server_documents()[text_field])
+        self.assertEqual(self.b.cases(), [])
 
     # Ambiguous commits and aborts
 
