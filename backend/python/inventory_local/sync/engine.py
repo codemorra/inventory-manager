@@ -586,8 +586,20 @@ class SyncEngine:
                 found.add((mark.object_id, row.sha256, row.byte_size))
         return found
 
-    def _entries(self, connection: Connection, horizon: int) -> list[_Entry]:
+    def _entries(self, connection: Connection, horizon: int) -> tuple[list[_Entry], list[tuple[str, str]]]:
+        """The changes to send; clears the marks of unchanged objects.
+
+        Returns:
+            The changes, and the objects whose mark was cleared although their base advanced while they
+            were marked: the caller writes the confirmed state that remote apply kept from them.
+        """
         entries = []
+        outdated: list[tuple[str, str]] = []
+
+        def clear(mark: state.Mark) -> None:
+            if state.clear_mark(connection, mark.kind, mark.object_id, mark.counter) and mark.edit_base is not None:
+                outdated.append((mark.kind, mark.object_id))
+
         priors = state.prior_documents(connection)
         for mark in state.marks(connection, horizon):
             base = mark.edit_base if mark.edit_base is not None else state.base_document(connection, mark.kind, mark.object_id)
@@ -600,17 +612,17 @@ class SyncEngine:
                     (mark.kind, mark.object_id, *PROJECTION_PROBLEMS),
                 ).first()
                 if reported is None:
-                    state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
+                    clear(mark)
                 continue
             unchanged = real is not None and canonical_text(document) == canonical_text(real)
             unknown_deleted = real is None and document.get("deleted") is True
             if unchanged or unknown_deleted:
-                state.clear_mark(connection, mark.kind, mark.object_id, mark.counter)
+                clear(mark)
                 continue
             entries.append(_Entry(
                 mark, document, base if mark.edit_base is not None else None, _dependencies(document, real, priors),
             ))
-        return entries
+        return entries, outdated
 
     def _units(self, connection: Connection, entries: list[_Entry], verified: set[tuple[str, str, int]]) -> list[_Unit]:
         """Batch units in send order: live changes by kind (an item with its new attachments), then
@@ -646,7 +658,11 @@ class SyncEngine:
 
     def _persist_batch(self, connection: Connection, horizon: int, verified: set[tuple[str, str, int]]) -> state.Operation | None:
         current = state.binding(connection)
-        units = self._units(connection, self._entries(connection, horizon), verified)
+        entries, outdated = self._entries(connection, horizon)
+        if outdated:
+            self.result.applied += reconcile(connection, outdated, self.supported)
+        state.drop_priors(connection)
+        units = self._units(connection, entries, verified)
         limit_objects = self.limits["max_batch_objects"]
         limit_bytes = self.limits["max_message_bytes"] - ENVELOPE
         chosen: list[_Entry] = []

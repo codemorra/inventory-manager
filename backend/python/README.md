@@ -591,7 +591,9 @@ one.
   document whose `requires` names a capability this version lacks locks the binding
   (`unsupported-requires`) without moving the position. A marked object is not overwritten: its
   base advances and the document the local change was made on stays as edit base, sent as `base`
-  override with the next batch so the server merges against it (also after a snapshot). A
+  override with the next batch so the server merges against it (also after a snapshot). If the
+  object turns out unchanged against its edit base (saved without a change, or changed back), the
+  mark is cleared and the row follows the confirmed state in the same transaction. A
   tombstone that replaces a live base while local changes are pending keeps that base as prior
   document; a batch sends the prior document of every object its changes reference (structural
   parents, the group, cell fields and IDs in cells, transitively) as `base` override too, so a row
