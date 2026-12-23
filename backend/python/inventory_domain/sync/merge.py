@@ -460,6 +460,23 @@ class _Merge:
             return doc
         return {**doc, "last_assigned_id": marks[1]}
 
+    def raise_marks(self) -> None:
+        """Keep the high-water marks at or above every number assigned since the base, so no later number is a
+        duplicate."""
+        fields = [i for i in self.ids if self.kinds[i] == "field" and _live(self.merged.get(i))
+                  and self.merged[i].get("field_type") == "id"]
+        for i in self.ids:
+            if not fields or self.kinds[i] != "item" or not _live(self.merged.get(i)):
+                continue
+            cells, before = _cells(self.merged[i]), _cells(self.b[i])
+            for field_id in fields:
+                number = cells.get(field_id)
+                if (
+                    isinstance(number, int) and not isinstance(number, bool) and number != before.get(field_id)
+                    and number > self.merged[field_id]["last_assigned_id"]
+                ):
+                    self.merged[field_id] = {**self.merged[field_id], "last_assigned_id": number}
+
     def finish(self) -> MergeResult:
         for (object_id, path) in self.withheld:
             if not path:
@@ -472,6 +489,7 @@ class _Merge:
             c, p = self.c[i], self.p[i]
             if self.kinds[i] == "field" and _live(c) and _live(p) and (self.b[i] is None or (i, ()) in self.withheld):
                 self.merged[i] = self.with_mark(c, p)
+        self.raise_marks()
         self.check()
         cases = sorted(self.cases.values(), key=lambda case: (CASE_ORDER.index(case["kind"]), self._case_id(case)))
         for case in cases:

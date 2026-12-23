@@ -351,7 +351,9 @@ withheld (a new item completely, an existing item's number cell only) in a
 Only a number the proposed side assigned and the merge took counts as
 proposed.
 Numbers that neither side changed since the base are never checked, so
-historical duplicates stay valid.
+historical duplicates stay valid. The merged high-water mark of a field is at
+least every number a merged item got since the base, so none is assigned a
+second time.
 
 ### 9.5 Integrity
 
