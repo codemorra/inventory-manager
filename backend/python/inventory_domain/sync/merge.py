@@ -328,7 +328,7 @@ class _Merge:
                 p = self.without_withheld(i, p)
                 if c is None:
                     self.merged[i] = p
-                elif not self.documents_equal(c, p):
+                elif not self.documents_equal(self.with_mark(c, p), self.with_mark(p, c)):
                     self.case("creation", i, object=self.ref(i), confirmed=c)
                     self.withhold((i, ()), ("creation", i))
             elif _deleted(c):
@@ -452,6 +452,14 @@ class _Merge:
                     self.withhold((i, ()), self.withheld[unit])
                     break
 
+    @staticmethod
+    def with_mark(doc: Document, other: Document | None) -> Document:
+        """A field with the larger high-water mark of two documents, so both sides' numbers stay reserved."""
+        marks = [side.get("last_assigned_id") if _live(side) else None for side in (doc, other)]
+        if doc.get("kind") != "field" or not all(isinstance(mark, int) for mark in marks) or marks[0] >= marks[1]:
+            return doc
+        return {**doc, "last_assigned_id": marks[1]}
+
     def finish(self) -> MergeResult:
         for (object_id, path) in self.withheld:
             if not path:
@@ -459,6 +467,11 @@ class _Merge:
                     self.merged.pop(object_id, None)
                 else:
                     self.merged[object_id] = self.c[object_id]
+        for i in self.ids:
+            # Neither a withheld field nor one both sides created conflicts in its mark (:meth:`members`).
+            c, p = self.c[i], self.p[i]
+            if self.kinds[i] == "field" and _live(c) and _live(p) and (self.b[i] is None or (i, ()) in self.withheld):
+                self.merged[i] = self.with_mark(c, p)
         self.check()
         cases = sorted(self.cases.values(), key=lambda case: (CASE_ORDER.index(case["kind"]), self._case_id(case)))
         for case in cases:

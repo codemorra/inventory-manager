@@ -236,6 +236,58 @@ def _restore(case: Mapping[str, Any], state: _State) -> None:
             state.set(object_id, path, unit["base"])
 
 
+def _raise_marks(state: _State) -> None:
+    """Keep the high-water marks of the automatic numbers the changes touch at or above their confirmed
+    value and every number a changed row holds, so no later number is a duplicate."""
+    marks: dict[str, int] = {}
+    for doc in list(state.changed.values()):
+        if not _live(doc):
+            continue
+        if doc["kind"] == "field":
+            before = state.documents.get(doc["id"])
+            marks[doc["id"]] = max(marks.get(doc["id"], 0), before["last_assigned_id"] if _live(before) else 0)
+        for field_id, value in _cells(doc).items():
+            if isinstance(value, int) and not isinstance(value, bool):
+                marks[field_id] = max(marks.get(field_id, 0), value)
+    for field_id, mark in marks.items():
+        field = state.get(field_id)
+        if _live(field) and field.get("field_type") == "id" and field["last_assigned_id"] < mark:
+            state.put(field | {"last_assigned_id": mark})
+
+
+def _renumber_taken(case: Mapping[str, Any], state: _State, numbers: Numbers) -> None:
+    """Give a row the decision adds, brings back or changes the next number where another row holds its
+    number. Rows restored together keep equal numbers they had before (historical duplicates)."""
+    bases: dict[tuple[str, str], object] = {}
+    for unit in case.get("deleted", []):
+        object_id, path = unit["object"]["id"], unit["path"]
+        if path[:1] == ["cells"]:
+            bases[object_id, path[1]] = unit["base"]
+        elif not path:
+            bases |= {(object_id, field_id): value for field_id, value in _cells(unit["base"]).items()}
+    changed = [doc for _, doc in sorted(state.changed.items()) if _live(doc) and doc["kind"] == "item"]
+    touched = {
+        field_id for item in changed for field_id in _cells(item) if (state.get(field_id) or {}).get("field_type") == "id"
+    }
+    if not touched:
+        return
+    holders: dict[tuple[str, str], set[str]] = {}
+    for item in state.live("item"):
+        for field_id in touched & set(_cells(item)):
+            holders.setdefault((field_id, canonical_text(_cells(item)[field_id])), set()).add(item["id"])
+    for item in changed:
+        before = _cells(state.documents.get(item["id"]))
+        for field_id in sorted(touched & set(_cells(item))):
+            number = _cells(item)[field_id]
+            if _same(before.get(field_id, MISSING), number):
+                continue
+            restored = _same(bases.get((item["id"], field_id), MISSING), number)
+            others = holders[field_id, canonical_text(number)] - {item["id"]}
+            if any(not restored or field_id in _cells(state.documents.get(other)) for other in others):
+                holders[field_id, canonical_text(number)] = others
+                _assign(state, item["id"], field_id, numbers)
+
+
 def _withheld(case: Mapping[str, Any], state: _State) -> None:
     """Apply the withheld changes. Of a whole document whose base the case holds only the members the
     device changed are applied, so an object that is live again keeps its later changes."""
@@ -467,6 +519,8 @@ def resolve(case: Mapping[str, Any], resolution: Mapping[str, Any],
         _release_unbound(state)
         if choice == "proposed" and not (case["kind"] == "deletion" and case["deleted_by"] == "proposed"):
             _check_alternative(case, state)
+        _raise_marks(state)
+        _renumber_taken(case, state, numbers)
         _check_references(state)
     except _Rejected as rejected:
         return {"status": "rejected", "error": rejected.code, **rejected.details}

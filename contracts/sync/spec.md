@@ -297,6 +297,8 @@ field, option, template, item, attachment and then by ID:
      the member with its base, confirmed and proposed value.
 4. `last_assigned_id` of a field never conflicts: the merged value is the
    larger of both sides, so numbers assigned on either side stay reserved.
+   This also holds for a field both sides created and for one whose other
+   changes are withheld.
 5. `order_key` merges like any member: different objects moved on both
    sides all keep their new keys; the same object moved to different keys
    is a `content` case for that object; new objects never move others.
@@ -466,6 +468,14 @@ smallest positive number no live row holds; the high-water mark advances when
 the number exceeds it; a number beyond 2^53 − 1 rejects the resolution with
 `number-exhausted`. A collision whose number no other live row holds any
 more needs no new number.
+
+Whatever the choice, a row it adds, restores or changes gets a new number in
+an `id` field if a row that was live before the resolution holds its number,
+or if any other live row does and the number is not the row's base value in
+`deleted`; rows restored together thus keep numbers they shared before. These
+rows follow in the order of their IDs, after the collisions of the case. No
+resolution lowers `last_assigned_id`: a published field has at least its
+confirmed value and the largest number of the rows the resolution publishes.
 
 The resolution MUST carry in `numbers` (`{item ID: {field ID: number}}`)
 exactly the numbers the device showed; `{}` or no member when none are

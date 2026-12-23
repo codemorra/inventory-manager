@@ -499,6 +499,32 @@ class ResolutionTests(ComparisonFixture):
             self.assertEqual(numbers, {first: 1, third: 2, second: 3})
         self.assertEqual(self.operations(self.b), [])
 
+    def test_a_restored_row_whose_number_was_assigned_again_gets_the_next_one(self) -> None:
+        inventory, text_field, _files = self.bound()
+        number = self.a.call("POST", f"/inventories/{inventory}/fields", {
+            "name": "No", "field_type": "id", "reuse_deleted_ids": True,
+        }, 201)["id"]
+        item = self.item(self.a, inventory, text_field, "x")
+        self.a.run()
+        self.b.run()
+        self.a.call("DELETE", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1}, 204)
+        other = self.item(self.a, inventory, text_field, "new")
+        self.a.run()
+        self.save(self.b, inventory, item, {text_field: "edited"})
+        self.b.run()
+        case_id = self.case(self.b)["id"]
+        offered = {entry["choice"]: entry["numbers"] for entry in self.choices(self.b, case_id)["choices"]}
+        self.assertEqual(offered, {"confirmed": {}, "proposed": {item: {number: 2}}})
+        self.decide(self.b, case_id, "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "edited", number: 2})
+            self.assertEqual(self.values(device, inventory, other), {text_field: "new", number: 1})
+        following = self.item(self.a, inventory, text_field, "following")
+        self.assertEqual(self.values(self.a, inventory, following)[number], 3)
+
     def test_exhausted_numbers_are_reported_per_choice(self) -> None:
         _inventory, number, _first, _second, case_id = self.number_case()
         with closing(connect(self.b.paths.database)) as db:
