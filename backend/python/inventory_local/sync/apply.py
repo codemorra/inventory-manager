@@ -96,6 +96,7 @@ def apply_documents(
     applied = Applied()
     now = timestamp()
     connection.exec_driver_sql("INSERT INTO sync_apply_guard (singleton) VALUES (1)")
+    state.keep_proposed_bases(connection)
     objects = [doc for doc in documents if doc.get("kind") in state.KINDS]
     cases = [doc for doc in documents if doc.get("kind") not in state.KINDS]
     for document in sorted(objects, key=lambda doc: state.KINDS.index(doc["kind"])):
@@ -132,6 +133,7 @@ def _apply_object(
     except Unpublishable:
         local = None
     state.store_base(connection, document)
+    state.settle_proposals(connection, kind, object_id)
     if local is not None and canonical_text(local) == canonical_text(document):
         applied.based += 1
         return

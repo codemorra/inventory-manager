@@ -615,7 +615,8 @@ one.
   local object is
   projected from its rows plus the members of its base this version does not know, byte-exact. An
   `ok` answer is stored and clears every mark not changed again since the batch was built (a
-  newer change keeps the proposed document as its edit base). A proposal the server withheld into
+  newer change keeps the proposed document as its edit base, also when it is made before the rows
+  follow the answer; if the server withheld a new object, a newer change proposes it as new again). A proposal the server withheld into
   a case leaves the confirmed state; the device's rows follow it and the case keeps the
   alternative. If that brings back an attachment, its original is provided first (see "Originals").
 - **Answers**: `missing-file` → upload the listed originals and resend; `busy`, a transport error

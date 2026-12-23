@@ -374,7 +374,6 @@ class SyncEngine:
             "DELETE FROM sync_protected_originals WHERE holder_kind = 'operation' AND holder_id = ?",
             (str(operation.sequence),),
         )
-        state.drop_priors(connection)
         if alternative:
             self.result.applied += write_local(connection, alternative)
 
@@ -633,9 +632,17 @@ class SyncEngine:
             if _unchanged(connection, document, real):
                 clear(mark)
                 continue
-            entries.append(Entry(
-                mark, document, base if mark.edit_base is not None else None, _dependencies(document, real, priors),
-            ))
+            override = mark.edit_base
+            if override is not None and real is not None and (
+                state.base_document(connection, mark.kind, mark.object_id) is None
+            ):
+                # Proposed and withheld into a case, then changed again: the server does not know the
+                # object and refuses a base for it. A deletion needs no proposal, a change is new to it.
+                if document.get("deleted") is True:
+                    clear(mark)
+                    continue
+                override = real = None
+            entries.append(Entry(mark, document, override, _dependencies(document, real, priors)))
         return entries, outdated
 
     def _live_units(self, connection: Connection, live: list[Entry], verified: set[tuple[str, str, int]]) -> list[Unit]:
@@ -678,6 +685,7 @@ class SyncEngine:
         current = state.binding(connection)
         limit_objects = self.limits["max_batch_objects"]
         limit_bytes = self.limits["max_message_bytes"] - ENVELOPE
+        state.keep_proposed_bases(connection)
         entries, returning = self._entries(connection, horizon)
         state.drop_priors(connection)
         live = [entry for entry in entries if entry.document.get("deleted") is not True]
@@ -759,6 +767,8 @@ class SyncEngine:
 
         def work(connection: Connection) -> None:
             self.result.applied += reconcile(connection, answered(connection), self.supported)
+            state.settle_proposals(connection)
+            state.drop_priors(connection)
 
         with self.provided(self._read(returning), kept=()):
             self._write(work)

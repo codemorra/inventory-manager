@@ -139,7 +139,8 @@ def keep_prior(connection: Connection, kind: str, object_id: str) -> None:
     the object's prior document (the first one stays): those changes were made on it."""
     connection.exec_driver_sql(
         """UPDATE sync_base SET prior_document = document WHERE kind = ? AND object_id = ? AND deleted = 0
-        AND prior_document IS NULL AND EXISTS (SELECT 1 FROM sync_marks)""",
+        AND prior_document IS NULL
+        AND (EXISTS (SELECT 1 FROM sync_marks) OR EXISTS (SELECT 1 FROM sync_operation_objects))""",
         (kind, object_id),
     )
 
@@ -155,10 +156,11 @@ def prior_documents(connection: Connection) -> dict[str, Document]:
 
 
 def drop_priors(connection: Connection) -> None:
-    """Drop the prior documents once no local change is pending: later changes cannot reference them."""
+    """Drop the prior documents once no local change is pending and every proposed object follows the
+    confirmed state (``settle_proposals``): later changes cannot reference them."""
     connection.exec_driver_sql(
         """UPDATE sync_base SET prior_document = NULL WHERE prior_document IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM sync_marks)"""
+        AND NOT EXISTS (SELECT 1 FROM sync_marks) AND NOT EXISTS (SELECT 1 FROM sync_operation_objects)"""
     )
 
 
@@ -185,6 +187,29 @@ def keep_edit_base(connection: Connection, kind: str, object_id: str, document: 
     connection.exec_driver_sql(
         "UPDATE sync_marks SET edit_base = ? WHERE kind = ? AND object_id = ? AND edit_base IS NULL",
         (canonical_text(document), kind, object_id),
+    )
+
+
+def keep_proposed_bases(connection: Connection) -> None:
+    """Record the proposed document as edit base of objects changed after their batch was answered and
+    before they followed the confirmed state: until then the device shows what it proposed."""
+    rows = connection.exec_driver_sql(
+        """SELECT kind, object_id, MAX(sequence) FROM sync_marks JOIN sync_operation_objects USING (kind, object_id)
+        JOIN sync_operations USING (sequence) WHERE state = 'answered' AND edit_base IS NULL GROUP BY kind, object_id"""
+    ).all()
+    proposed: dict[int, dict[str, Document]] = {}
+    for kind, object_id, sequence in rows:
+        if sequence not in proposed:
+            proposed[sequence] = {doc["id"]: doc for doc in operation(connection, sequence).payload["changes"]}
+        keep_edit_base(connection, kind, object_id, proposed[sequence][object_id])
+
+
+def settle_proposals(connection: Connection, kind: str | None = None, object_id: str | None = None) -> None:
+    """Forget which objects answered operations proposed (or one of them): they follow the confirmed state."""
+    connection.exec_driver_sql(
+        "DELETE FROM sync_operation_objects WHERE sequence IN (SELECT sequence FROM sync_operations WHERE state = 'answered')"
+        + ("" if object_id is None else " AND kind = ? AND object_id = ?"),
+        () if object_id is None else (kind, object_id),
     )
 
 
