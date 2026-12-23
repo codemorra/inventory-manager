@@ -282,7 +282,8 @@ sequence returns the stored answer without effect, whatever the data looks like 
 (`base_position`, optional `base` overrides, `changes`) is merged on the server against the state
 at `base_position` overlaid by the overrides (`contracts/sync/spec.md` section 11.5); every merged
 document that differs is published, every merge case is opened with a new UUID, and open cases
-that list a changed object get their next version. New live attachments hold their original
+that list a changed object, and withheld deletions that would now also delete something of it, get
+their next version, so an outdated decision is answered `stale-case`. New live attachments hold their original
 (`attachment` reference) and opened cases every original they list (`case` reference); if one is
 missing the batch is refused with `missing-file` and the hashes to upload. References of deleted
 attachments stay until compaction. Refused operations (`invalid-message`, `server-update-required`,
@@ -595,7 +596,7 @@ one.
   object turns out unchanged against its edit base (saved without a change, or changed back), the
   mark is cleared and the row follows the confirmed state in the same transaction. A
   tombstone that replaces a live base while local changes are pending keeps that base as prior
-  document; a batch sends the prior document of every object its changes reference (structural
+  document (what the device proposed, if it never read the object confirmed); a batch sends the prior document of every object its changes reference (structural
   parents, the group, cell fields and IDs in cells, transitively) as `base` override too, so a row
   edited offline in an inventory deleted elsewhere becomes a `deletion` case of the inventory, and
   restoring brings back the inventory with the edited rows and what they reference. Prior documents
@@ -603,7 +604,8 @@ one.
   snapshot never deletes.
 - **Batches** (`sync/units.py`) hold at most `max_batch_objects` objects and `max_message_bytes`:
   live changes in kind order (an item with its new attachments, a new field with its options), then
-  deletions children first. An object that exceeds one batch with its attachments is reported (`batch-limit`) and held back. The
+  deletions children first. An object that exceeds one batch with its attachments is reported (`batch-limit`) and held back
+  until it fits; the report goes once the object has nothing left to send. The
   server refuses a batch after which a live object refers to a deleted one, so a deletion goes out
   only when no live confirmed object outside it needs what it deletes. If such an object is held back
   here, the deletion waits. If the server kept it against this device's proposal (in a case), the
@@ -639,7 +641,7 @@ one.
   original was already removed; without its original nothing is written and the next run tries
   again. Originals of pending
   operations and stored open cases are protected from cleanup (also after unbinding) and included
-  in Local backups.
+  in Local backups; cleanup also skips an original a running apply needs again.
 - **Transport**: `HttpsTransport` sends requests only to the bound origin over TLS (system trust
   plus `--server-ca-file`), with the stored device credential, without following redirects and
   with an answer size limit. Tests drive the real server app in-process.
@@ -755,7 +757,8 @@ run. `GET /api/sync/cases` shows each case's latest decision as `resolution` (`s
 `answered`, `case_version`, `choice`, `numbers`, `answer`). Answers never pause the binding:
 `applied` and `confirmed` are done when the feed brings the resolved case; `superseded` (another
 decision was taken) writes a `proposed` or `both` alternative as a local change, so the next batch
-proposes it again (a newer local change of an object wins); `stale-case` (decide again on the new
+proposes it again (a newer local change of an object wins; what a restore brings back is proposed on
+its state before the deletion and becomes a `deletion` case again); `stale-case` (decide again on the new
 version), `number-changed` (the new `numbers`; decide again), `number-exhausted`,
 `invalid-choice` and `invalid-resolution` stay with the open case until the next decision.
 
