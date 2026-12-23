@@ -23,6 +23,8 @@ desktop/dist/
 .env.*
 !.env.example
 !.env.development
+/deploy/sync-server/compose.local.yaml
+/deploy/sync-server/tls/
 
 # Local application data used during development
 /InventoryData/

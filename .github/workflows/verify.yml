@@ -89,6 +89,9 @@ jobs:
       - name: Build the image and exercise a fresh install, a restart and a 1.1.0 volume
         run: node scripts/smoke-docker.mjs
 
+      - name: Build the Sync server image and exercise both Compose files with two devices and an upgrade
+        run: node scripts/smoke-sync-server.mjs
+
   dependency-audit:
     name: Audit npm lockfile (${{ matrix.package }})
     runs-on: ubuntu-latest
