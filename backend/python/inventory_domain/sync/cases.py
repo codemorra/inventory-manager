@@ -5,15 +5,20 @@ and version 1. A resolution names the case version it was decided on; the
 server checks it, re-checks automatic numbers against the current state and
 returns the documents to publish. Pure functions: the caller stores cases and
 documents in one transaction.
+
+The state may have moved on since the case was opened, so a decision applies what is left of it: parts
+whose field, group, row or attachment is gone are left out, and a choice whose object is gone or of
+which nothing is left is refused (spec section 10.2). What a decision publishes names live objects only.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..errors import DomainError
 from ..items import next_number
 from .canonical import canonical_text, values_equal
-from .merge import KIND_ORDER, MISSING, PARENTS, Document, _cells, _live
+from .merge import KIND_ORDER, MISSING, PARENTS, Document, _cells, _deleted, _live, _same
+from .protocol import unresolved_references
 
 
 CHOICES: dict[str, tuple[str, ...]] = {
@@ -64,6 +69,8 @@ class _State:
     def __init__(self, documents: Mapping[str, Document]) -> None:
         self.documents = documents
         self.changed: dict[str, Document] = {}
+        # Whether a part of the decision was left out because what it needs is gone.
+        self.left_out = False
 
     def get(self, object_id: str) -> Document | None:
         return self.changed.get(object_id, self.documents.get(object_id))
@@ -79,14 +86,15 @@ class _State:
         return [doc for doc in docs if _live(doc) and doc.get("kind") == kind]
 
     def set(self, object_id: str, path: list[str], value: object) -> None:
-        """Set or (for ``MISSING``) remove a member or cell of a live document."""
+        """Set or (for ``MISSING``) remove a member or cell of a live document; left out if it is gone."""
         doc = self.get(object_id)
         if not path:
             if value is not MISSING:
                 self.put(value)  # type: ignore[arg-type]
             return
         if not _live(doc):
-            raise _Rejected("invalid-resolution", f"{object_id} is not live.")
+            self.left_out = True
+            return
         doc = dict(doc)
         if path[0] == "cells":
             cells = dict(_cells(doc))
@@ -106,12 +114,74 @@ class _State:
         if _live(doc):
             self.put({"kind": doc["kind"], "id": object_id, "deleted": True})
 
+    def settle(self) -> None:
+        """Leave out what the changes name but is gone: objects without a live parent, attachments their
+        cell does not name, cells of deleted fields, deleted attachments and groups."""
+        pending = set(self.changed)
+        for i, doc in self.changed.items():
+            before = self.documents.get(i)
+            if _deleted(doc) and _live(before) and before["kind"] == "attachment":
+                pending.add(before["item_id"])
+        while pending:
+            again: set[str] = set()
+            for i in sorted(pending):
+                doc = self.get(i)
+                if not _live(doc):
+                    continue
+                if i in self.changed and not self._placed(doc):
+                    del self.changed[i]
+                    self.left_out = True
+                    again |= set(self.changed)
+                    continue
+                kept = self._without_gone(doc)
+                if canonical_text(kept) != canonical_text(doc):
+                    self.put(kept)
+                    self.left_out = True
+                    again |= set(self.changed)
+            pending = again
+
+    def _placed(self, doc: Document) -> bool:
+        """Whether the parents of a document are live and, for an attachment, its cell names it."""
+        if not all(_live(self.get(doc[key])) for key in PARENTS.get(doc["kind"], ())):
+            return False
+        if doc["kind"] != "attachment":
+            return True
+        return doc["id"] in (_cells(self.get(doc["item_id"])).get(doc["field_id"]) or [])
+
+    def _without_gone(self, doc: Document) -> Document:
+        """The document without its cells and attachment entries that are not live, and with its confirmed
+        group instead of one that is not."""
+        if doc["kind"] == "inventory" and doc.get("group_id") is not None and not _live(self.get(doc["group_id"])):
+            current = (self.documents.get(doc["id"]) or {}).get("group_id")
+            return {**doc, "group_id": current if current is not None and _live(self.get(current)) else None}
+        if doc["kind"] == "item":
+            return {**doc, "cells": _live_cells(_cells(doc), self.get, lambda i: _live(self.get(i)))}
+        return doc
+
     def result(self) -> list[Document]:
         order = {kind: index for index, kind in enumerate(KIND_ORDER)}
         return sorted(
             (doc for i, doc in self.changed.items() if canonical_text(doc) != canonical_text(self.documents.get(i))),
             key=lambda doc: (order.get(doc["kind"], len(order)), doc["id"]),
         )
+
+
+def _live_cells(
+    cells: Mapping[str, Any], field_of: Callable[[str], Document | None], attached: Callable[[str], bool],
+) -> dict[str, Any]:
+    """The cells of live fields; an attachment cell keeps only entries that are ``attached`` and goes
+    with its last one, as a cleared cell does."""
+    kept = {}
+    for field_id, value in cells.items():
+        field = field_of(field_id)
+        if not _live(field):
+            continue
+        if field.get("field_type") == "attachment" and isinstance(value, list):
+            value = [entry for entry in value if attached(entry)]
+            if not value:
+                continue
+        kept[field_id] = value
+    return kept
 
 
 class _Rejected(Exception):
@@ -152,20 +222,44 @@ def _holders(state: _State, field_id: str, number: object, without: str) -> list
     ]
 
 
-def _withheld(case: Mapping[str, Any], state: _State) -> None:
-    for unit in case["withheld"]:
-        state.set(unit["object"]["id"], unit["path"], unit.get("proposed", MISSING))
-
-
-def _release_unbound(state: _State, item_id: str) -> None:
-    """Delete the row's attachments that its attachment cells no longer reference, as 1.1.0 does on save."""
-    item = state.get(item_id)
-    if not _live(item):
-        return
-    for attachment in state.live("attachment"):
-        if attachment.get("item_id") != item_id:
+def _restore(case: Mapping[str, Any], state: _State) -> None:
+    """Restore what a confirmed deletion removed and is still missing; what is live again stays as it is."""
+    for unit in case["deleted"]:
+        object_id, path = unit["object"]["id"], unit["path"]
+        now = state.get(object_id)
+        if not path:
+            if not _live(now):
+                state.put(unit["base"])
             continue
-        if attachment["id"] not in (_cells(item).get(attachment.get("field_id")) or []):
+        current = _cells(now).get(path[1], MISSING) if path[0] == "cells" else (now or {}).get(path[0])
+        if current is MISSING or current is None:
+            state.set(object_id, path, unit["base"])
+
+
+def _withheld(case: Mapping[str, Any], state: _State) -> None:
+    """Apply the withheld changes. Of a whole document whose base the case holds only the members the
+    device changed are applied, so an object that is live again keeps its later changes."""
+    bases = {unit["object"]["id"]: unit["base"] for unit in case.get("deleted", []) if not unit["path"]}
+    for unit in case["withheld"]:
+        object_id, proposed = unit["object"]["id"], unit.get("proposed", MISSING)
+        base = bases.get(object_id)
+        if unit["path"] or not (_live(base) and _live(state.get(object_id)) and proposed is not MISSING and _live(proposed)):
+            state.set(object_id, unit["path"], proposed)
+            continue
+        for key in sorted((set(base) | set(proposed)) - {"cells"}):
+            if not _same(base.get(key, MISSING), proposed.get(key, MISSING)):
+                state.set(object_id, [key], proposed.get(key, MISSING))
+        for field_id in sorted(set(_cells(base)) | set(_cells(proposed))):
+            value = _cells(proposed).get(field_id, MISSING)
+            if not _same(_cells(base).get(field_id, MISSING), value):
+                state.set(object_id, ["cells", field_id], value)
+
+
+def _release_unbound(state: _State) -> None:
+    """Delete the attachments the cells of a changed row no longer name, as 1.1.0 does on save."""
+    for attachment in state.live("attachment"):
+        item = state.changed.get(attachment["item_id"])
+        if _live(item) and attachment["id"] not in (_cells(item).get(attachment["field_id"]) or []):
             state.tombstone(attachment["id"])
 
 
@@ -192,8 +286,13 @@ def _apply_number(case: Mapping[str, Any], choice: str, state: _State) -> Number
     item_id = case["object"]["id"]
     proposed_numbers = {entry["field_id"]: entry["number"] for entry in case["collisions"]}
     _withheld(case, state)
+    state.settle()
     numbers: Numbers = {}
+    if not _live(state.get(item_id)):
+        return numbers  # The row cannot exist any more; keeping the confirmed state only closes the case.
     for field_id in sorted(proposed_numbers):
+        if not _live(state.get(field_id)):
+            continue
         holders = _holders(state, field_id, proposed_numbers[field_id], without=item_id)
         if not holders:
             continue  # The number became free meanwhile; the proposed row keeps it.
@@ -207,7 +306,7 @@ def _apply_number(case: Mapping[str, Any], choice: str, state: _State) -> Number
 
 def _copy(case: Mapping[str, Any], original: Document, state: _State) -> tuple[dict, dict, dict]:
     """The confirmed row with the proposed values of all conflicting members, its cells and the
-    inventory's live fields by ID."""
+    inventory's live fields by ID. Values of deleted fields and deleted attachments are left out."""
     copy = dict(original)
     cells = dict(_cells(original))
     for member in case["members"]:
@@ -222,7 +321,17 @@ def _copy(case: Mapping[str, Any], original: Document, state: _State) -> tuple[d
         else:
             copy[path[0]] = value
     fields = {field["id"]: field for field in state.live("field") if field.get("inventory_id") == original["inventory_id"]}
-    return copy, cells, fields
+    kept = _live_cells(cells, fields.get, lambda i: _live(_attachment(case, state, i)))
+    state.left_out = state.left_out or kept != cells
+    return copy, kept, fields
+
+
+def _attachment(case: Mapping[str, Any], state: _State, attachment_id: str) -> Document | None:
+    """The attachment a copy takes over: the withheld alternative, else the confirmed one."""
+    for unit in case["withheld"]:
+        if unit["object"]["id"] == attachment_id and _live(unit.get("proposed")):
+            return unit["proposed"]
+    return state.get(attachment_id)
 
 
 def _attachment_cells(cells: Mapping[str, Any], fields: Mapping[str, Document]) -> list[str]:
@@ -257,12 +366,13 @@ def _apply_both(case: Mapping[str, Any], resolution: Mapping[str, Any], state: _
     order_key = resolution.get("order_key")
     if not isinstance(new_ids, dict) or not isinstance(order_key, str) or item_id not in new_ids:
         raise _Rejected("invalid-resolution", "A copy needs new IDs and an order key.")
-    candidates = {unit["object"]["id"]: unit.get("proposed") for unit in case["withheld"]}
+    if state.left_out and canonical_text(copy | {"cells": cells}) == canonical_text(original):
+        raise _Rejected("invalid-resolution", "Nothing of the alternative is left.")
     for field_id in _attachment_cells(cells, fields):
         value = cells[field_id]
         mapped = []
         for attachment_id in value:
-            source = candidates.get(attachment_id) or state.get(attachment_id)
+            source = _attachment(case, state, attachment_id)
             if not _live(source) or attachment_id not in new_ids:
                 raise _Rejected("invalid-resolution", f"Attachment {attachment_id} cannot be copied.")
             state.put(source | {"id": new_ids[attachment_id], "item_id": new_ids[item_id]})
@@ -277,6 +387,27 @@ def _apply_both(case: Mapping[str, Any], resolution: Mapping[str, Any], state: _
         if fields[field_id].get("field_type") == "id":
             _assign(state, copy_id, field_id, numbers)
     return numbers
+
+
+def _check_alternative(case: Mapping[str, Any], state: _State) -> None:
+    """Refuse an alternative whose object or root is gone or of which nothing is left (spec section 10.2)."""
+    target = (case.get("root") or case["object"])["id"]
+    restores = case["kind"] == "deletion" and case["deleted_by"] == "confirmed"
+    if (_deleted(state.documents.get(target)) and not restores) or not _live(state.get(target)):
+        raise _Rejected("invalid-resolution", f"{target} does not exist any more.")
+    if state.left_out and not state.result():
+        raise _Rejected("invalid-resolution", "Nothing of the alternative is left.")
+
+
+def _check_references(state: _State) -> None:
+    """Refuse a decision that would publish a reference to an object that is not live: the server could
+    not merge any later batch of the account."""
+    if not state.changed:
+        return
+    before = unresolved_references(state.documents)
+    broken = [entry for entry in unresolved_references({**state.documents, **state.changed}) if entry not in before]
+    if broken:
+        raise _Rejected("invalid-resolution", f"Unresolved references: {broken}")
 
 
 def resolve(case: Mapping[str, Any], resolution: Mapping[str, Any],
@@ -316,10 +447,11 @@ def resolve(case: Mapping[str, Any], resolution: Mapping[str, Any],
     numbers: Numbers = {}
     try:
         if choice == "proposed" and case["kind"] == "deletion" and case["deleted_by"] == "confirmed":
-            for unit in case["deleted"]:
-                state.set(unit["object"]["id"], unit["path"], unit["base"])
+            _restore(case, state)
             _withheld(case, state)
         elif choice == "proposed" and case["kind"] == "deletion":
+            if not _live(documents.get(case["root"]["id"])):
+                raise _Rejected("invalid-resolution", "The object is deleted already.")
             _cascade(state, case["root"]["id"])
         elif case["kind"] == "number":
             numbers = _apply_number(case, choice, state)
@@ -329,9 +461,13 @@ def resolve(case: Mapping[str, Any], resolution: Mapping[str, Any],
             for member in case["members"]:
                 state.set(case["object"]["id"], member["path"], member.get("proposed", MISSING))
             _withheld(case, state)
-            _release_unbound(state, case["object"]["id"])
         elif choice == "proposed":
             _withheld(case, state)
+        state.settle()
+        _release_unbound(state)
+        if choice == "proposed" and not (case["kind"] == "deletion" and case["deleted_by"] == "proposed"):
+            _check_alternative(case, state)
+        _check_references(state)
     except _Rejected as rejected:
         return {"status": "rejected", "error": rejected.code, **rejected.details}
     if canonical_text(numbers) != canonical_text(resolution.get("numbers", {})):
