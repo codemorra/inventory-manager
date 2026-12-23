@@ -533,6 +533,46 @@ class SyncClientTests:
                 self.assert_settled()
                 self.assertEqual(self.row(self.b, inventory, item)[1][text_field], f"value {step}")
 
+    # Withheld deletions
+
+    def withheld_deletion(self) -> tuple[str, str, str, str]:
+        """B deletes a row and loses its original, A's edit of the row reaches the server first;
+        returns inventory, text field, item and attachment IDs."""
+        inventory, text_field, _files, item, staged = self.row_with_file()
+        self.save(self.a, inventory, item, {text_field: "from a"})
+        self.a.run()
+        self.remove(self.b, inventory, item)
+        self.b.originals.cleanup()
+        self.assertFalse((self.b.paths.attachments / f"{staged}.blob").exists())
+        return inventory, text_field, item, staged
+
+    def assert_restored(self, inventory: str, text_field: str, item: str, staged: str) -> None:
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual([case["kind"] for case in self.b.cases()], ["deletion"])
+        self.assertEqual(self.row(self.b, inventory, item)[1][text_field], "from a")
+        self.assertEqual(self.b.sql("SELECT id FROM inventory_attachments WHERE deleted_at IS NULL"), [(staged,)])
+        self.assertEqual((self.b.paths.attachments / f"{staged}.blob").read_bytes(), b"original bytes")
+        self.b.originals.cleanup(now=datetime.now(UTC).timestamp() + 7 * 86400)
+        self.assertTrue((self.b.paths.attachments / f"{staged}.blob").exists())
+
+    def test_a_withheld_row_deletion_brings_the_original_back(self) -> None:
+        inventory, text_field, item, staged = self.withheld_deletion()
+        result = self.b.run()
+        self.assertEqual((result.outcome, result.cases, result.downloaded), ("synchronized", 1, 1))
+        self.assert_restored(inventory, text_field, item, staged)
+
+    def test_a_failed_download_of_a_withheld_deletion_writes_nothing_until_the_next_run(self) -> None:
+        inventory, text_field, item, staged = self.withheld_deletion()
+        self.b.transport.before.append("/files/")
+        result = self.b.run()
+        self.assertEqual((result.outcome, result.code), ("interrupted", "transport"))
+        self.assertEqual(self.b.sql("SELECT id FROM inventory_items WHERE deleted_at IS NULL"), [])
+        self.assertEqual(self.b.sql("SELECT id FROM inventory_attachments WHERE deleted_at IS NULL"), [])
+        result = self.b.run()
+        self.assertEqual((result.outcome, result.downloaded), ("synchronized", 1))
+        self.assert_restored(inventory, text_field, item, staged)
+
     # Ambiguous commits and aborts
 
     def test_a_lost_answer_is_resolved_by_replay_even_after_another_device_reverted_the_value(self) -> None:

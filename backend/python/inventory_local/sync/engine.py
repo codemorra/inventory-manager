@@ -33,7 +33,7 @@ from ..device_credentials import CredentialError
 from ..sqlite import SqliteStore
 from . import originals as files
 from . import resolutions, state
-from .apply import apply_documents, case_attachments, reconcile, unsupported, write_local
+from .apply import apply_documents, case_attachments, reconcile, returning_attachments, unsupported, write_local
 from .client import FileRefused, SyncClient, Unauthorized
 from .originals import OriginalMissing
 from .projection import PROJECTION_PROBLEMS, TABLES, Unpublishable, project, project_reported
@@ -115,6 +115,14 @@ def _references(document: Document | None) -> set[str]:
             found.add(field_id)
             found.update(entry for entry in (value if isinstance(value, list) else [value]) if isinstance(entry, str))
     return found
+
+
+def _unchanged(document: Document, real: Document | None) -> bool:
+    """Whether a marked object needs no proposal: equal to the document its change was made on, or
+    created and deleted here."""
+    if real is None:
+        return document.get("deleted") is True
+    return canonical_text(document) == canonical_text(real)
 
 
 def _dependencies(document: Document, base: Document | None, priors: dict[str, Document]) -> dict[str, Document]:
@@ -571,7 +579,28 @@ class SyncEngine:
         verified = {
             key for key in candidates if files.verified(self.directory, key[0], key[1], key[2])
         }
-        return self._write(lambda c: self._persist_batch(c, horizon, verified))
+        returning = self._read(lambda c: returning_attachments(c, self._outdated_attachments(c, horizon), self.supported))
+        with self.provided(returning, kept=()):
+            return self._write(lambda c: self._persist_batch(c, horizon, verified))
+
+    def _outdated_attachments(self, connection: Connection, horizon: int) -> list[tuple[str, str]]:
+        """The attachments whose mark ``_entries`` will clear although their base advanced meanwhile.
+
+        A change made before the batch is built only takes objects from this list: it moves their mark
+        past ``horizon``.
+        """
+        found = []
+        for mark in state.marks(connection, horizon):
+            if mark.kind != "attachment" or mark.edit_base is None:
+                continue
+            real = None if mark.edit_base.get("absent") is True else mark.edit_base
+            try:
+                document = project(connection, mark.kind, mark.object_id, real, self.supported)
+            except Unpublishable:
+                continue
+            if document is not None and _unchanged(document, real):
+                found.append((mark.kind, mark.object_id))
+        return found
 
     def _attachment_candidates(self, connection: Connection, horizon: int) -> set[tuple[str, str, int]]:
         found = set()
@@ -614,9 +643,7 @@ class SyncEngine:
                 if reported is None:
                     clear(mark)
                 continue
-            unchanged = real is not None and canonical_text(document) == canonical_text(real)
-            unknown_deleted = real is None and document.get("deleted") is True
-            if unchanged or unknown_deleted:
+            if _unchanged(document, real):
                 clear(mark)
                 continue
             entries.append(_Entry(
@@ -720,16 +747,24 @@ class SyncEngine:
         return built
 
     def _reconcile(self) -> None:
-        """Let objects of answered operations follow the confirmed state once the feed is applied."""
+        """Let objects of answered operations follow the confirmed state once the feed is applied; the
+        originals of attachments that return are provided first."""
 
-        def work(connection: Connection) -> None:
-            objects = connection.exec_driver_sql(
+        def answered(connection: Connection) -> list[tuple[str, str]]:
+            return [tuple(row) for row in connection.exec_driver_sql(
                 """SELECT kind, object_id FROM sync_operation_objects WHERE sequence IN
                 (SELECT sequence FROM sync_operations WHERE state = 'answered')"""
-            ).all()
-            self.result.applied += reconcile(connection, [tuple(row) for row in objects], self.supported)
+            )]
 
-        self._write(work)
+        def returning(connection: Connection) -> list[Document]:
+            unmarked = [pair for pair in answered(connection) if state.mark(connection, *pair) is None]
+            return returning_attachments(connection, unmarked, self.supported)
+
+        def work(connection: Connection) -> None:
+            self.result.applied += reconcile(connection, answered(connection), self.supported)
+
+        with self.provided(self._read(returning), kept=()):
+            self._write(work)
 
     # Confirmation
 

@@ -142,6 +142,42 @@ def _apply_object(
     applied.written += 1
 
 
+def _differing_base(
+    connection: Connection, kind: str, object_id: str, supported: Collection[str],
+) -> tuple[bool, Document | None]:
+    """Whether the object's local content differs from its confirmed base, and that base.
+
+    Without a base the object differs unless it is deleted locally.
+    """
+    base = state.base_document(connection, kind, object_id)
+    try:
+        local = project(connection, kind, object_id, base, supported)
+    except Unpublishable:
+        local = {}
+    if local is None:
+        return False, base
+    if base is None:
+        return local.get("deleted") is not True, None
+    return canonical_text(local) != canonical_text(base), base
+
+
+def returning_attachments(
+    connection: Connection, objects: Iterable[tuple[str, str]], supported: Collection[str],
+) -> list[Document]:
+    """The confirmed documents of the attachments among ``objects`` that ``reconcile`` would write live.
+
+    Marks are not checked: the caller names only objects that have none or are about to lose it.
+    """
+    found = []
+    for kind, object_id in objects:
+        if kind != "attachment":
+            continue
+        differs, base = _differing_base(connection, kind, object_id, supported)
+        if differs and base is not None and base.get("deleted") is not True:
+            found.append(base)
+    return found
+
+
 def reconcile(connection: Connection, objects: Iterable[tuple[str, str]], supported: Collection[str]) -> int:
     """Return unmarked objects whose local content differs from their confirmed base to that base.
 
@@ -149,7 +185,7 @@ def reconcile(connection: Connection, objects: Iterable[tuple[str, str]], suppor
     which keeps the proposed alternative) without publishing anything; the local rows then follow the
     confirmed state. So does an object that was marked during a remote apply but is unchanged. An
     object the server never confirmed is deleted locally. Runs inside the caller's write transaction;
-    returns how many objects changed.
+    returns how many objects changed. The caller provides the originals of ``returning_attachments``.
     """
     applied = Applied()
     now = timestamp()
@@ -157,19 +193,10 @@ def reconcile(connection: Connection, objects: Iterable[tuple[str, str]], suppor
     for kind, object_id in sorted(set(objects), key=lambda pair: (state.KINDS.index(pair[0]), pair[1])):
         if state.mark(connection, kind, object_id) is not None:
             continue
-        base = state.base_document(connection, kind, object_id)
-        try:
-            local = project(connection, kind, object_id, base, supported)
-        except Unpublishable:
-            local = {}
-        if local is None or (base is not None and canonical_text(local) == canonical_text(base)):
+        differs, base = _differing_base(connection, kind, object_id, supported)
+        if not differs:
             continue
-        if base is None:
-            if local.get("deleted") is not True:
-                _tombstone(connection, kind, object_id, now)
-                applied.written += 1
-            continue
-        if base.get("deleted") is True:
+        if base is None or base.get("deleted") is True:
             _tombstone(connection, kind, object_id, now)
         else:
             _write(connection, base, now, applied)
