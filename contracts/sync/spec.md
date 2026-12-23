@@ -501,7 +501,9 @@ version unchanged.
   first. Objects a superseded restore brings back are proposed on their base
   in `deleted` (or on none, section 11.5), which gives a new `deletion` case.
   An attachment the alternative had to leave out is left out of that base
-  too: the late decision did not remove it.
+  too: the late decision did not remove it. Changes the device made since it
+  decided win over the alternative; a deletion that would remove one of them
+  is not proposed again.
 - Any other version mismatch is answered `stale-case` with the current
   version; the device reloads the case and decides again.
 - A resolution naming another case is `invalid-resolution`; a choice not

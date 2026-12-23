@@ -761,7 +761,8 @@ run. `GET /api/sync/cases` shows each case's latest decision as `resolution` (`s
 `answered`, `case_version`, `choice`, `numbers`, `answer`). Answers never pause the binding:
 `applied` and `confirmed` are done when the feed brings the resolved case; `superseded` (another
 decision was taken) writes a `proposed` or `both` alternative as a local change, so the next batch
-proposes it again (a newer local change of an object wins; what a restore brings back is proposed on
+proposes it again (decided on what the device shows now: changes made since the decision win, and a
+deletion that would remove one of them is dropped; what a restore brings back is proposed on
 its state before the deletion and becomes a `deletion` case again); `stale-case` (decide again on the new
 version), `number-changed` (the new `numbers`; decide again), `number-exhausted`,
 `invalid-choice` and `invalid-resolution` stay with the open case until the next decision.
