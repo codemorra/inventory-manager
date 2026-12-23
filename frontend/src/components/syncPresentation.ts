@@ -55,6 +55,17 @@ const knownErrors = new Set([
   "invalid_pairing_request",
   "device_credential_unsaved",
   "too_many_attempts",
+  "sync_not_bound",
+  "sync_not_active",
+  "sync_rejoin_needed",
+  "sync_case_not_found",
+  "sync_case_earlier",
+  "sync_case_resolved",
+  "sync_case_current",
+  "sync_case_changed",
+  "sync_resolution_pending",
+  "sync_resolution_invalid",
+  "sync_choices_outdated",
 ]);
 
 // Binding pause reasons with their own explanation.
@@ -65,6 +76,16 @@ const knownReasons = new Set([
   "unknown-device",
   "device-mismatch",
   "unauthorized",
+  "user",
+  "original-missing",
+]);
+
+// Lock reasons that say which side needs an update.
+const knownLocks = new Set([
+  "unsupported-contract",
+  "client-update-required",
+  "server-update-required",
+  "unsupported-requires",
 ]);
 
 /**
@@ -116,7 +137,12 @@ export function bindingDescription(binding: SyncBinding): {
   if (binding.state === "active" || binding.reason === null)
     return { state, reason: null };
   if (binding.state === "locked")
-    return { state, reason: "sync.reasons.locked" };
+    return {
+      state,
+      reason: knownLocks.has(binding.reason)
+        ? `sync.locks.${binding.reason}`
+        : "sync.reasons.locked",
+    };
   return {
     state,
     reason: `sync.reasons.${knownReasons.has(binding.reason) ? binding.reason : "other"}`,
@@ -189,4 +215,69 @@ export function choiceImpact(
  */
 export function replaces(choice: SyncChoice): boolean {
   return choice === "take-local" || choice === "take-server";
+}
+
+/** What the navigation shows about sync. */
+export type SyncIndicatorState =
+  | "synchronized"
+  | "syncing"
+  | "offline"
+  | "paused"
+  | "compare"
+  | "update"
+  | "error"
+  | "notConnected";
+
+/**
+ * Summarize the sync status for the navigation.
+ * @param status The sync status.
+ * @returns The state, or null when this device is neither paired nor connected.
+ */
+export function syncIndicator(status: SyncStatus): SyncIndicatorState | null {
+  const binding = status.binding;
+  if (!status.credential.credential && !binding) return null;
+  if (status.job?.state === "running" || status.replacement) return "syncing";
+  if (!binding) return "notConnected";
+  if (needsComparison(status)) return "compare";
+  // A credential kept in memory only is gone after a restart: pairing again is needed.
+  if (!status.credential.credential) return "error";
+  if (binding.state === "locked") return "update";
+  if (binding.state === "paused")
+    return binding.reason === "user" ? "paused" : "error";
+  const automatic = status.automatic;
+  if (automatic?.running) return "syncing";
+  const outcome = automatic?.last_run?.outcome;
+  if (outcome === "interrupted") return "offline";
+  if (outcome === "unavailable") return "syncing";
+  return "synchronized";
+}
+
+/** The controls of a connection that needs no comparison. */
+export interface SyncControls {
+  /** "Sync now" is possible. */
+  run: boolean;
+  pause: boolean;
+  /** Resume after a user pause, or retry after a stop that needs no comparison. */
+  resume: "resume" | "retry" | null;
+}
+
+/**
+ * Decide which run controls a connection offers (pause and resume rules of the sync client).
+ * @param status The sync status.
+ * @returns The controls; none without a usable connection or while only a comparison helps.
+ */
+export function syncControls(status: SyncStatus): SyncControls {
+  const binding = status.binding;
+  if (!binding || !status.credential.credential || needsComparison(status))
+    return { run: false, pause: false, resume: null };
+  if (binding.state === "active")
+    return { run: true, pause: true, resume: null };
+  return {
+    run: false,
+    pause: false,
+    resume:
+      binding.state === "paused" && binding.reason === "user"
+        ? "resume"
+        : "retry",
+  };
 }

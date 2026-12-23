@@ -11,6 +11,8 @@ import { reloadAfterRestore } from "../../services/backups";
 import { GroupCreateDialog } from "../GroupCreateDialog";
 import { useTheme } from "../../hooks/useTheme";
 import { Navigation } from "./Navigation";
+import { SyncIndicator } from "./SyncIndicator";
+import { useSyncDataRefresh, useSyncStatus } from "../../hooks/useSyncStatus";
 import { TableEditSessionContext } from "../tableEditSession";
 import {
   SidebarContextActions,
@@ -40,6 +42,8 @@ export function AppShell({ children }: AppShellProps) {
   useTheme();
   const [isNavigationOpen, setIsNavigationOpen] = useState(false);
   const [dataChanged, setDataChanged] = useState(false);
+  const syncStatus = useSyncStatus();
+  useSyncDataRefresh(syncStatus.data);
   useEffect(() => {
     /**
      * Block stale editing sessions when a response identifies a replaced data generation.
@@ -104,6 +108,7 @@ export function AppShell({ children }: AppShellProps) {
         }}
       />
       <div className="mt-auto grid shrink-0 gap-1 border-t border-shell px-3 py-3">
+        {syncStatus.data && <SyncIndicator status={syncStatus.data} />}
         <NavLink
           to="/settings"
           onClick={() => setIsNavigationOpen(false)}

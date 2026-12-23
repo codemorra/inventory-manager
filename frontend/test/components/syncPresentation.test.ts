@@ -4,9 +4,12 @@ import {
   choiceImpact,
   needsComparison,
   replaces,
+  syncControls,
   syncErrorKey,
+  syncIndicator,
 } from "../../src/components/syncPresentation";
-import { syncPreview, syncStatus } from "../helpers/sync";
+import type { SyncAutomatic, SyncBinding } from "../../src/types/sync";
+import { syncJob, syncPreview, syncStatus } from "../helpers/sync";
 
 const binding = {
   origin: "https://sync.example",
@@ -113,6 +116,10 @@ test("states, reasons and error codes map to explanations, unknown ones to a gen
       state: "locked",
       reason: "client-update-required",
     }).reason,
+  ).toBe("sync.locks.client-update-required");
+  expect(
+    bindingDescription({ ...binding, state: "locked", reason: "new-lock" })
+      .reason,
   ).toBe("sync.reasons.locked");
   // Paired again: the binding is still active until a run pauses it.
   expect(bindingDescription({ ...binding, rejoin: true })).toEqual({
@@ -124,4 +131,123 @@ test("states, reasons and error codes map to explanations, unknown ones to a gen
   );
   expect(syncErrorKey("something_new")).toBe("sync.errors.unknown");
   expect(syncErrorKey(undefined)).toBe("sync.errors.unknown");
+});
+
+const automatic: SyncAutomatic = {
+  enabled: true,
+  running: false,
+  next_run: null,
+  last_run: null,
+  backoff: null,
+};
+
+/**
+ * Build the status of a connected device.
+ * @param changes Binding members that differ.
+ * @param running Members of the automatic sync that differ.
+ * @returns The status.
+ */
+function connected(
+  changes: Partial<SyncBinding> = {},
+  running: Partial<SyncAutomatic> = {},
+) {
+  return syncStatus({
+    binding: { ...binding, ...changes },
+    automatic: { ...automatic, ...running },
+  });
+}
+
+/**
+ * The result of a run that ended with an outcome.
+ * @param outcome The outcome.
+ * @returns The last run.
+ */
+function lastRun(outcome: string) {
+  return {
+    outcome,
+    code: outcome === "synchronized" ? null : "transport",
+    sent: 0,
+    applied: 0,
+    uploaded: 0,
+    downloaded: 0,
+    cases: 0,
+    finished_at: "2030-01-01T10:00:00.000Z",
+  };
+}
+
+test("the navigation state follows credential, binding and the last run", () => {
+  const unpaired = syncStatus({
+    credential: { ...syncStatus().credential, credential: null },
+  });
+  expect(syncIndicator(unpaired)).toBeNull();
+  expect(syncIndicator(syncStatus())).toBe("notConnected");
+  expect(syncIndicator(syncStatus({ job: syncJob() }))).toBe("syncing");
+  expect(syncIndicator(connected())).toBe("synchronized");
+  expect(syncIndicator(connected({}, { running: true }))).toBe("syncing");
+  expect(
+    syncIndicator(connected({}, { last_run: lastRun("interrupted") })),
+  ).toBe("offline");
+  expect(
+    syncIndicator(connected({}, { last_run: lastRun("synchronized") })),
+  ).toBe("synchronized");
+  expect(syncIndicator(connected({ state: "paused", reason: "user" }))).toBe(
+    "paused",
+  );
+  expect(
+    syncIndicator(connected({ state: "paused", reason: "replay-mismatch" })),
+  ).toBe("error");
+  expect(
+    syncIndicator(
+      connected({
+        state: "paused",
+        reason: "generation-changed",
+        rejoin: true,
+      }),
+    ),
+  ).toBe("compare");
+  expect(
+    syncIndicator(
+      connected({ state: "locked", reason: "server-update-required" }),
+    ),
+  ).toBe("update");
+  // Bound, but the credential kept in memory is gone after a restart.
+  expect(
+    syncIndicator(
+      syncStatus({
+        credential: { ...syncStatus().credential, credential: null },
+        binding,
+      }),
+    ),
+  ).toBe("error");
+});
+
+test("controls follow the pause and resume rules", () => {
+  expect(syncControls(syncStatus())).toEqual({
+    run: false,
+    pause: false,
+    resume: null,
+  });
+  expect(syncControls(connected())).toEqual({
+    run: true,
+    pause: true,
+    resume: null,
+  });
+  expect(syncControls(connected({ state: "paused", reason: "user" }))).toEqual({
+    run: false,
+    pause: false,
+    resume: "resume",
+  });
+  for (const stopped of [
+    { state: "paused" as const, reason: "unauthorized" },
+    { state: "paused" as const, reason: "original-missing" },
+    { state: "paused" as const, reason: "sequence-mismatch" },
+    { state: "locked" as const, reason: "client-update-required" },
+  ])
+    expect(syncControls(connected(stopped)).resume).toBe("retry");
+  // Only a comparison resumes a rejoin.
+  expect(
+    syncControls(
+      connected({ state: "paused", reason: "unknown-device", rejoin: true }),
+    ),
+  ).toEqual({ run: false, pause: false, resume: null });
 });

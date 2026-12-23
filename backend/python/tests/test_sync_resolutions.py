@@ -125,6 +125,41 @@ class ResolutionTests(ComparisonFixture):
         self.assertEqual(self.operations(self.b), [])
         self.assertEqual(self.server_sequence(self.b), last + 1)
 
+    def test_a_case_names_the_confirmed_objects_it_shows_with_their_parents_and_fields(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        (entry,) = [entry for entry in self.cases(self.b) if entry["id"] == case_id]
+        objects = entry["objects"]
+        self.assertEqual(set(objects), {item, inventory, text_field})
+        self.assertEqual(objects[item]["cells"], {text_field: "a"})
+        self.assertEqual((objects[inventory]["name"], objects[text_field]["field_type"]), ("Tools", "text"))
+
+    def test_integrity_reports_are_listed_with_the_names_of_the_objects(self) -> None:
+        inventory, text_field, files = self.bound()
+        self.assertEqual(self.a.call("GET", "/sync/integrity-reports"), [])
+        item = self.with_file(self.a, inventory, text_field, files, "photo", b"jpg")
+        (attachment,) = self.a.sql("SELECT id FROM inventory_attachments")
+        with closing(connect(self.a.paths.database)) as db:
+            for kind, object_id, problem in (
+                ("item", item, "batch-limit"), ("attachment", attachment[0], "original-missing"),
+                ("attachment", "f" * 64, "original-missing"),
+            ):
+                db.execute(
+                    "INSERT INTO sync_integrity_reports (kind, object_id, problem, detail, reported_at) VALUES (?, ?, ?, 'why', ?)",
+                    (kind, object_id, problem, "2030-01-01T10:00:00.000Z"),
+                )
+            db.commit()
+        reports = self.a.call("GET", "/sync/integrity-reports")
+        self.assertEqual(
+            sorted((report["kind"], report["id"], report["problem"], report["name"], report["inventory"]) for report in reports),
+            sorted([
+                ("item", item, "batch-limit", None, "Tools"),
+                ("attachment", attachment[0], "original-missing", "f.bin", "Tools"),
+                # Reported by the hash of an original: no object to name.
+                ("attachment", "f" * 64, "original-missing", None, None),
+            ]),
+        )
+        self.assertEqual(self.a.call("GET", "/sync/status")["integrity_reports"], 3)
+
     def test_a_content_case_of_another_object_offers_no_copy_and_confirmed_keeps_the_server_value(self) -> None:
         inventory, _text, _files = self.bound()
         for device, name in ((self.a, "From A"), (self.b, "From B")):
@@ -199,6 +234,10 @@ class ResolutionTests(ComparisonFixture):
     def test_a_deletion_by_the_server_side_is_undone_with_the_offline_edit(self) -> None:
         inventory, text_field, item, case_id = self.deletion_case(deleting=self.a, editing=self.b)
         self.assertEqual(self.case(self.b)["document"]["deleted_by"], "confirmed")
+        # The deleted row is named by the case's own base values; its inventory and fields by the base.
+        objects = self.case(self.b)["objects"]
+        self.assertEqual(objects[item], {"kind": "item", "id": item, "deleted": True})
+        self.assertEqual((objects[inventory]["name"], objects[text_field]["name"]), ("Tools", "Name"))
         self.decide(self.b, case_id, "proposed")
         self.b.run()
         self.a.run()

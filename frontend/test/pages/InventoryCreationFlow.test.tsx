@@ -11,6 +11,11 @@ import {
   getInventories,
 } from "../../src/services/inventories";
 
+// The navigation polls the sync status; these views show no sync state.
+vi.mock("../../src/services/sync", async (original) => ({
+  ...(await original<object>()),
+  readSyncStatus: vi.fn(() => new Promise(() => {})),
+}));
 vi.mock("../../src/services/inventories", () => ({
   createInventory: vi.fn(),
   getInventories: vi.fn(),

@@ -1,12 +1,28 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  act,
+  cleanup,
+  render as renderView,
+  screen,
+  within,
+} from "@testing-library/react";
+import type { ReactElement } from "react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { SyncComparisonDialog } from "../../src/components/SyncComparisonDialog";
 import { SyncSettings } from "../../src/components/SyncSettings";
 import { ApiError } from "../../src/services/api";
 import * as sync from "../../src/services/sync";
 import { deferred } from "../helpers/inventoryArchives";
-import { syncJob, syncPreview, syncStatus } from "../helpers/sync";
+import {
+  caseInventory,
+  caseItem,
+  syncBinding,
+  syncCase,
+  syncJob,
+  syncPreview,
+  syncStatus,
+} from "../helpers/sync";
 
 vi.mock("../../src/services/sync", () => ({
   readSyncStatus: vi.fn(),
@@ -14,11 +30,37 @@ vi.mock("../../src/services/sync", () => ({
   compareSyncData: vi.fn(),
   confirmSyncComparison: vi.fn(),
   disconnectSync: vi.fn(),
+  runSync: vi.fn(),
+  pauseSync: vi.fn(),
+  resumeSync: vi.fn(),
+  readSyncCases: vi.fn(),
+  readSyncIntegrityReports: vi.fn(),
+  readSyncCaseChoices: vi.fn(),
+  resolveSyncCase: vi.fn(),
+  dismissSyncCase: vi.fn(),
 }));
+beforeEach(() => {
+  vi.mocked(sync.readSyncCases).mockResolvedValue([]);
+  vi.mocked(sync.readSyncIntegrityReports).mockResolvedValue([]);
+});
 afterEach(() => {
   cleanup();
   vi.resetAllMocks();
 });
+
+/**
+ * Render with an isolated query cache, as the settings share the polled sync status.
+ * @param view The view.
+ * @returns The rendered view.
+ */
+function render(view: ReactElement) {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  });
+  return renderView(
+    <QueryClientProvider client={client}>{view}</QueryClientProvider>,
+  );
+}
 
 const unpaired = syncStatus({
   credential: {
@@ -276,4 +318,246 @@ test("with one empty side the only choice is to connect", async () => {
   expect(
     await screen.findByText("Done. This device is connected."),
   ).toBeVisible();
+});
+
+test("a connected device shows its runs and offers sync now, pause and resume", async () => {
+  const connected = syncStatus({
+    binding: syncBinding(),
+    automatic: {
+      enabled: true,
+      running: false,
+      next_run: "2030-01-01T10:05:00.000Z",
+      last_run: {
+        outcome: "interrupted",
+        code: "transport",
+        sent: 2,
+        applied: 3,
+        uploaded: 1,
+        downloaded: 0,
+        cases: 0,
+        finished_at: "2030-01-01T10:00:00.000Z",
+      },
+      backoff: 10,
+    },
+  });
+  const paused = syncStatus({
+    binding: syncBinding({ state: "paused", reason: "user" }),
+    automatic: { ...connected.automatic!, enabled: false, next_run: null },
+  });
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(connected);
+  vi.mocked(sync.runSync).mockResolvedValue({
+    ...connected,
+    automatic: { ...connected.automatic!, running: true },
+  });
+  vi.mocked(sync.pauseSync).mockResolvedValue(paused);
+  vi.mocked(sync.resumeSync).mockResolvedValue(connected);
+  const user = userEvent.setup();
+  render(<SyncSettings />);
+  const runs = await screen.findByRole("region", {
+    name: "Automatic synchronization",
+  });
+  expect(within(runs).getByText("Offline")).toBeVisible();
+  expect(
+    within(runs).getByText(/interrupted, retried automatically \(transport\)/),
+  ).toBeVisible();
+  expect(
+    within(runs).getByText("Sent: 2 · received: 3 · files sent: 1, loaded: 0"),
+  ).toBeVisible();
+  await user.click(
+    within(runs).getByRole("button", { name: "Synchronize now" }),
+  );
+  expect(sync.runSync).toHaveBeenCalledOnce();
+  expect(await within(runs).findByText("Running now")).toBeVisible();
+  await user.click(within(runs).getByRole("button", { name: "Pause" }));
+  expect(await screen.findByText(/You paused synchronization/)).toBeVisible();
+  expect(
+    within(runs).queryByRole("button", { name: "Synchronize now" }),
+  ).not.toBeInTheDocument();
+  await user.click(within(runs).getByRole("button", { name: "Resume" }));
+  expect(sync.resumeSync).toHaveBeenCalledOnce();
+  expect(
+    await within(runs).findByRole("button", { name: "Pause" }),
+  ).toBeVisible();
+});
+
+test("a stop that needs no comparison offers retry and explains a refused retry", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({
+      binding: syncBinding({ state: "paused", reason: "unauthorized" }),
+    }),
+  );
+  vi.mocked(sync.resumeSync).mockRejectedValue(
+    new ApiError(409, "stopped", "sync_rejoin_needed"),
+  );
+  const user = userEvent.setup();
+  render(<SyncSettings />);
+  expect(
+    await screen.findByText(/The server refused this device/),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Compare data" }),
+  ).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Compare the data to connect again.",
+  );
+});
+
+test("an open conflict is decided with the numbers and copy IDs it offered", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({ binding: syncBinding(), open_cases: 1 }),
+  );
+  const copy = "30000000-0000-4000-8000-000000000009";
+  const number = "20000000-0000-4000-8000-000000000002";
+  const conflict = syncCase();
+  conflict.objects[number] = {
+    kind: "field",
+    id: number,
+    inventory_id: caseInventory,
+    name: "No.",
+    field_type: "id",
+    order_key: "b",
+  };
+  vi.mocked(sync.readSyncCases).mockResolvedValue([conflict]);
+  vi.mocked(sync.readSyncCaseChoices).mockResolvedValue({
+    case_id: "case-1",
+    case_version: 2,
+    choices: [
+      { choice: "confirmed", numbers: {} },
+      { choice: "proposed", numbers: {} },
+      {
+        choice: "both",
+        numbers: { [copy]: { [number]: 5 } },
+        new_ids: { [caseItem]: copy },
+        order_key: "aV",
+      },
+    ],
+  });
+  vi.mocked(sync.resolveSyncCase)
+    .mockRejectedValueOnce(
+      new ApiError(409, "changed", "sync_choices_outdated"),
+    )
+    .mockResolvedValueOnce(
+      syncCase({
+        resolution: {
+          sequence: 7,
+          state: "pending",
+          case_version: 2,
+          choice: "both",
+          numbers: { [copy]: { [number]: 5 } },
+          answer: null,
+        },
+      }),
+    );
+  const user = userEvent.setup();
+  render(<SyncSettings />);
+  const conflicts = await screen.findByRole("region", {
+    name: "Open conflicts",
+  });
+  expect(
+    within(conflicts).getByText(
+      'Different changes to Item "Hammer" in "Tools"',
+    ),
+  ).toBeVisible();
+  await user.click(within(conflicts).getByRole("button", { name: "Decide…" }));
+  const dialog = screen.getByRole("dialog", {
+    name: 'Different changes to Item "Hammer" in "Tools"',
+  });
+  const row = within(dialog).getByRole("rowheader", {
+    name: "Name",
+  }).parentElement!;
+  expect(row).toHaveTextContent("NameHammerMallet");
+  expect(
+    within(dialog).getByText(/the other change was not applied and is kept/),
+  ).toBeVisible();
+  const both = await within(dialog).findByRole("radio", { name: /Keep both/ });
+  expect(within(dialog).getByText("the copy, No.: 5")).toBeVisible();
+  await user.click(both);
+  await user.click(within(dialog).getByRole("button", { name: "Decide" }));
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+    "The data of the conflict changed meanwhile.",
+  );
+  // The choices are loaded again and chosen anew.
+  await vi.waitFor(() =>
+    expect(sync.readSyncCaseChoices).toHaveBeenCalledTimes(2),
+  );
+  await user.click(within(dialog).getByRole("radio", { name: /Keep both/ }));
+  await user.click(within(dialog).getByRole("button", { name: "Decide" }));
+  expect(sync.resolveSyncCase).toHaveBeenLastCalledWith("case-1", {
+    case_version: 2,
+    choice: "both",
+    numbers: { [copy]: { [number]: 5 } },
+    new_ids: { [caseItem]: copy },
+    order_key: "aV",
+  });
+  expect(
+    await screen.findByText("Decision saved. It is sent with the next run."),
+  ).toBeVisible();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(
+    within(conflicts).getByText(
+      'Your decision "Keep both" waits to be sent to the server.',
+    ),
+  ).toBeVisible();
+  expect(within(conflicts).getByRole("button", { name: "Show" })).toBeVisible();
+});
+
+test("an earlier conflict is shown read-only and dismissed", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({ earlier_conflicts: 1 }),
+  );
+  vi.mocked(sync.readSyncCases).mockResolvedValue([
+    syncCase({ earlier: true }),
+  ]);
+  vi.mocked(sync.dismissSyncCase).mockResolvedValue();
+  const user = userEvent.setup();
+  render(<SyncSettings />);
+  const earlier = await screen.findByRole("region", {
+    name: "Earlier conflicts",
+  });
+  await user.click(within(earlier).getByRole("button", { name: "Show" }));
+  const dialog = screen.getByRole("dialog");
+  expect(within(dialog).queryByRole("radio")).not.toBeInTheDocument();
+  expect(sync.readSyncCaseChoices).not.toHaveBeenCalled();
+  await user.click(within(dialog).getByRole("button", { name: "Dismiss" }));
+  expect(sync.dismissSyncCase).toHaveBeenCalledWith("case-1");
+  expect(await screen.findByText("Earlier conflict dismissed.")).toBeVisible();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+});
+
+test("integrity reports name the object and say what to do", async () => {
+  vi.mocked(sync.readSyncStatus).mockResolvedValue(
+    syncStatus({ binding: syncBinding(), integrity_reports: 2 }),
+  );
+  vi.mocked(sync.readSyncIntegrityReports).mockResolvedValue([
+    {
+      kind: "attachment",
+      id: "a-1",
+      problem: "original-missing",
+      detail: "missing",
+      reported_at: "2030-01-01T10:00:00.000Z",
+      name: "photo.jpg",
+      inventory: "Tools",
+    },
+    {
+      kind: "item",
+      id: "i-1",
+      problem: "something-new",
+      detail: "Too odd.",
+      reported_at: "2030-01-01T10:00:00.000Z",
+      name: null,
+      inventory: null,
+    },
+  ]);
+  render(<SyncSettings />);
+  const reports = await screen.findByRole("region", {
+    name: "Objects that cannot be sent",
+  });
+  expect(
+    await within(reports).findByText('File "photo.jpg" in "Tools"'),
+  ).toBeVisible();
+  expect(
+    within(reports).getByText(/Add the file again or remove it, then retry/),
+  ).toBeVisible();
+  expect(within(reports).getByText("Cannot be sent: Too odd.")).toBeVisible();
 });

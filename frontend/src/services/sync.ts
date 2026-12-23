@@ -1,7 +1,12 @@
 import { request } from "./api";
 import type {
+  SyncCase,
+  SyncCaseChoice,
+  SyncCaseChoices,
   SyncChoice,
+  SyncIntegrityReport,
   SyncJob,
+  SyncNumbers,
   SyncPreview,
   SyncStatus,
 } from "../types/sync";
@@ -74,4 +79,99 @@ export function confirmSyncComparison(
  */
 export function disconnectSync(): Promise<SyncStatus> {
   return request("/sync/disconnect", { method: "POST" });
+}
+
+/**
+ * Start a sync run now, regardless of a backoff.
+ * @returns The status after requesting the run.
+ * @throws {ApiError} When not connected or synchronization is stopped.
+ */
+export function runSync(): Promise<SyncStatus> {
+  return request("/sync/run", { method: "POST" });
+}
+
+/**
+ * Stop automatic sync until it is resumed; a running run finishes.
+ * @returns The status after pausing.
+ * @throws {ApiError} When not connected or synchronization is stopped for another reason.
+ */
+export function pauseSync(): Promise<SyncStatus> {
+  return request("/sync/pause", { method: "POST" });
+}
+
+/**
+ * Resume automatic sync and run at once; also retries after a stop that needs no comparison.
+ * @returns The status after resuming.
+ * @throws {ApiError} When not connected or only a comparison resumes the connection.
+ */
+export function resumeSync(): Promise<SyncStatus> {
+  return request("/sync/resume", { method: "POST" });
+}
+
+/**
+ * List the stored conflicts with their latest decision and the objects they name.
+ * @param signal Optional cancellation when the view is dismissed.
+ * @returns Open and resolved conflicts of the connection and earlier conflicts.
+ */
+export function readSyncCases(signal?: AbortSignal): Promise<SyncCase[]> {
+  return request("/sync/cases", signal ? { signal } : {});
+}
+
+/**
+ * List the local objects that cannot be sent as they are.
+ * @param signal Optional cancellation when the view is dismissed.
+ * @returns The integrity reports, oldest first.
+ */
+export function readSyncIntegrityReports(
+  signal?: AbortSignal,
+): Promise<SyncIntegrityReport[]> {
+  return request("/sync/integrity-reports", signal ? { signal } : {});
+}
+
+/**
+ * Load the choices of an open conflict with the numbers and copy IDs each would use.
+ * @param caseId The conflict.
+ * @returns The choices at the conflict's current version.
+ * @throws {ApiError} When the conflict is not open on the current connection.
+ */
+export function readSyncCaseChoices(caseId: string): Promise<SyncCaseChoices> {
+  return request(`/sync/cases/${encodeURIComponent(caseId)}/choices`);
+}
+
+/** A decision as the choices offered it. */
+export interface SyncDecision {
+  case_version: number;
+  choice: SyncCaseChoice;
+  numbers: SyncNumbers;
+  new_ids?: Record<string, string>;
+  order_key?: string;
+}
+
+/**
+ * Queue a decision on an open conflict; it is sent with the next run.
+ * @param caseId The conflict.
+ * @param decision The version decided on, the choice and the numbers and copy IDs shown.
+ * @returns The conflict with its pending decision.
+ * @throws {ApiError} When the conflict changed, a decision waits already or the choice is not possible.
+ */
+export function resolveSyncCase(
+  caseId: string,
+  decision: SyncDecision,
+): Promise<SyncCase> {
+  return request(`/sync/cases/${encodeURIComponent(caseId)}/resolution`, {
+    method: "POST",
+    body: JSON.stringify(decision),
+  });
+}
+
+/**
+ * Delete an earlier conflict and release the files it kept.
+ * @param caseId The earlier conflict.
+ * @returns Completion once deleted.
+ * @throws {ApiError} When it belongs to the current connection or is gone.
+ */
+export async function dismissSyncCase(caseId: string): Promise<void> {
+  await request(`/sync/cases/${encodeURIComponent(caseId)}`, {
+    method: "DELETE",
+  });
 }

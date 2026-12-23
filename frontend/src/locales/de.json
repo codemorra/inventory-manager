@@ -764,7 +764,9 @@
       "device-mismatch": "Dieses Gerät wurde neu gekoppelt, vielleicht mit einem anderen Server. Vergleiche die Daten, um damit zu verbinden; von der bisherigen Verbindung wird nichts gesendet.",
       "unauthorized": "Der Server hat dieses Gerät abgewiesen: Es wurde widerrufen oder gesperrt, oder das Konto ist gesperrt. Frage den Serverbetreiber oder kopple neu.",
       "locked": "Diese Anwendung oder der Server braucht eine Aktualisierung, bevor die Synchronisation weitergeht. Deine Arbeit auf diesem Gerät geht weiter.",
-      "other": "Die Synchronisation wurde wegen eines internen Fehlers angehalten ({{reason}}). Ein erneuter Vergleich behält jede Änderung dieses Geräts."
+      "other": "Die Synchronisation wurde wegen eines internen Fehlers angehalten ({{reason}}). Versuche es erneut; deine Änderungen bleiben auf diesem Gerät. Hält sie wieder an, melde den Fehler.",
+      "user": "Du hast die Synchronisation pausiert. Änderungen auf diesem Gerät werden gesammelt und gesendet, sobald du fortsetzt.",
+      "original-missing": "Das Original einer Datei fehlt auf diesem Gerät, deshalb kann sie nicht gesendet werden. Die betroffenen Objekte stehen unten. Versuche es erneut, nachdem du die Datei wieder hinzugefügt oder entfernt hast."
     },
     "counts": "Nicht gesendete Änderungen: {{changes}} · Offene Konflikte: {{cases}}",
     "replacementPending": "Der Server ersetzt seine Daten noch durch die Daten dieses Geräts.",
@@ -875,7 +877,211 @@
       "invalid_pairing_request": "Gib Serveradresse, Kopplungscode und einen Gerätenamen ein.",
       "device_credential_unsaved": "Die Zugangsdaten konnten auf diesem Gerät nicht gespeichert werden.",
       "too_many_attempts": "Zu viele Fehlversuche. Versuche es später erneut.",
-      "unknown": "Etwas ist schiefgelaufen. Versuche es noch einmal."
+      "unknown": "Etwas ist schiefgelaufen. Versuche es noch einmal.",
+      "sync_not_bound": "Dieses Gerät ist mit keinem Server verbunden.",
+      "sync_not_active": "Die Synchronisation ist angehalten. Setze sie zuerst fort.",
+      "sync_rejoin_needed": "Vergleiche die Daten, um wieder zu verbinden.",
+      "sync_case_not_found": "Diesen Konflikt gibt es nicht mehr.",
+      "sync_case_earlier": "Ein Konflikt einer früheren Verbindung kann nur verworfen werden.",
+      "sync_case_resolved": "Dieser Konflikt ist bereits entschieden.",
+      "sync_case_current": "Ein Konflikt der aktuellen Verbindung wird entschieden, nicht verworfen.",
+      "sync_case_changed": "Der Konflikt hat sich inzwischen geändert. Prüfe die Werte und entscheide erneut.",
+      "sync_resolution_pending": "Eine Entscheidung zu diesem Konflikt wartet auf den Server.",
+      "sync_resolution_invalid": "Diese Entscheidung ist für den Konflikt nicht möglich.",
+      "sync_choices_outdated": "Die Daten des Konflikts haben sich inzwischen geändert. Prüfe die Auswahl und entscheide erneut."
+    },
+    "credentialLost": "Die Zugangsdaten dieser Verbindung fehlen: Sie wurden nur im Arbeitsspeicher gehalten, und die Anwendung wurde beendet. Kopple erneut, um fortzufahren; deine Änderungen bleiben auf diesem Gerät.",
+    "locks": {
+      "unsupported-contract": "Diese Anwendung und der Server haben keine gemeinsame Sync-Version. Aktualisiere die ältere Seite; deine Arbeit auf diesem Gerät geht weiter.",
+      "client-update-required": "Der Server braucht eine neuere Version dieser Anwendung. Aktualisiere diese Anwendung; deine Arbeit auf diesem Gerät geht weiter.",
+      "server-update-required": "Der Server braucht eine Aktualisierung, bevor die Synchronisation weitergeht. Frage den Serverbetreiber; deine Arbeit auf diesem Gerät geht weiter. Das wird regelmäßig erneut geprüft.",
+      "unsupported-requires": "Die Daten des Servers nutzen Funktionen, die diese Anwendung noch nicht unterstützt. Aktualisiere diese Anwendung; deine Arbeit auf diesem Gerät geht weiter."
+    },
+    "indicator": {
+      "synchronized": "Synchronisiert",
+      "syncing": "Synchronisiere…",
+      "offline": "Offline",
+      "paused": "Synchronisation pausiert",
+      "compare": "Abgleich nötig",
+      "update": "Aktualisierung nötig",
+      "error": "Sync angehalten",
+      "notConnected": "Nicht verbunden",
+      "conflicts_one": "{{count}} offener Konflikt",
+      "conflicts_other": "{{count}} offene Konflikte"
+    },
+    "runsTitle": "Automatische Synchronisation",
+    "lastRun": "Letzter Lauf",
+    "nextRun": "Nächster Lauf",
+    "runOutcome": "{{time}}: {{outcome}}",
+    "runCounts": "Gesendet: {{sent}} · empfangen: {{applied}} · Dateien gesendet: {{uploaded}}, geladen: {{downloaded}}",
+    "noRunYet": "Seit dem Start noch keiner",
+    "runningNow": "Läuft gerade",
+    "runNow": "Jetzt synchronisieren",
+    "pause": "Pausieren",
+    "resume": "Fortsetzen",
+    "retry": "Erneut versuchen",
+    "runs": {
+      "synchronized": "abgeschlossen",
+      "interrupted": "unterbrochen, wird automatisch wiederholt",
+      "paused": "angehalten",
+      "locked": "angehalten, Aktualisierung nötig",
+      "unbound": "nicht verbunden",
+      "unavailable": "verschoben, andere Arbeit lief"
+    },
+    "cases": {
+      "openTitle": "Offene Konflikte",
+      "openHelp": "Gleichzeitige Änderungen auf verschiedenen Geräten, die der Server nicht zusammenführen konnte. Bis du entscheidest, bleibt der aktuelle Stand; die nicht übernommene Änderung wird als Alternative aufbewahrt. Jedes verbundene Gerät kann entscheiden.",
+      "earlierTitle": "Frühere Konflikte",
+      "earlierHelp": "Dieser Konflikt gehört zu einer früheren Verbindung. Er wird nicht mehr gesendet; sieh dir die Werte an und verwirf ihn, wenn du sie nicht mehr brauchst.",
+      "loadFailed": "Die Konflikte konnten nicht geladen werden.",
+      "open": "Entscheiden…",
+      "show": "Anzeigen",
+      "close": "Schließen",
+      "decide": "Entscheiden",
+      "deciding": "Wird gespeichert…",
+      "decided": "Entscheidung gespeichert. Sie wird mit dem nächsten Lauf gesendet.",
+      "dismiss": "Verwerfen",
+      "dismissing": "Wird verworfen…",
+      "dismissed": "Früheren Konflikt verworfen.",
+      "loadingChoices": "Auswahl wird geladen…",
+      "chooseLabel": "Was soll gelten?",
+      "tableCaption": "Werte des Konflikts: aktueller Stand und nicht übernommene Änderung",
+      "member": "Wert",
+      "confirmed": "Aktueller Stand",
+      "proposed": "Nicht übernommen",
+      "notSet": "(nicht gesetzt)",
+      "deleted": "gelöscht",
+      "changed": "geändert",
+      "kept": "bleibt",
+      "copy": "die Kopie",
+      "unknownName": "unbekannt",
+      "numbers": "Automatische Nummern:",
+      "numberLine": "{{item}}, {{field}}: {{number}}",
+      "heldBy": "{{number}}: {{items}}",
+      "kinds": {
+        "group": "Gruppe",
+        "inventory": "Inventar",
+        "field": "Feld",
+        "option": "Option",
+        "template": "Vorlage",
+        "item": "Eintrag",
+        "attachment": "Datei"
+      },
+      "objects": {
+        "group": "Gruppe „{{name}}“",
+        "inventory": "Inventar „{{name}}“",
+        "template": "Vorlage „{{name}}“",
+        "field": "Feld „{{name}}“ in „{{inventory}}“",
+        "option": "Option „{{name}}“ des Felds „{{field}}“",
+        "item": "Eintrag „{{name}}“ in „{{inventory}}“",
+        "itemUnnamed": "Eintrag in „{{inventory}}“",
+        "attachment": "Datei „{{name}}“"
+      },
+      "members": {
+        "object": "Objekt",
+        "name": "Name",
+        "description": "Beschreibung",
+        "group_id": "Gruppe",
+        "order_key": "Position (interner Schlüssel)",
+        "is_required": "Pflichtfeld",
+        "is_sortable": "Sortierbar",
+        "max_length": "Maximale Länge",
+        "reuse_deleted_ids": "Nummern gelöschter Einträge wiederverwenden",
+        "field_type": "Feldtyp",
+        "last_assigned_id": "Zuletzt vergebene Nummer",
+        "fields": "Felder",
+        "filename": "Dateiname",
+        "media_type": "Dateityp",
+        "inventory_id": "Inventar",
+        "field_id": "Feld",
+        "item_id": "Eintrag"
+      },
+      "titles": {
+        "content": "Unterschiedliche Änderungen an {{object}}",
+        "creation": "{{object}} wurde doppelt angelegt",
+        "deletion-confirmed": "{{object}} wurde gelöscht, während es anderswo geändert wurde",
+        "deletion-proposed": "{{object}} wurde gelöscht, während es anderswo geändert wurde",
+        "number": "Nummer doppelt vergeben: {{object}}",
+        "integrity": "Änderung nicht möglich: {{object}}"
+      },
+      "explanations": {
+        "content": "Dieselben Werte wurden unterschiedlich geändert. Der aktuelle Stand gilt; die andere Änderung wurde nicht übernommen und wird hier als Alternative aufbewahrt.",
+        "creation": "Das Objekt wurde auf zwei Geräten mit unterschiedlichen Werten angelegt. Der aktuelle Stand gilt; die andere Fassung wurde nicht übernommen und wird hier als Alternative aufbewahrt.",
+        "deletion-confirmed": "Das Objekt wurde gelöscht, und gleichzeitig wurden die Änderungen unten an ihm oder seinem Inhalt gemacht. Die Löschung gilt; die Änderungen wurden nicht übernommen und werden hier als Alternative aufbewahrt.",
+        "deletion-proposed": "Das Löschen des Objekts wurde nicht übernommen, weil es oder sein Inhalt gleichzeitig geändert wurde (unten). Das Objekt bleibt; die Löschung wird hier als Alternative aufbewahrt.",
+        "number": "Dieselbe automatische Nummer wurde auf zwei Geräten vergeben. Die Einträge, die sie zuerst hatten, behalten sie; der andere Eintrag behält die Nummer nur, wenn du es so entscheidest.",
+        "integrity": "Die Änderung wurde nicht übernommen; sie wird hier aufbewahrt, damit du sie sehen kannst. Nur der aktuelle Stand kann bleiben."
+      },
+      "integrity": {
+        "kind-mismatch": "Die Änderung würde das Objekt in eine andere Art von Objekt verwandeln.",
+        "revived-tombstone": "Die Änderung bezieht sich auf ein endgültig gelöschtes Objekt.",
+        "immutable-member": "Die Änderung betrifft einen Wert, der nach dem Anlegen nicht mehr geändert werden kann, etwa den Typ eines Felds.",
+        "other": "Die Änderung verletzt eine Regel der Daten."
+      },
+      "choiceNames": {
+        "confirmed": "Aktuellen Stand behalten",
+        "proposed": "Alternative übernehmen",
+        "both": "Beide behalten"
+      },
+      "choices": {
+        "content": {
+          "confirmed": "Die Werte bleiben, wie sie sind; die Alternative wird verworfen.",
+          "proposed": "Die Werte der Alternative ersetzen die aktuellen.",
+          "both": "Der Eintrag bleibt, wie er ist, und direkt danach wird eine Kopie mit den Werten der Alternative eingefügt."
+        },
+        "creation": {
+          "confirmed": "Die aktuelle Fassung bleibt; die Alternative wird verworfen.",
+          "proposed": "Die Alternative ersetzt die aktuelle Fassung."
+        },
+        "deletion-confirmed": {
+          "confirmed": "Das Objekt bleibt gelöscht; die Änderungen werden verworfen.",
+          "proposed": "Das Objekt wird mit allem wiederhergestellt, was die Löschung entfernt hat, und die Änderungen werden übernommen."
+        },
+        "deletion-proposed": {
+          "confirmed": "Das Objekt bleibt mit seinen Änderungen erhalten; die Löschung wird verworfen.",
+          "proposed": "Das Objekt wird jetzt gelöscht, mit allem, was dazugehört."
+        },
+        "number": {
+          "confirmed": "Die Einträge, die die Nummer hatten, behalten sie; dieser Eintrag bekommt die nächste freie Nummer.",
+          "proposed": "Dieser Eintrag behält die Nummer; die anderen Einträge bekommen die nächsten freien Nummern."
+        },
+        "integrity": {
+          "confirmed": "Der aktuelle Stand bleibt; die Änderung wird verworfen."
+        }
+      },
+      "choiceErrors": {
+        "number-exhausted": "In einem Feld mit automatischer ID ist keine Nummer mehr frei. Wähle eine andere Möglichkeit.",
+        "other": "Mit den aktuellen Daten nicht möglich. Wähle eine andere Möglichkeit."
+      },
+      "resolution": {
+        "pending": "Deine Entscheidung „{{choice}}“ wartet darauf, an den Server gesendet zu werden.",
+        "accepted": "Der Server hat die Entscheidung „{{choice}}“ angenommen. Das Ergebnis kommt mit dem nächsten Lauf.",
+        "superseded": "Ein anderes Gerät hat diesen Konflikt zuerst entschieden; diese Entscheidung gilt.",
+        "supersededProposed": "Ein anderes Gerät hat diesen Konflikt zuerst entschieden. Deine Wahl „{{choice}}“ wird erneut als neue Änderung gesendet.",
+        "errors": {
+          "stale-case": "Der Konflikt hat sich geändert, bevor deine Entscheidung ankam. Prüfe die Werte und entscheide erneut.",
+          "number-changed": "Die automatischen Nummern haben sich inzwischen geändert. Prüfe die neuen Nummern und entscheide erneut.",
+          "number-exhausted": "In einem Feld mit automatischer ID ist keine Nummer mehr frei. Wähle eine andere Möglichkeit.",
+          "invalid-choice": "Der Server hat die Entscheidung „{{choice}}“ für diesen Konflikt nicht angenommen. Entscheide erneut.",
+          "invalid-resolution": "Der Server hat die Entscheidung „{{choice}}“ nicht angenommen. Entscheide erneut.",
+          "other": "Der Server hat die Entscheidung „{{choice}}“ nicht angenommen. Entscheide erneut."
+        }
+      }
+    },
+    "integrity": {
+      "title": "Objekte, die nicht gesendet werden können",
+      "help": "Diese Objekte bleiben auf diesem Gerät, bis das Problem behoben ist; alles andere wird synchronisiert.",
+      "loadFailed": "Die Liste konnte nicht geladen werden.",
+      "named": "{{kind}} „{{name}}“",
+      "inInventory": "{{object}} in „{{inventory}}“",
+      "problems": {
+        "missing-hash": "Das Original der Datei fehlt oder ist beschädigt. Füge die Datei erneut hinzu oder entferne sie.",
+        "original-missing": "Das Original der Datei fehlt oder ist beschädigt. Füge die Datei erneut hinzu oder entferne sie und versuche es dann erneut.",
+        "duplicate-cell": "Der Eintrag enthält zwei Werte für ein Feld. Bearbeite den Eintrag und speichere ihn erneut.",
+        "unsupported-requires": "Das Objekt nutzt eine Funktion, die der Server nicht unterstützt. Aktualisiere den Server.",
+        "batch-limit": "Der Eintrag ist mit seinen Dateien größer, als der Server in einer Übertragung annimmt. Entferne oder verkleinere Dateien des Eintrags.",
+        "other": "Kann nicht gesendet werden: {{detail}}"
+      }
     }
   }
 }

@@ -764,7 +764,9 @@
       "device-mismatch": "This device was paired again, perhaps with another server. Compare the data to connect with it; nothing of the earlier connection is sent.",
       "unauthorized": "The server refused this device: it was revoked or suspended, or the account is locked. Ask the server operator, or pair again.",
       "locked": "This application or the server needs an update before synchronization can continue. Your work on this device continues.",
-      "other": "Synchronization stopped because of an internal error ({{reason}}). Comparing the data again keeps every change of this device."
+      "other": "Synchronization stopped because of an internal error ({{reason}}). Retry; your changes stay on this device. If it stops again, report the error.",
+      "user": "You paused synchronization. Changes on this device are collected and sent when you resume.",
+      "original-missing": "The original of a file is missing on this device, so it cannot be sent. The objects concerned are listed below. Retry after you added the file again or removed it."
     },
     "counts": "Unsent changes: {{changes}} · Open conflicts: {{cases}}",
     "replacementPending": "The server is still replacing its data with the data of this device.",
@@ -875,7 +877,211 @@
       "invalid_pairing_request": "Enter the server address, the pairing code and a device name.",
       "device_credential_unsaved": "The credential could not be stored on this device.",
       "too_many_attempts": "Too many failed attempts. Try again later.",
-      "unknown": "Something went wrong. Try again."
+      "unknown": "Something went wrong. Try again.",
+      "sync_not_bound": "This device is not connected to a server.",
+      "sync_not_active": "Synchronization is stopped. Resume it first.",
+      "sync_rejoin_needed": "Compare the data to connect again.",
+      "sync_case_not_found": "This conflict no longer exists.",
+      "sync_case_earlier": "A conflict of an earlier connection can only be dismissed.",
+      "sync_case_resolved": "This conflict is resolved already.",
+      "sync_case_current": "A conflict of the current connection is decided, not dismissed.",
+      "sync_case_changed": "The conflict changed meanwhile. Check the values and decide again.",
+      "sync_resolution_pending": "A decision on this conflict is waiting for the server.",
+      "sync_resolution_invalid": "This decision is not possible for the conflict.",
+      "sync_choices_outdated": "The data of the conflict changed meanwhile. Check the choices and decide again."
+    },
+    "credentialLost": "The credential of this connection is gone: it was kept in memory only and the application was closed. Pair again to continue; your changes stay on this device.",
+    "locks": {
+      "unsupported-contract": "This application and the server use no common sync version. Update the older of the two; your work on this device continues.",
+      "client-update-required": "The server needs a newer version of this application. Update this application; your work on this device continues.",
+      "server-update-required": "The server needs an update before synchronization can continue. Ask the server operator; your work on this device continues. This is checked again regularly.",
+      "unsupported-requires": "The server's data uses features this application does not support yet. Update this application; your work on this device continues."
+    },
+    "indicator": {
+      "synchronized": "Synchronized",
+      "syncing": "Synchronizing…",
+      "offline": "Offline",
+      "paused": "Synchronization paused",
+      "compare": "Comparison needed",
+      "update": "Update needed",
+      "error": "Sync stopped",
+      "notConnected": "Not connected",
+      "conflicts_one": "{{count}} open conflict",
+      "conflicts_other": "{{count}} open conflicts"
+    },
+    "runsTitle": "Automatic synchronization",
+    "lastRun": "Last run",
+    "nextRun": "Next run",
+    "runOutcome": "{{time}}: {{outcome}}",
+    "runCounts": "Sent: {{sent}} · received: {{applied}} · files sent: {{uploaded}}, loaded: {{downloaded}}",
+    "noRunYet": "None since the start",
+    "runningNow": "Running now",
+    "runNow": "Synchronize now",
+    "pause": "Pause",
+    "resume": "Resume",
+    "retry": "Retry",
+    "runs": {
+      "synchronized": "completed",
+      "interrupted": "interrupted, retried automatically",
+      "paused": "stopped",
+      "locked": "stopped, update needed",
+      "unbound": "not connected",
+      "unavailable": "postponed, other work was running"
+    },
+    "cases": {
+      "openTitle": "Open conflicts",
+      "openHelp": "Changes made at the same time on different devices that the server could not combine. Until you decide, the current state stays; the change that was not applied is kept as the alternative. Every connected device can decide.",
+      "earlierTitle": "Earlier conflicts",
+      "earlierHelp": "This conflict belongs to an earlier connection. It is no longer sent; look at the values and dismiss it when you no longer need them.",
+      "loadFailed": "The conflicts could not be loaded.",
+      "open": "Decide…",
+      "show": "Show",
+      "close": "Close",
+      "decide": "Decide",
+      "deciding": "Saving…",
+      "decided": "Decision saved. It is sent with the next run.",
+      "dismiss": "Dismiss",
+      "dismissing": "Dismissing…",
+      "dismissed": "Earlier conflict dismissed.",
+      "loadingChoices": "Loading the choices…",
+      "chooseLabel": "What should apply?",
+      "tableCaption": "Values of the conflict: current state and the change that was not applied",
+      "member": "Value",
+      "confirmed": "Current state",
+      "proposed": "Not applied",
+      "notSet": "(not set)",
+      "deleted": "deleted",
+      "changed": "changed",
+      "kept": "kept",
+      "copy": "the copy",
+      "unknownName": "unknown",
+      "numbers": "Automatic numbers:",
+      "numberLine": "{{item}}, {{field}}: {{number}}",
+      "heldBy": "{{number}}: {{items}}",
+      "kinds": {
+        "group": "Group",
+        "inventory": "Inventory",
+        "field": "Field",
+        "option": "Option",
+        "template": "Template",
+        "item": "Item",
+        "attachment": "File"
+      },
+      "objects": {
+        "group": "Group \"{{name}}\"",
+        "inventory": "Inventory \"{{name}}\"",
+        "template": "Template \"{{name}}\"",
+        "field": "Field \"{{name}}\" in \"{{inventory}}\"",
+        "option": "Option \"{{name}}\" of field \"{{field}}\"",
+        "item": "Item \"{{name}}\" in \"{{inventory}}\"",
+        "itemUnnamed": "Item in \"{{inventory}}\"",
+        "attachment": "File \"{{name}}\""
+      },
+      "members": {
+        "object": "Object",
+        "name": "Name",
+        "description": "Description",
+        "group_id": "Group",
+        "order_key": "Position (internal key)",
+        "is_required": "Required",
+        "is_sortable": "Sortable",
+        "max_length": "Maximum length",
+        "reuse_deleted_ids": "Reuse numbers of deleted items",
+        "field_type": "Field type",
+        "last_assigned_id": "Last assigned number",
+        "fields": "Fields",
+        "filename": "File name",
+        "media_type": "File type",
+        "inventory_id": "Inventory",
+        "field_id": "Field",
+        "item_id": "Item"
+      },
+      "titles": {
+        "content": "Different changes to {{object}}",
+        "creation": "{{object}} was created twice",
+        "deletion-confirmed": "{{object}} was deleted while it was changed elsewhere",
+        "deletion-proposed": "{{object}} was deleted while it was changed elsewhere",
+        "number": "Number assigned twice: {{object}}",
+        "integrity": "Change not possible: {{object}}"
+      },
+      "explanations": {
+        "content": "The same values were changed differently. The current state applies; the other change was not applied and is kept here as the alternative.",
+        "creation": "The object was created on two devices with different values. The current state applies; the other version was not applied and is kept here as the alternative.",
+        "deletion-confirmed": "The object was deleted, and the changes below were made to it or to its content at the same time. The deletion applies; the changes were not applied and are kept here as the alternative.",
+        "deletion-proposed": "Deleting the object was not applied, because it or its content was changed at the same time (below). The object stays; the deletion is kept here as the alternative.",
+        "number": "The same automatic number was assigned on two devices. The rows that held it first keep it; the other row keeps the number only once you decide.",
+        "integrity": "The change was not applied; it is kept here so you can see it. Only the current state can be kept."
+      },
+      "integrity": {
+        "kind-mismatch": "The change would turn the object into another kind of object.",
+        "revived-tombstone": "The change refers to an object that was deleted for good.",
+        "immutable-member": "The change alters a value that cannot change after creation, for example a field's type.",
+        "other": "The change breaks a rule of the data."
+      },
+      "choiceNames": {
+        "confirmed": "Keep the current state",
+        "proposed": "Apply the alternative",
+        "both": "Keep both"
+      },
+      "choices": {
+        "content": {
+          "confirmed": "The values stay as they are; the alternative is discarded.",
+          "proposed": "The values of the alternative replace the current ones.",
+          "both": "The item stays as it is, and a copy with the values of the alternative is added directly after it."
+        },
+        "creation": {
+          "confirmed": "The current version stays; the alternative is discarded.",
+          "proposed": "The alternative replaces the current version."
+        },
+        "deletion-confirmed": {
+          "confirmed": "The object stays deleted; the changes are discarded.",
+          "proposed": "The object is restored with everything the deletion removed, and the changes are applied."
+        },
+        "deletion-proposed": {
+          "confirmed": "The object stays with its changes; the deletion is discarded.",
+          "proposed": "The object is deleted now, with everything that belongs to it."
+        },
+        "number": {
+          "confirmed": "The rows that held the number keep it; this item gets the next free number.",
+          "proposed": "This item keeps the number; the other rows get the next free numbers."
+        },
+        "integrity": {
+          "confirmed": "The current state stays; the change is discarded."
+        }
+      },
+      "choiceErrors": {
+        "number-exhausted": "No number is left in an automatic ID field. Choose another option.",
+        "other": "Not possible with the current data. Choose another option."
+      },
+      "resolution": {
+        "pending": "Your decision \"{{choice}}\" waits to be sent to the server.",
+        "accepted": "The server accepted the decision \"{{choice}}\". The result arrives with the next run.",
+        "superseded": "Another device decided this conflict first; that decision applies.",
+        "supersededProposed": "Another device decided this conflict first. Your choice \"{{choice}}\" is sent again as a new change.",
+        "errors": {
+          "stale-case": "The conflict changed before your decision arrived. Check the values and decide again.",
+          "number-changed": "The automatic numbers changed meanwhile. Check the new numbers and decide again.",
+          "number-exhausted": "No number is left in an automatic ID field. Choose another option.",
+          "invalid-choice": "The server did not accept the decision \"{{choice}}\" for this conflict. Decide again.",
+          "invalid-resolution": "The server did not accept the decision \"{{choice}}\". Decide again.",
+          "other": "The server did not accept the decision \"{{choice}}\". Decide again."
+        }
+      }
+    },
+    "integrity": {
+      "title": "Objects that cannot be sent",
+      "help": "These objects stay on this device until the problem is fixed; everything else is synchronized.",
+      "loadFailed": "The list could not be loaded.",
+      "named": "{{kind}} \"{{name}}\"",
+      "inInventory": "{{object}} in \"{{inventory}}\"",
+      "problems": {
+        "missing-hash": "The original of the file is missing or damaged. Add the file again or remove it.",
+        "original-missing": "The original of the file is missing or damaged. Add the file again or remove it, then retry.",
+        "duplicate-cell": "The item holds two values for one field. Edit the item and save it again.",
+        "unsupported-requires": "The object uses a feature the server does not support. Update the server.",
+        "batch-limit": "The item with its files is larger than the server accepts in one transfer. Remove or shrink files of the item.",
+        "other": "Cannot be sent: {{detail}}"
+      }
     }
   }
 }
