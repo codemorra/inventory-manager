@@ -12,8 +12,7 @@ import sys
 import threading
 import unittest
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import ExitStack, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -38,7 +37,7 @@ from inventory_server.app import create_app
 from inventory_server.database import prepare_database
 from inventory_server.files import FileStore
 from inventory_server.transfers import TransferSlots
-from server_dialects import PYTHON, PostgresDatabase, SqliteDatabase, requires_postgresql
+from server_dialects import PYTHON, PostgresDatabase, SqliteDatabase, requires_postgresql, serving
 from test_device_credentials import make_certificate
 
 ORIGIN = "https://sync.test"
@@ -85,8 +84,12 @@ class Device:
         self.paths = LocalPaths.for_root(self.root)
         self.store = SqliteStore(self.paths.database)
         self.originals = ManagedOriginals(self.paths.attachments, self.store)
-        self.paired = devices.redeem(test.db, devices.create_pairing_code(test.db, test.home.id).code, name)
-        self.transport = ServerTransport(test.app, self.paired.credential)
+        self.origin = ORIGIN
+        self.pair(name)
+
+    def pair(self, name: str) -> None:
+        self.paired = devices.redeem(self.test.db, devices.create_pairing_code(self.test.db, self.test.home.id).code, name)
+        self.transport = ServerTransport(self.test.app, self.paired.credential)
 
     @property
     def device_id(self) -> str:
@@ -96,7 +99,7 @@ class Device:
         return SyncEngine(self.store, self.originals, self.transport, self.device_id, fault=fault)
 
     def bind(self):
-        return bind_first(self.engine(), ORIGIN)
+        return bind_first(self.engine(), self.origin)
 
     def run(self, fault=None):
         return self.engine(fault).run()
@@ -113,6 +116,20 @@ class Device:
     def upload(self, inventory: str, field: str, content: bytes) -> str:
         return self.call("POST", f"/inventories/{inventory}/fields/{field}/attachments", status=201, raw=content,
                          headers={"content-type": "application/octet-stream", "x-file-name": "f.bin"})["id"]
+
+    def row(self, inventory: str, item: str) -> tuple[int, dict[str, object]]:
+        """The row's revision and values by field ID, as the device's API shows them."""
+        shown = self.call("GET", f"/inventories/{inventory}/items/{item}")
+        return shown["revision"], {value["field_id"]: value["value"] for value in shown["values"]}
+
+    def save(self, inventory: str, item: str, values: dict[str, object]) -> None:
+        """Save the row as an editor does: every value the device shows, with ``values`` replacing some
+        (``None`` removes one)."""
+        revision, shown = self.row(inventory, item)
+        self.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": revision, "values": [
+            {"field_id": field_id, "value": value} for field_id, value in {**shown, **values}.items()
+            if value is not None
+        ]})
 
     def sql(self, query: str, parameters: tuple = ()) -> list[tuple]:
         with closing(connect(self.paths.database)) as db:
@@ -403,21 +420,13 @@ class SyncClientTests:
         return inventory, text_field, files, item, staged
 
     def row(self, device: Device, inventory: str, item: str) -> tuple[int, dict[str, object]]:
-        """The row's revision and values by field ID, as the device's API shows them."""
-        shown = device.call("GET", f"/inventories/{inventory}/items/{item}")
-        return shown["revision"], {value["field_id"]: value["value"] for value in shown["values"]}
+        return device.row(inventory, item)
 
     def item(self, device: Device, inventory: str, field: str, value: str) -> str:
         return device.call("POST", f"/inventories/{inventory}/items", {"values": [{"field_id": field, "value": value}]}, 201)["id"]
 
     def save(self, device: Device, inventory: str, item: str, values: dict[str, object]) -> None:
-        """Save the row as an editor does: every value the device shows, with ``values`` replacing some
-        (``None`` removes one)."""
-        revision, shown = self.row(device, inventory, item)
-        device.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": revision, "values": [
-            {"field_id": field_id, "value": value} for field_id, value in {**shown, **values}.items()
-            if value is not None
-        ]})
+        device.save(inventory, item, values)
 
     def remove(self, device: Device, inventory: str, item: str) -> None:
         revision, _ = self.row(device, inventory, item)
@@ -1191,69 +1200,75 @@ class SyncClientTests:
 
 
 @unittest.skipUnless(shutil.which("openssl"), "openssl is not installed")
-class HttpsTransportTest(unittest.TestCase):
-    """The HTTPS transport against a real Sync server process with TLS and its own test CA."""
+class HttpsServer:
+    """A real Sync server process with TLS, its own test CA and the account ``home``; mixed with a database class."""
 
     def setUp(self) -> None:
-        folder = Path(self.enterContext(TemporaryDirectory()))
-        self.certificate, self.key = make_certificate(folder)
-        self.server_root = folder / "server"
-        self.environment = {name: value for name, value in os.environ.items() if name != "INVENTORY_DATABASE_URL"}
-        process = subprocess.Popen(
-            [sys.executable, "-m", "inventory_server.sync", "--data-root", str(self.server_root), "--port", "0",
-             "--tls-cert-file", str(self.certificate), "--tls-key-file", str(self.key)],
-            cwd=PYTHON, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=self.environment,
+        self.setUpDatabase()
+        self.certificate, self.key = make_certificate(Path(self.enterContext(TemporaryDirectory())))
+        self.port = 0
+        self.running = ExitStack()
+        self.addCleanup(self.stop)
+        self.start()
+        self.command("bootstrap", "home")
+
+    def start(self) -> None:
+        """Start the process; a restart keeps the port, because devices are bound to the origin."""
+        environment = {
+            **self.environment(), "INVENTORY_TLS_CERT_FILE": str(self.certificate), "INVENTORY_TLS_KEY_FILE": str(self.key),
+        }
+        self.port = self.running.enter_context(serving("sync", self.root, environment, port=self.port))["port"]
+        self.origin = f"https://127.0.0.1:{self.port}"
+
+    def stop(self) -> None:
+        self.running.close()
+
+    def command(self, *arguments: str) -> str:
+        """Run an operator command that must succeed; return its output."""
+        result = subprocess.run(
+            [sys.executable, "-m", "inventory_server.sync", "--data-root", str(self.root), *arguments],
+            cwd=PYTHON, capture_output=True, text=True, timeout=60, env={**os.environ, **self.environment()},
         )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
-        def stop() -> None:
-            process.terminate()
-            process.wait(timeout=15)
-            process.stdout.close()
-            process.stderr.close()
 
-        self.addCleanup(stop)
-        with ThreadPoolExecutor(max_workers=1) as threads:
-            line = threads.submit(process.stdout.readline).result(timeout=30)
-        self.origin = f"https://127.0.0.1:{json.loads(line)['port']}"
-        self.assertEqual(self.command("bootstrap", "home").returncode, 0)
+class HttpsDevice(Device):
+    """A Local installation paired over HTTPS with ``account`` of an :class:`HttpsServer`."""
 
-    def command(self, *arguments: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            [sys.executable, "-m", "inventory_server.sync", "--data-root", str(self.server_root), *arguments],
-            cwd=PYTHON, capture_output=True, text=True, timeout=60, env=self.environment,
-        )
+    def __init__(self, test: HttpsServer, name: str, account: str = "home"):
+        self.account = account
+        super().__init__(test, name)
 
-    def device(self, name: str) -> tuple[Path, SyncEngine, CredentialStore]:
-        code = self.command("pairing-code", "create", "home").stdout.split(": ", 1)[1].split(" ")[0]
-        credentials = CredentialStore()
-        credentials.hold(pair_device(self.origin, code, name, self.certificate))
-        root = Path(self.enterContext(TemporaryDirectory()))
-        local_app(root)
-        paths = LocalPaths.for_root(root)
-        store = SqliteStore(paths.database)
-        transport = HttpsTransport(self.origin, credentials, self.certificate)
-        return root, SyncEngine(store, ManagedOriginals(paths.attachments, store), transport, credentials.current().device_id), credentials
+    def pair(self, name: str) -> None:
+        self.origin = self.test.origin
+        code = self.test.command("pairing-code", "create", self.account).split(": ", 1)[1].split(" ")[0]
+        self.credentials = CredentialStore()
+        self.credentials.hold(pair_device(self.origin, code, name, self.test.certificate))
+        self.transport = HttpsTransport(self.origin, self.credentials, self.test.certificate)
+
+    @property
+    def device_id(self) -> str:
+        return self.credentials.current().device_id
+
+
+class HttpsTransportTest(HttpsServer, SqliteDatabase, unittest.TestCase):
+    """The HTTPS transport against a real Sync server process with TLS and its own test CA."""
 
     def test_two_devices_synchronize_an_attachment_over_https(self) -> None:
-        root_a, engine_a, _ = self.device("Laptop")
-        app = local_app(root_a)
-        inventory = request(app, "POST", "/api/inventories", headers={**WRITE_HEADERS, "content-type": "application/json"},
-                            body=b'{"name": "Tools"}')
-        inventory_id = json.loads(inventory[2])["id"]
-        field = json.loads(request(app, "POST", f"/api/inventories/{inventory_id}/fields", body=b'{"name": "F", "field_type": "attachment"}',
-                                   headers={**WRITE_HEADERS, "content-type": "application/json"})[2])["id"]
-        staged = json.loads(request(app, "POST", f"/api/inventories/{inventory_id}/fields/{field}/attachments", body=b"over tls",
-                                    headers={**WRITE_HEADERS, "content-type": "application/octet-stream", "x-file-name": "a"})[2])["id"]
-        request(app, "POST", f"/api/inventories/{inventory_id}/items", headers={**WRITE_HEADERS, "content-type": "application/json"},
-                body=json.dumps({"values": [{"field_id": field, "value": [staged]}]}).encode())
-        self.assertEqual(bind_first(engine_a, self.origin).outcome, "synchronized")
-        root_b, engine_b, _ = self.device("Phone")
-        result = bind_first(engine_b, self.origin)
+        laptop = HttpsDevice(self, "Laptop")
+        inventory = laptop.call("POST", "/inventories", {"name": "Tools"}, 201)["id"]
+        field = laptop.call("POST", f"/inventories/{inventory}/fields", {"name": "F", "field_type": "attachment"}, 201)["id"]
+        staged = laptop.upload(inventory, field, b"over tls")
+        laptop.call("POST", f"/inventories/{inventory}/items", {"values": [{"field_id": field, "value": [staged]}]}, 201)
+        self.assertEqual(laptop.bind().outcome, "synchronized")
+        phone = HttpsDevice(self, "Phone")
+        result = phone.bind()
         self.assertEqual((result.outcome, result.downloaded), ("synchronized", 1))
-        self.assertEqual((LocalPaths.for_root(root_b).attachments / f"{staged}.blob").read_bytes(), b"over tls")
+        self.assertEqual((phone.paths.attachments / f"{staged}.blob").read_bytes(), b"over tls")
 
     def test_the_credential_goes_only_to_its_origin_and_redirects_are_refused(self) -> None:
-        _root, engine, credentials = self.device("Laptop")
+        credentials = HttpsDevice(self, "Laptop").credentials
         other = HttpsTransport(self.origin.replace("127.0.0.1", "localhost"), credentials, self.certificate)
         with self.assertRaises(CredentialError):
             other.request("GET", "/api/v1/device", limit=1024)
