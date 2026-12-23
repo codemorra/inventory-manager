@@ -112,6 +112,10 @@ def apply_documents(
     return applied
 
 
+def _is_live(document: Document | None) -> bool:
+    return document is not None and document.get("deleted") is not True and document.get("absent") is not True
+
+
 def _apply_object(
     connection: Connection, document: Document, supported: Collection[str], now: str, applied: Applied,
 ) -> None:
@@ -126,6 +130,8 @@ def _apply_object(
             connection, kind, object_id, base if base is not None else {"kind": kind, "id": object_id, "absent": True},
         )
         state.store_base(connection, document)
+        if base is None and _is_live(marked.edit_base):
+            state.set_prior(connection, marked.edit_base)
         applied.kept += 1
         return
     try:
@@ -133,6 +139,9 @@ def _apply_object(
     except Unpublishable:
         local = None
     state.store_base(connection, document)
+    if base is None and _is_live(local):
+        # Proposed here and deleted elsewhere before the device read it: changes were made on what it proposed.
+        state.set_prior(connection, local)
     state.settle_proposals(connection, kind, object_id)
     if local is not None and canonical_text(local) == canonical_text(document):
         applied.based += 1
