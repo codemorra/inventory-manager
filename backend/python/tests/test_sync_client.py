@@ -799,6 +799,74 @@ class SyncClientTests:
         self.assertIn('"deleted":true', self.server_documents()[text_field])
         self.assertEqual(self.b.cases(), [])
 
+    def test_an_attachment_the_server_withheld_can_be_deleted_afterwards(self) -> None:
+        inventory, _text, files, item, _staged = self.row_with_file()
+        self.save(self.a, inventory, item, {files: [self.a.upload(inventory, files, b"from a")]})
+        self.save(self.b, inventory, item, {files: [self.b.upload(inventory, files, b"from b")]})
+        self.a.run()
+        original = self.b.transport.request
+
+        def removed_meanwhile(method, path, **arguments):
+            response = original(method, path, **arguments)
+            if path == "/api/v1/sync/operations" and json.loads(response.body).get("status") == "ok":
+                self.b.transport.request = original
+                # Before the answer is stored, the user removes the attachment the server just withheld.
+                self.save(self.b, inventory, item, {files: None})
+            return response
+
+        self.b.transport.request = removed_meanwhile
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_settled()
+
+    def interrupt_after_answer(self, device: Device) -> None:
+        """The device's next run ends right after a batch was answered, before it reads the feed again."""
+        original = device.transport.request
+        answered: list[str] = []
+
+        def interrupted(method, path, **arguments):
+            if path.startswith("/api/v1/sync/feed") and answered:
+                device.transport.request = original
+                raise TransportError("request not sent")
+            response = original(method, path, **arguments)
+            if path == "/api/v1/sync/operations" and json.loads(response.body).get("status") == "ok":
+                answered.append(path)
+            return response
+
+        device.transport.request = interrupted
+        self.assertEqual(device.run().outcome, "interrupted")
+
+    def test_an_edit_after_an_interrupted_run_does_not_conflict_with_the_own_value(self) -> None:
+        inventory, text_field, _files, item, _staged = self.row_with_file()
+        self.save(self.b, inventory, item, {text_field: "first"})
+        self.interrupt_after_answer(self.b)
+        self.save(self.b, inventory, item, {text_field: "second"})
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual(self.b.cases(), [])
+        self.assertEqual(self.row(self.a, inventory, item)[1][text_field], "second")
+
+    def test_an_edit_of_a_withheld_row_after_an_interrupted_run_is_a_case_again(self) -> None:
+        inventory, text_field, _files = self.bind_both()
+        self.a.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.a.run()
+        # Both are edited here too, so they stay visible until the server's answer is worked in.
+        self.rename(self.b, inventory, "Renamed")
+        revision = self.b.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        self.b.call("PATCH", f"/inventories/{inventory}/fields/{text_field}", {"name": "Title", "expected_revision": revision})
+        item = self.b.call("POST", f"/inventories/{inventory}/items", {"values": [
+            {"field_id": text_field, "value": "first"},
+        ]}, 201)["id"]
+        self.interrupt_after_answer(self.b)
+        self.save(self.b, inventory, item, {text_field: "second"})
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual({case["kind"] for case in self.b.cases()}, {"deletion"})
+        self.assertTrue(any('"second"' in json.dumps(case) for case in self.b.cases()))
+
     # Ambiguous commits and aborts
 
     def test_a_lost_answer_is_resolved_by_replay_even_after_another_device_reverted_the_value(self) -> None:
