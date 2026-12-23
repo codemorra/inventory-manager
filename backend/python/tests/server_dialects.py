@@ -88,22 +88,32 @@ class PostgresDatabase:
 
 
 @contextmanager
-def serving(profile: str, root: Path, environment: dict[str, str] | None = None) -> Iterator[dict]:
+def serving(
+    profile: str, root: Path, environment: dict[str, str] | None = None, earlier: list[dict] | None = None,
+) -> Iterator[dict]:
     """Run ``python -m inventory_server.<profile>`` on a free port and yield its readiness event.
 
     The process is stopped on exit and must end through the SIGTERM it was sent.
+
+    Args:
+        earlier: Receives the events printed before readiness; without it there must be none.
     """
     process = subprocess.Popen(
         [sys.executable, "-m", f"inventory_server.{profile}", "--data-root", str(root), "--port", "0"],
         cwd=PYTHON, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **(environment or {})},
     )
     try:
-        with ThreadPoolExecutor(max_workers=1) as threads:
-            line = threads.submit(process.stdout.readline).result(timeout=20)
-        if not line:
-            process.wait(timeout=10)
-            raise AssertionError(f"The server did not start: {process.stderr.read()}")
-        yield json.loads(line)
+        while True:
+            with ThreadPoolExecutor(max_workers=1) as threads:
+                line = threads.submit(process.stdout.readline).result(timeout=20)
+            if not line:
+                process.wait(timeout=10)
+                raise AssertionError(f"The server did not start: {process.stderr.read()}")
+            event = json.loads(line)
+            if event["event"] == "ready" or earlier is None:
+                break
+            earlier.append(event)
+        yield event
     finally:
         process.terminate()
         process.wait(timeout=15)

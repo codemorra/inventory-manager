@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from contextlib import closing
 
 import uvicorn
+from sqlalchemy import Engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from . import backups, commands, restores, schedule, sync_compaction
@@ -20,8 +21,8 @@ from .files import FileStore
 from .replacements import Replacements
 from .transfers import TransferSlots
 from .app import Profile, create_app
-from .configuration import check_exposure, check_tls_files, load_configuration
-from .database import create_database_engine, prepare_database
+from .configuration import ServerConfiguration, check_exposure, check_tls_files, load_configuration
+from .database import create_database_engine, head_revision, prepare_database, upgradable_revision
 from .health import readiness_checks
 from .logs import configure_logging
 from .root import MaintenanceBusy, ServerPaths, check_root, create_directories, hold_maintenance_lock, hold_root_lock
@@ -32,20 +33,20 @@ logger = logging.getLogger("inventory_server")
 class ReadyServer(uvicorn.Server):
     """Report readiness on standard output once Uvicorn accepts connections."""
 
-    def __init__(self, config: uvicorn.Config, profile: Profile, database: str):
+    def __init__(self, config: uvicorn.Config, profile: Profile, preparation: dict[str, str]):
         """
         Args:
-            database: How the database was prepared (``initialized``, ``upgraded`` or ``existing``).
+            preparation: What :func:`prepare` returned; part of the readiness event.
         """
         super().__init__(config)
         self.profile = profile
-        self.database = database
+        self.preparation = preparation
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         await super().startup(sockets)
         if self.started:
             print(
-                json.dumps({"event": "ready", "port": self.config.port, "profile": self.profile, "database": self.database}),
+                json.dumps({"event": "ready", "port": self.config.port, "profile": self.profile, **self.preparation}),
                 flush=True,
             )
             logger.info("Application started", extra={"profile": self.profile})
@@ -72,7 +73,61 @@ def database_failure(error: SQLAlchemyError) -> str:
     return f"The database cannot be used ({type(driver).__name__}: {detail})."
 
 
-def _release_backup_references(engine, paths: ServerPaths) -> None:
+def _remove_unused_backup(engine: Engine, revision: str, created: backups.CreatedBackup) -> None:
+    """Remove the archive written before a failed migration, if the database is still at ``revision``.
+
+    A failure can also follow the migration's commit; the archive is then the only copy of the old state
+    and stays, as it does when the revision cannot be read.
+    """
+    try:
+        if upgradable_revision(engine) == revision:
+            created.path.unlink(missing_ok=True)
+            logger.info("Backup removed after the failed migration", extra={"backup": created.path.name})
+    except (OSError, SQLAlchemyError):
+        logger.exception("Backup kept after the failed migration", extra={"backup": created.path.name})
+
+
+def prepare(engine: Engine, paths: ServerPaths, configuration: ServerConfiguration) -> dict[str, str]:
+    """Make the database usable (:func:`prepare_database`), with a full backup before it migrates existing data.
+
+    Nothing is migrated without a complete archive. A failed migration changes nothing, so its archive is
+    removed again: a server that is restarted automatically would otherwise write one on every attempt.
+
+    Returns:
+        ``database`` (``initialized``, ``upgraded`` or ``existing``) and, after a migration, ``backup``
+        (the archive's file name).
+
+    Raises:
+        BackupError: The backup failed; the database is unchanged.
+        MaintenanceBusy: A migration is needed while another backup or a restore runs.
+        IncompatibleDatabase: As :func:`prepare_database`.
+    """
+    revision = upgradable_revision(engine)
+    if revision is None:
+        return {"database": prepare_database(engine)}
+    with hold_maintenance_lock(paths, "backup"):
+        migration = {"from": revision, "to": head_revision()}
+        # The backup can take long; without this line a waiting operator sees nothing.
+        print(json.dumps({"event": "migration-backup", **migration}), flush=True)
+        logger.info("Backup before the migration started", extra=migration)
+        try:
+            created = backups.create_backup(
+                engine, paths, backups.backup_directory(paths, configuration.backup_directory), "full",
+                origin="pre-migration", free_space_reserve=configuration.free_space_reserve,
+            )
+        except (backups.BackupError, OSError) as error:
+            raise backups.BackupError(
+                f"The backup before the database upgrade failed, so nothing was upgraded: {error}"
+            ) from error
+        try:
+            state = prepare_database(engine)
+        except BaseException:
+            _remove_unused_backup(engine, revision, created)
+            raise
+    return {"database": state, "backup": created.path.name}
+
+
+def _release_backup_references(engine: Engine, paths: ServerPaths) -> None:
     """Drop references a crashed backup left, unless a backup is running now (it drops them itself)."""
     try:
         with hold_maintenance_lock(paths, "backup"):
@@ -161,8 +216,8 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                 logger.warning("Interrupted restore completed")
             engine = create_database_engine(paths, configuration.database_url)
             try:
-                state = prepare_database(engine)
-                logger.info("Database prepared", extra={"database": state})
+                preparation = prepare(engine, paths, configuration)
+                logger.info("Database prepared", extra=preparation)
                 files = FileStore(engine, paths, configuration.free_space_reserve)
                 files.recover()
                 _release_backup_references(engine, paths)
@@ -202,12 +257,12 @@ def main(profile: Profile, argv: Sequence[str] | None = None) -> int:
                         http="h11", ws="none", log_config=None, **tls,
                     )
                     try:
-                        ReadyServer(config, profile, state).run(sockets=[listener])
+                        ReadyServer(config, profile, preparation).run(sockets=[listener])
                     finally:
                         stop_cleanup.set()
             finally:
                 engine.dispose()
-    except (OSError, ValueError, sqlite3.Error) as error:
+    except (backups.BackupError, OSError, ValueError, sqlite3.Error) as error:
         return fail(logged, str(error))
     except SQLAlchemyError as error:
         return fail(logged, database_failure(error))
