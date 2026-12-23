@@ -425,10 +425,30 @@ A resolution names `case_id`, the `case_version` it was decided on and a
 - A content resolution applies to all conflicting members of its object at
   once; there is no choice per member.
 
+The confirmed state may have changed since the case was opened. The documents
+a resolution publishes reference live objects only (section 9.6):
+
+- Parts whose field, group, row or attachment no longer exists are left out
+  and the rest applies: a cell of a deleted field, an attachment that was
+  deleted in an attachment cell (also one the confirmed side had deleted
+  before the case was opened; an attachment cell without entries is removed),
+  a `group_id` (the confirmed group stays) and a unit of a deleted object.
+- A choice other than `confirmed` is rejected with `invalid-resolution` if
+  the case's object or root is deleted and the choice does not restore it, if
+  its parent no longer exists, or if parts were left out and nothing of the
+  alternative remains.
+- `confirmed` is always possible. For a `number` case whose row can no longer
+  exist it publishes the resolved case only.
+- A restore (`deletion`, `deleted_by` `confirmed`) publishes a base value
+  only for what is not live. Of a withheld document whose object is live
+  again and has a base in `deleted`, only the members and cells that differ
+  from that base are applied.
+
 ### 10.3 Keeping both rows
 
 The confirmed row stays unchanged. A copy is added: the confirmed row with
-the proposed values of all conflicting members, under the UUID that the
+the proposed values of all conflicting members (without the parts section
+10.2 leaves out), under the UUID that the
 resolution names in `new_ids` for the row, with the resolution's `order_key`
 (SHOULD sort directly after the original). Every attachment in the copy's
 attachment cells becomes a new attachment document with the UUID from

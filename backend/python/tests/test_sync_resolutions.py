@@ -330,6 +330,100 @@ class ResolutionTests(ComparisonFixture):
         self.assert_consistent()
         self.assertEqual(self.values(self.a, inventory, item), {text_field: "x", note: "offline"})
 
+    # Decisions after something the case needs is gone
+
+    def save(self, device: Device, inventory: str, item: str, values: dict) -> None:
+        revision = device.call("GET", f"/inventories/{inventory}/items/{item}")["revision"]
+        device.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": revision, "values": [
+            {"field_id": field, "value": value} for field, value in values.items()
+        ]})
+
+    def assert_account_goes_on(self) -> None:
+        """Every device still synchronizes an unrelated change: the server state has no broken reference."""
+        for device in (self.a, self.b):
+            device.call("POST", "/inventories", {"name": f"After {device.paired.device.name}"}, 201)
+            self.assertEqual(device.run().outcome, "synchronized", device.paired.device.name)
+        self.a.run()
+        self.assert_consistent()
+        self.assert_converged()
+
+    def test_after_the_field_was_deleted_only_the_current_state_can_be_kept(self) -> None:
+        inventory, text_field, item, case_id = self.content_case()
+        self.a.call("DELETE", f"/inventories/{inventory}/fields/{text_field}", status=204)
+        self.a.run()
+        self.b.run()
+        offered = self.choices(self.b, case_id)
+        self.assertEqual([(entry["choice"], entry.get("error")) for entry in offered["choices"]], [
+            ("confirmed", None), ("proposed", "invalid-resolution"), ("both", "invalid-resolution"),
+        ])
+        # The own value stays visible in the case.
+        self.assertEqual([member["proposed"] for member in self.case(self.b)["document"]["members"]], ["b"])
+        self.decide(self.b, case_id, "confirmed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case_id)
+        self.assertEqual(self.values(self.a, inventory, item), {})
+        self.assert_account_goes_on()
+
+    def test_taking_a_file_list_leaves_out_a_file_the_other_side_removed(self) -> None:
+        inventory, text_field, files = self.bound()
+        for choice in ("proposed", "both"):
+            with self.subTest(choice=choice):
+                removed, kept = (self.a.upload(inventory, files, f"{choice} {name}".encode()) for name in ("removed", "kept"))
+                item = self.a.call("POST", f"/inventories/{inventory}/items", {"values": [
+                    {"field_id": text_field, "value": choice}, {"field_id": files, "value": [removed, kept]},
+                ]}, 201)["id"]
+                self.a.run()
+                self.b.run()
+                self.save(self.a, inventory, item, {text_field: choice, files: [kept]})
+                self.a.run()
+                added = self.b.upload(inventory, files, f"{choice} added".encode())
+                self.save(self.b, inventory, item, {text_field: choice, files: [removed, kept, added]})
+                self.b.run()
+                case = self.case(self.b)
+                self.assertEqual(case["document"]["kind"], "content")
+                self.decide(self.b, case["id"], choice)
+                self.b.run()
+                self.a.run()
+                self.assert_resolved(case["id"])
+                contents = [f"{choice} kept".encode(), f"{choice} added".encode()]
+                for device in (self.a, self.b):
+                    shown = [
+                        [(device.paths.attachments / f"{file}.blob").read_bytes() for file in values[files]]
+                        for row in device.call("GET", f"/inventories/{inventory}/items")
+                        if (values := {value["field_id"]: value["value"] for value in row["values"]})[text_field] == choice
+                    ]
+                    self.assertEqual(shown, [contents] if choice == "proposed" else [contents[:1], contents])
+                self.assert_account_goes_on()
+
+    def test_a_second_restore_of_an_inventory_keeps_what_changed_since_the_first(self) -> None:
+        inventory, text_field, _files = self.bound()
+        first, second = (self.item(self.a, inventory, text_field, value) for value in ("one", "two"))
+        self.a.run()
+        self.b.run()
+        third = Device(self, "Tablet")
+        self.assertEqual(third.bind().outcome, "synchronized")
+        self.a.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.a.run()
+        for device, item, value in ((self.b, first, "one b"), (third, second, "two c")):
+            self.save(device, inventory, item, {text_field: value})
+            self.assertEqual(device.run().outcome, "synchronized")
+        self.b.run()
+        earlier, later = sorted(self.cases(self.b), key=lambda case: first not in json.dumps(case["document"]["withheld"]))
+        self.decide(self.b, earlier["id"], "proposed")
+        self.b.run()
+        revision = self.b.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        self.b.call("PATCH", f"/inventories/{inventory}", {"name": "Renamed since", "expected_revision": revision})
+        self.b.run()
+        self.decide(self.b, later["id"], "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(later["id"])
+        for device in (self.a, self.b):
+            self.assertEqual(device.call("GET", f"/inventories/{inventory}")["name"], "Renamed since")
+            self.assertEqual([self.values(device, inventory, item)[text_field] for item in (first, second)], ["one b", "two c"])
+        self.assert_account_goes_on()
+
     def test_integrity_and_creation_cases_offer_their_choices_only(self) -> None:
         self.bound()
         group = new_id()

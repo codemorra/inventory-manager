@@ -1759,6 +1759,293 @@
           }
         }
       }
+    },
+    {
+      "name": "inventory deleted since: keeping the confirmed state only closes the case",
+      "case": {
+        "id": "70000000-0000-4000-8000-000000000001",
+        "version": 1,
+        "status": "open",
+        "kind": "number",
+        "object": {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000002"
+        },
+        "collisions": [
+          {
+            "field_id": "20000000-0000-4000-8000-000000000003",
+            "number": 1,
+            "holders": ["30000000-0000-4000-8000-000000000001"]
+          }
+        ],
+        "withheld": [
+          {
+            "object": {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002"
+            },
+            "path": [],
+            "proposed": {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000003": 1
+              }
+            }
+          }
+        ],
+        "files": []
+      },
+      "resolution": {
+        "case_id": "70000000-0000-4000-8000-000000000001",
+        "case_version": 1,
+        "choice": "confirmed"
+      },
+      "documents": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "deleted": true
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "expected": {
+        "status": "applied",
+        "documents": [],
+        "case": {
+          "id": "70000000-0000-4000-8000-000000000001",
+          "version": 2,
+          "status": "resolved",
+          "kind": "number",
+          "object": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000002"
+          },
+          "collisions": [
+            {
+              "field_id": "20000000-0000-4000-8000-000000000003",
+              "number": 1,
+              "holders": ["30000000-0000-4000-8000-000000000001"]
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "order_key": "b",
+                "cells": {
+                  "20000000-0000-4000-8000-000000000003": 1
+                }
+              }
+            }
+          ],
+          "files": [],
+          "resolution": {
+            "choice": "confirmed",
+            "case_version": 1
+          }
+        }
+      }
+    },
+    {
+      "name": "inventory deleted since: the proposed row cannot keep its number",
+      "case": {
+        "id": "70000000-0000-4000-8000-000000000001",
+        "version": 1,
+        "status": "open",
+        "kind": "number",
+        "object": {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000002"
+        },
+        "collisions": [
+          {
+            "field_id": "20000000-0000-4000-8000-000000000003",
+            "number": 1,
+            "holders": ["30000000-0000-4000-8000-000000000001"]
+          }
+        ],
+        "withheld": [
+          {
+            "object": {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002"
+            },
+            "path": [],
+            "proposed": {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000003": 1
+              }
+            }
+          }
+        ],
+        "files": []
+      },
+      "resolution": {
+        "case_id": "70000000-0000-4000-8000-000000000001",
+        "case_version": 1,
+        "choice": "proposed"
+      },
+      "documents": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "deleted": true
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "expected": {
+        "status": "rejected",
+        "error": "invalid-resolution"
+      }
+    },
+    {
+      "name": "number field deleted since: the row is added without a number",
+      "case": {
+        "id": "70000000-0000-4000-8000-000000000001",
+        "version": 1,
+        "status": "open",
+        "kind": "number",
+        "object": {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000002"
+        },
+        "collisions": [
+          {
+            "field_id": "20000000-0000-4000-8000-000000000003",
+            "number": 1,
+            "holders": ["30000000-0000-4000-8000-000000000001"]
+          }
+        ],
+        "withheld": [
+          {
+            "object": {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002"
+            },
+            "path": [],
+            "proposed": {
+              "kind": "item",
+              "id": "30000000-0000-4000-8000-000000000002",
+              "inventory_id": "10000000-0000-4000-8000-000000000001",
+              "order_key": "b",
+              "cells": {
+                "20000000-0000-4000-8000-000000000003": 1
+              }
+            }
+          }
+        ],
+        "files": []
+      },
+      "resolution": {
+        "case_id": "70000000-0000-4000-8000-000000000001",
+        "case_version": 1,
+        "choice": "confirmed"
+      },
+      "documents": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "deleted": true
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {}
+        }
+      ],
+      "expected": {
+        "status": "applied",
+        "documents": [
+          {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000002",
+            "inventory_id": "10000000-0000-4000-8000-000000000001",
+            "order_key": "b",
+            "cells": {}
+          }
+        ],
+        "case": {
+          "id": "70000000-0000-4000-8000-000000000001",
+          "version": 2,
+          "status": "resolved",
+          "kind": "number",
+          "object": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000002"
+          },
+          "collisions": [
+            {
+              "field_id": "20000000-0000-4000-8000-000000000003",
+              "number": 1,
+              "holders": ["30000000-0000-4000-8000-000000000001"]
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "order_key": "b",
+                "cells": {
+                  "20000000-0000-4000-8000-000000000003": 1
+                }
+              }
+            }
+          ],
+          "files": [],
+          "resolution": {
+            "choice": "confirmed",
+            "case_version": 1
+          }
+        }
+      }
     }
   ]
 }
