@@ -118,6 +118,24 @@ def schema_status(engine: Engine) -> str:
     return "ok" if families == [SCHEMA_FAMILY] else "unsupported"
 
 
+def upgradable_revision(engine: Engine) -> str | None:
+    """The older known revision :func:`prepare_database` would migrate this database from; changes nothing.
+
+    Returns:
+        ``None`` for a new, current, newer or foreign database, which :func:`prepare_database` handles without
+        migrating existing data.
+    """
+    with engine.connect() as connection:
+        tables = set(inspect(connection).get_table_names())
+        if LOCAL_LEDGER in tables or not {"alembic_version", server_identity.name} <= tables:
+            return None
+        versions = _versions(connection)
+        if len(versions) != 1 or versions[0] not in known_revisions() or versions[0] == _head():
+            return None
+        families = connection.execute(select(server_identity.c.schema_family)).scalars().all()
+    return versions[0] if families == [SCHEMA_FAMILY] else None
+
+
 def prepare_database(engine: Engine) -> str:
     """Create the schema in an empty database, or upgrade a known older revision; refuse anything else.
 

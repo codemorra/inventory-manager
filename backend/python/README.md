@@ -147,8 +147,9 @@ it never appears in logs, errors or readiness answers. Logs are one JSON object 
 only the device API (below) exists; everything else answers 404 and no Local system route exists. Readiness answers 200 only if the database answers, the schema is current, the
 original storage `data/originals` accepts writes and `config/recovery-pending` is absent; otherwise
 503 with a status per check. The readiness event on standard output is
-`{"event": "ready", "port": N, "profile": "sync", "database": "initialized"}`. A stop by signal ends the process with that signal,
-as Uvicorn re-raises it.
+`{"event": "ready", "port": N, "profile": "sync", "database": "initialized"}`; `database` is `initialized`,
+`existing` or `upgraded`, and after an upgrade `backup` names the archive written before it. A stop by signal
+ends the process with that signal, as Uvicorn re-raises it.
 
 The schema family (`inventory_server/schema.py`, Alembic chain in `inventory_server/migrations/`)
 is the same on SQLite (exactly one account, enforced by a unique expression index) and
@@ -161,6 +162,17 @@ tables of revision 0002, which no server version wrote; it refuses a database in
 holds a row. Revision 0010 adds the replacement tables (`replacements`, `replacement_pages`,
 `replacement_documents`); it is additive, and archives of revision 0009 restore. SQLite switches to WAL only after a database was accepted. Several server processes may share a PostgreSQL database; their first
 start is serialized by an advisory lock.
+
+**Upgrade.** Before a start migrates an older database it writes a full server backup with all originals
+(origin `pre-migration`, see "Server backups") to the backup directory; no option skips it. Without a complete
+archive (too little free space, a missing or damaged original, another backup or a restore running) the start
+fails and nothing is changed. Because the backup can take long, standard output gets
+`{"event": "migration-backup", "from": "0009", "to": "0010"}` before it begins; the server listens only after
+the migration. The migration is one transaction: if it fails, the database keeps its old revision and the
+archive just written is removed again, so a server that is restarted automatically does not fill the disk. A
+process killed during the migration can leave one unneeded archive. After a successful migration the archive
+stays until the operator deletes it. Servers of other roots on the same PostgreSQL database must be stopped
+before an upgrade; this is not enforced.
 
 Writes go through `inventory_server.store.account_transaction(engine, account_id, generation)`.
 It locks the account's data row (a row lock on PostgreSQL, the write lock on SQLite) and rejects a
@@ -408,7 +420,7 @@ The directory is `--directory`, else `--backup-directory`/`INVENTORY_BACKUP_DIRE
 
 **Format v1.** One ZIP file (ZIP64) `inventory-server-<kind>-<UTC>-<run>.zip`. `manifest.json`, the
 last member, names format and version, kind (`full`, `account`), origin (`manual`, `scheduled`,
-`pre-restore`, `pre-replacement`), dialect, Alembic schema revision and family, server identity, the accounts, the
+`pre-restore`, `pre-replacement`, `pre-migration`), dialect, Alembic schema revision and family, server identity, the accounts, the
 creation time and every member with path, byte size and SHA-256; a table member also has its columns
 and row count. Tables are JSON Lines below `tables/`, parents first, one JSON array of the column
 values per row ordered by primary key; values are strings, integers or `null`, so nothing is
@@ -417,6 +429,11 @@ identity and devices (full only) and per account its account and data rows, prof
 entries, and the published instances held by `attachment` or `case`
 references with those references. Uploads, `upload` holds, pairing codes, the device sync state and
 receipts are never captured.
+
+**Older revisions.** A `pre-migration` archive holds the captured tables and columns the database has at its own
+revision and names that revision; a restore creates this revision, loads the rows and migrates them. Every later
+migration must keep this working: an archive of every earlier revision stays restorable.
+`tests/test_server_migration_backup.py` checks it for each known revision.
 
 **Capture.** All rows come from one read snapshot (PostgreSQL `REPEATABLE READ READ ONLY`, SQLite
 one read transaction under WAL), so they agree with each other while devices keep syncing. Before
@@ -516,8 +533,8 @@ while another backup or a restore holds the maintenance lock.
 
 Retention runs only after a successful run and only on scheduled full backups of this server in the
 schedule's directory: it keeps at most `--max-count` of them and removes those older than
-`--max-age-days`, but never the backup just written. Manual, pre-restore and pre-replacement
-backups, archives of other servers and damaged files are never pruned, and a failed run prunes nothing.
+`--max-age-days`, but never the backup just written. Backups of any other origin,
+archives of other servers and damaged files are never pruned, and a failed run prunes nothing.
 
 ## Local device credential
 

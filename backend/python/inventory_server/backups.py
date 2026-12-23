@@ -15,6 +15,9 @@ meanwhile. Not captured: uploads, ``upload`` holds, pairing codes, the device sy
 and the migration ledger. A full backup holds every account with the server identity and devices; an
 account backup only the rows of that one account and none of its devices.
 
+A database of an older revision can be captured too, which the server start does before it migrates one:
+the archive then holds the captured tables and columns that database has and names its revision.
+
 An archive is written as ``*.partial`` and renamed only after it is complete and flushed, so a run
 never leaves a complete-looking archive behind. The caller holds the maintenance lock in ``backup``
 mode (:func:`inventory_server.root.hold_maintenance_lock`): one run at a time, so a run removes the
@@ -34,7 +37,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Connection, Engine, Table, and_, delete, exists, select, text
+from sqlalchemy import Connection, Engine, Table, and_, column, delete, exists, inspect, select, text
 
 from inventory_domain.identity import new_id
 
@@ -56,8 +59,9 @@ MANIFEST_LIMIT = 64 * 1024 * 1024
 # A row holds at most two documents of the sync message limit (16 MiB) plus escaping.
 LINE_LIMIT = 256 * 1024 * 1024
 KINDS = ("full", "account")
-# ``pre-replacement``: written by the server before a device replaces an account's data (never pruned).
-ORIGINS = ("manual", "scheduled", "pre-restore", "pre-replacement")
+# Written by the server itself and never pruned: ``pre-replacement`` before a device replaces an account's
+# data, ``pre-migration`` before a start migrates the database.
+ORIGINS = ("manual", "scheduled", "pre-restore", "pre-replacement", "pre-migration")
 PARTIAL = ".partial"
 NAME = re.compile(r"inventory-server-(full|account)-[0-9]{8}T[0-9]{9}Z-[0-9a-f]{8}\.zip\Z")
 # Rows that hold an original in an archive; ``upload`` holds and ``backup`` references are never captured.
@@ -129,6 +133,11 @@ def backup_directory(paths: ServerPaths, configured: Path | None) -> Path:
 # References
 
 
+def _has_references(connection: Connection) -> bool:
+    """Whether the database has the original tables; revisions before 0005 hold no originals."""
+    return inspect(connection).has_table(file_references.name)
+
+
 def release_references(engine: Engine, run_id: str | None = None) -> None:
     """Drop the ``backup`` references of one run, or of every run when ``run_id`` is ``None``.
 
@@ -138,7 +147,8 @@ def release_references(engine: Engine, run_id: str | None = None) -> None:
     if run_id is not None:
         condition.append(file_references.c.holder_id == run_id)
     with write_connection(engine) as connection, connection.begin():
-        connection.execute(delete(file_references).where(*condition))
+        if _has_references(connection):
+            connection.execute(delete(file_references).where(*condition))
 
 
 def _referenced(account_id: str | None):
@@ -172,6 +182,8 @@ def _hold_referenced(engine: Engine, run_id: str, account_id: str | None) -> tup
     reading them and committing the references.
     """
     with write_connection(engine) as connection, connection.begin():
+        if not _has_references(connection):
+            return set(), 0
         rows = connection.execute(
             select(file_instances.c.account_id, file_instances.c.id, file_instances.c.byte_size)
             .where(_referenced(account_id)).with_for_update(read=True, of=file_instances)
@@ -267,11 +279,12 @@ def _value(value: object) -> object:
 
 
 def _write_table(
-    archive: _Archive, connection: Connection, table: Table, kind: str, account_id: str | None, moment: datetime,
-    instances: dict[tuple[str, str], tuple[str, int]],
+    archive: _Archive, connection: Connection, table: Table, columns: list[str], kind: str, account_id: str | None,
+    moment: datetime, instances: dict[tuple[str, str], tuple[str, int]],
 ) -> dict[str, Any]:
-    columns = [column.name for column in table.columns]
-    query = select(*table.columns).order_by(*table.primary_key.columns)
+    """Write the rows of ``table`` in scope with ``columns``, the ones the database has at its revision."""
+    query = select(*(table.c[name] if name in table.c else column(name) for name in columns)).select_from(table)
+    query = query.order_by(*table.primary_key.columns)
     condition = _scope(table, kind, account_id)
     if condition is not None:
         query = query.where(condition)
@@ -348,8 +361,7 @@ def create_backup(
         directory: Target directory; created owner-only if missing.
         kind: ``full`` or ``account``.
         account_id: The account of an ``account`` backup.
-        origin: ``manual``, ``scheduled``, ``pre-restore`` or ``pre-replacement`` (retention prunes only
-            scheduled ones).
+        origin: One of ``ORIGINS`` (retention prunes only scheduled ones).
         free_space_reserve: Bytes the target file system must keep free beyond the estimated size.
 
     Raises:
@@ -429,9 +441,15 @@ def _capture(
         scope = connection.execute(query).scalars().all()
         if account_id is not None and not scope:
             raise BackupError("The account no longer exists.")
+        # The database's own columns, not this version's: before a migration it still has an older revision.
+        schema = inspect(connection)
+        present = set(schema.get_table_names())
         members = [
-            _write_table(archive, connection, table, kind, account_id, moment, instances)
-            for table in TABLES if kind == "full" or table.name not in SERVER_TABLES
+            _write_table(
+                archive, connection, table, [item["name"] for item in schema.get_columns(table.name)], kind, account_id,
+                moment, instances,
+            )
+            for table in TABLES if table.name in present and (kind == "full" or table.name not in SERVER_TABLES)
         ]
     manifest = {
         "format": FORMAT, "version": FORMAT_VERSION, "kind": kind, "origin": origin, "dialect": engine.dialect.name,

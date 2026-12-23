@@ -114,6 +114,10 @@ class BackupTests:
             (manifest["kind"], manifest["origin"], manifest["dialect"], manifest["schema_revision"]),
             ("full", "manual", self.dialect, head_revision()),
         )
+        self.assertEqual(
+            [(member["table"], member["columns"]) for member in manifest["members"] if "table" in member],
+            [(table.name, [column.name for column in table.columns]) for table in backups.TABLES],
+        )
         content = members(created.path)
         self.assertEqual(content[f"originals/{self.home}/{digest(b'photo')}"], b"photo")
         self.assertEqual([row[1] for row in rows(content, "file_instances")], [instance])

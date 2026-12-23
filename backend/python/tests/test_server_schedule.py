@@ -137,6 +137,7 @@ class ScheduleTests:
 
     def test_retention_prunes_only_older_scheduled_backups_of_this_server(self) -> None:
         manual = backups.create_backup(self.db, self.paths, self.target, "full").path
+        migration = backups.create_backup(self.db, self.paths, self.target, "full", origin="pre-migration").path
         schedule.update_settings(self.db, enabled=True, frequency="hours", hours=1, max_count=2)
         self.assertEqual(self.run_at(0), "success")
         first = schedule.load(self.db).last_backup
@@ -165,6 +166,7 @@ class ScheduleTests:
         self.assertEqual(self.run_at(24 * 30), "success")
         own = [name for name in self.scheduled() if name != foreign.name]
         self.assertEqual(own, [schedule.load(self.db).last_backup])
+        self.assertTrue(manual.exists() and migration.exists())
 
     def test_a_running_backup_or_restore_postpones_the_run(self) -> None:
         schedule.update_settings(self.db, enabled=True, frequency="hours", hours=1)

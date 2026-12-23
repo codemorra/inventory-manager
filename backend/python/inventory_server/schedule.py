@@ -8,7 +8,7 @@ backup succeeded since it began; a slot missed while the server was down therefo
 next start. After a failure the run is retried ``RETRY_DELAY`` later, not at once.
 
 Retention runs only after a successful run and only on scheduled full backups of this server in the
-schedule's directory: manual and pre-restore backups, other servers' archives and damaged files are
+schedule's directory: backups of any other origin, other servers' archives and damaged files are
 never pruned, and the newest successful backup always stays.
 """
 
