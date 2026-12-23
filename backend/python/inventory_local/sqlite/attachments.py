@@ -13,6 +13,11 @@ created_at, updated_at"""
 # stays unset so storage cleanup can still find and remove the original.
 REMOVE = """UPDATE inventory_attachments SET filename = '', media_type = '', byte_size = 0,
 sha256 = NULL, updated_at = ?, deleted_at = ?"""
+# Deleted attachments whose original may go. Sync still needs those an operation or a case holds, and
+# those deleted elsewhere while a local change made with them is pending: a conflict may bring them back.
+PURGEABLE = """storage_purged = 0 AND deleted_at IS NOT NULL AND id NOT IN (
+SELECT attachment_id FROM sync_protected_originals
+UNION SELECT object_id FROM sync_base WHERE kind = 'attachment' AND prior_document IS NOT NULL)"""
 
 
 class SqliteAttachments:
@@ -92,17 +97,13 @@ class SqliteAttachments:
         )
 
     def unpurged_deleted(self) -> list[str]:
-        """Deleted attachments whose original may go: none that sync still protects."""
-        return list(self.db.exec_driver_sql(
-            """SELECT id FROM inventory_attachments WHERE storage_purged = 0 AND deleted_at IS NOT NULL
-            AND id NOT IN (SELECT attachment_id FROM sync_protected_originals)"""
-        ).scalars())
+        """Deleted attachments whose original may go: none that sync still needs."""
+        return list(self.db.exec_driver_sql(f"SELECT id FROM inventory_attachments WHERE {PURGEABLE}").scalars())
 
     def purgeable(self, attachment_id: str) -> bool:
-        """Whether the attachment is still deleted, unpurged and not protected by sync."""
+        """Whether the original of the attachment may still go (see ``unpurged_deleted``)."""
         return self.db.exec_driver_sql(
-            """SELECT 1 FROM inventory_attachments WHERE id = ? AND storage_purged = 0 AND deleted_at IS NOT NULL
-            AND id NOT IN (SELECT attachment_id FROM sync_protected_originals)""", (attachment_id,)
+            f"SELECT 1 FROM inventory_attachments WHERE id = ? AND {PURGEABLE}", (attachment_id,)
         ).first() is not None
 
     def mark_purged(self, attachment_id: str) -> None:

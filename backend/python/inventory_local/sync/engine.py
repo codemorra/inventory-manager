@@ -81,6 +81,13 @@ def _live_attachment(document: Document) -> bool:
     return document.get("kind") == "attachment" and document.get("deleted") is not True
 
 
+def _originals(payload: dict[str, Any]) -> dict[str, Document]:
+    """The attachment documents of a batch by the SHA-256 of their original: those it makes live, and
+    those only its base names (a case may need them although the server released their original)."""
+    documents = [*payload.get("base", {}).values(), *payload.get("changes", [])]
+    return {doc["sha256"]: doc for doc in documents if _live_attachment(doc) and "sha256" in doc}
+
+
 def _references(document: Document | None) -> set[str]:
     """The IDs a document refers to: structural parents, the group, cell fields and IDs in cells."""
     if document is None:
@@ -148,6 +155,8 @@ class SyncEngine:
         self.result = RunResult("synchronized")
         # Announced by the handshake of the run.
         self.limits: dict[str, int] = {}
+        # Attachments a base names whose original neither the server nor this device holds any more.
+        self.lost: set[str] = set()
 
     @property
     def directory(self) -> Path:
@@ -318,8 +327,14 @@ class SyncEngine:
                 self._store_answer(operation, answer)
                 return
             if code == "missing-file":
-                self._upload(operation, answer.get("files", []))
-                continue
+                lost = self._upload(operation, answer.get("files", []))
+                if not lost:
+                    continue
+                # The refused operation consumed no sequence: the batch is rebuilt without these files.
+                logger.info("Sync originals lost", extra={"attachments": len(lost)})
+                self.lost |= lost
+                self._write(lambda connection: self._retire_refused(connection, operation))
+                return
             if code == "cursor-expired":
                 logger.info("Sync request refused", extra={
                     "route": "operations", "error": code, "head": answer.get("head"),
@@ -403,10 +418,16 @@ class SyncEngine:
         last = operation.sequence + len(later)
         connection.exec_driver_sql("UPDATE sync_binding SET last_sequence = ? WHERE last_sequence = ?", (last - 1, last))
 
-    def _upload(self, operation: state.Operation, hashes: list[str]) -> None:
-        attachments = {
-            doc["sha256"]: doc for doc in operation.payload.get("changes", []) if _live_attachment(doc)
-        }
+    def _upload(self, operation: state.Operation, hashes: list[str]) -> set[str]:
+        """Upload the originals the server needs for a batch.
+
+        Returns:
+            The IDs of attachments only the batch's base names whose original this device does not hold
+            either: it is gone, so nothing can bring them back.
+        """
+        lost: set[str] = set()
+        live = {doc["id"] for doc in operation.payload.get("changes", []) if _live_attachment(doc)}
+        attachments = _originals(operation.payload)
         for sha256 in hashes:
             doc = attachments.get(sha256)
             source = None
@@ -414,6 +435,9 @@ class SyncEngine:
                 source = doc["id"]
             elif doc is not None:
                 source = self._read(lambda c: files.local_source(c, self.directory, sha256, doc["byte_size"]))
+            if source is None and doc is not None and doc["id"] not in live:
+                lost.add(doc["id"])
+                continue
             if source is None:
                 self._write(lambda c: c.exec_driver_sql(
                     """INSERT OR REPLACE INTO sync_integrity_reports (kind, object_id, problem, detail, reported_at)
@@ -423,6 +447,7 @@ class SyncEngine:
                 self._pause("original-missing")
             files.upload(self.client, self.directory, source, sha256, doc["byte_size"], self.fault)
             self.result.uploaded += 1
+        return lost
 
     # Feed, snapshot and apply
 
@@ -737,6 +762,7 @@ class SyncEngine:
             for object_id, prior in entry.dependencies.items():
                 if object_id not in changed:
                     overrides.setdefault(object_id, prior)
+        overrides = {object_id: base for object_id, base in overrides.items() if object_id not in self.lost}
         if overrides:
             payload["base"] = overrides
         payload["changes"] = [entry.document for entry in chosen]

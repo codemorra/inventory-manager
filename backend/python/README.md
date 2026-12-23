@@ -621,7 +621,10 @@ one.
   follow the answer; if the server withheld a new object, a newer change proposes it as new again). A proposal the server withheld into
   a case leaves the confirmed state; the device's rows follow it and the case keeps the
   alternative. If that brings back an attachment, its original is provided first (see "Originals").
-- **Answers**: `missing-file` → upload the listed originals and resend; `busy`, a transport error
+- **Answers**: `missing-file` → upload the listed originals (of attachments the batch makes live, and
+  of those only its `base` names, which the server released after their deletion) and resend; an
+  original of the latter this device does not hold either is gone, so the batch is rebuilt without
+  it; `busy`, a transport error
   or a failed transfer → end the run, keep the operation (a `Retry-After` of the sync answer or the
   file refusal is kept in the run result); `sequence-gap` → send the pending operations from
   `expected` first, else pause; the decision answers of a resolution (`stale-case`,
@@ -641,7 +644,8 @@ one.
   original was already removed; without its original nothing is written and the next run tries
   again. Originals of pending
   operations and stored open cases are protected from cleanup (also after unbinding) and included
-  in Local backups; cleanup also skips an original a running apply needs again.
+  in Local backups; cleanup also skips an original a running apply needs again and those of
+  attachments deleted elsewhere while a local change is pending (their prior document is kept).
 - **Transport**: `HttpsTransport` sends requests only to the bound origin over TLS (system trust
   plus `--server-ca-file`), with the stored device credential, without following redirects and
   with an answer size limit. Tests drive the real server app in-process.
