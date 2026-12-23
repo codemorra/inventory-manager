@@ -387,6 +387,152 @@ class SyncClientTests:
         batches = [json.loads(call.kwargs["body"])["payload"] for call in sent.call_args_list if "operations" in call.args[1]]
         self.assertEqual([[doc["id"] for doc in batch["changes"]] for batch in batches], [[rows[2]]])
 
+    # Unchanged marks
+
+    def row_with_file(self) -> tuple[str, str, str, str, str]:
+        """A synchronized row with the text ``base`` and one original; returns inventory, text field,
+        attachment field, item and attachment IDs."""
+        inventory, text_field, files = self.bind_both()
+        staged = self.a.upload(inventory, files, b"original bytes")
+        item = self.a.call("POST", f"/inventories/{inventory}/items", {"values": [
+            {"field_id": text_field, "value": "base"}, {"field_id": files, "value": [staged]},
+        ]}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.assert_converged()
+        return inventory, text_field, files, item, staged
+
+    def row(self, device: Device, inventory: str, item: str) -> tuple[int, dict[str, object]]:
+        """The row's revision and values by field ID, as the device's API shows them."""
+        shown = device.call("GET", f"/inventories/{inventory}/items/{item}")
+        return shown["revision"], {value["field_id"]: value["value"] for value in shown["values"]}
+
+    def save(self, device: Device, inventory: str, item: str, values: dict[str, object]) -> None:
+        """Save the row as an editor does: every value the device shows, with ``values`` replacing some
+        (``None`` removes one)."""
+        revision, shown = self.row(device, inventory, item)
+        device.call("PATCH", f"/inventories/{inventory}/items/{item}", {"expected_revision": revision, "values": [
+            {"field_id": field_id, "value": value} for field_id, value in {**shown, **values}.items()
+            if value is not None
+        ]})
+
+    def remove(self, device: Device, inventory: str, item: str) -> None:
+        revision, _ = self.row(device, inventory, item)
+        device.call("DELETE", f"/inventories/{inventory}/items/{item}", {"expected_revision": revision}, 204)
+
+    def assert_settled(self) -> None:
+        """Both devices show the server's state and have nothing left to send."""
+        self.assert_converged()
+        for device in (self.a, self.b):
+            self.assertEqual(device.sql("SELECT kind, object_id FROM sync_marks"), [], device.paired.device.name)
+            self.assertEqual(device.sql("SELECT object_id FROM sync_base WHERE prior_document IS NOT NULL"), [])
+
+    def test_a_save_without_changes_does_not_hide_a_remote_edit(self) -> None:
+        inventory, text_field, files, item, staged = self.row_with_file()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.save(self.b, inventory, item, {})
+        self.assertIn(("item", item), self.b.sql("SELECT kind, object_id FROM sync_marks"))
+        revision, _ = self.row(self.b, inventory, item)
+        self.save(self.a, inventory, item, {text_field: "from a"})
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assert_settled()
+        advanced, shown = self.row(self.b, inventory, item)
+        self.assertEqual((shown[text_field], shown[files]), ("from a", [staged]))
+        self.assertGreater(advanced, revision, "an open editor gets the revision conflict")
+        # The next edit is based on what B shows, so it cannot take the remote value back.
+        self.save(self.b, inventory, item, {note: "from b"})
+        self.b.run()
+        self.a.run()
+        self.assert_settled()
+        for device in (self.a, self.b):
+            _, shown = self.row(device, inventory, item)
+            self.assertEqual((shown[text_field], shown[note]), ("from a", "from b"))
+            self.assertEqual(device.cases(), [])
+
+    def test_a_reverted_local_edit_does_not_hide_a_remote_deletion(self) -> None:
+        inventory, text_field, _files, item, staged = self.row_with_file()
+        self.save(self.b, inventory, item, {text_field: "changed"})
+        self.save(self.b, inventory, item, {text_field: "base"})
+        self.remove(self.a, inventory, item)
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assert_settled()
+        self.assertEqual(self.b.call("GET", f"/inventories/{inventory}/items"), [])
+        self.assertEqual(self.b.sql("SELECT id FROM inventory_attachments WHERE deleted_at IS NULL"), [])
+        self.assertEqual(self.b.cases(), [])
+
+    def test_an_edited_row_deleted_remotely_leaves_no_live_attachment(self) -> None:
+        inventory, text_field, _files, item, staged = self.row_with_file()
+        self.save(self.b, inventory, item, {text_field: "from b"})
+        self.assertIn(("attachment", staged), self.b.sql("SELECT kind, object_id FROM sync_marks"))
+        self.remove(self.a, inventory, item)
+        self.a.run()
+        result = self.b.run()
+        self.assertEqual((result.outcome, result.cases), ("synchronized", 1))
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual([case["kind"] for case in self.b.cases()], ["deletion"])
+        self.assertEqual(self.b.sql("SELECT id FROM inventory_attachments WHERE deleted_at IS NULL"), [])
+
+    def test_an_attachment_removed_remotely_is_removed_from_a_row_edited_here(self) -> None:
+        inventory, text_field, files, item, _staged = self.row_with_file()
+        self.save(self.b, inventory, item, {text_field: "from b"})
+        self.save(self.a, inventory, item, {files: None})
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual(self.b.sql("SELECT id FROM inventory_attachments WHERE deleted_at IS NULL"), [])
+        for device in (self.a, self.b):
+            _, shown = self.row(device, inventory, item)
+            self.assertEqual((shown[text_field], shown.get(files)), ("from b", None))
+            self.assertEqual(device.cases(), [])
+
+    def rename(self, device: Device, inventory: str, name: str) -> None:
+        revision = device.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        device.call("PATCH", f"/inventories/{inventory}", {"name": name, "expected_revision": revision})
+
+    def test_an_inventory_renamed_back_here_follows_the_remote_name(self) -> None:
+        inventory, _text, _files = self.bind_both()
+        self.rename(self.b, inventory, "Other")
+        self.rename(self.b, inventory, "Tools")
+        revision = self.b.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        self.rename(self.a, inventory, "Workshop")
+        self.a.run()
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assert_settled()
+        shown = self.b.call("GET", f"/inventories/{inventory}")
+        self.assertEqual(shown["name"], "Workshop")
+        self.assertGreater(shown["configuration_revision"], revision)
+
+    def test_an_abort_with_an_unchanged_mark_converges_in_the_next_run(self) -> None:
+        inventory, text_field, _files, item, _staged = self.row_with_file()
+        for step in ("persisted", "apply"):
+            with self.subTest(step=step):
+                self.save(self.b, inventory, item, {})
+                # A real change beside it, so that a batch is persisted.
+                self.rename(self.b, inventory, f"Name {step}")
+                before = self.row(self.b, inventory, item)
+                self.save(self.a, inventory, item, {text_field: f"value {step}"})
+                self.a.run()
+
+                def crash(at: str, step=step) -> None:
+                    if at == step:
+                        raise Crash(at)
+
+                with self.assertRaises(Crash):
+                    self.b.run(crash)
+                # The mark and the row change together or not at all.
+                self.assertEqual(self.row(self.b, inventory, item), before)
+                self.assertIn(("item", item), self.b.sql("SELECT kind, object_id FROM sync_marks"))
+                self.assertEqual(self.b.run().outcome, "synchronized")
+                self.a.run()
+                self.assert_settled()
+                self.assertEqual(self.row(self.b, inventory, item)[1][text_field], f"value {step}")
+
     # Ambiguous commits and aborts
 
     def test_a_lost_answer_is_resolved_by_replay_even_after_another_device_reverted_the_value(self) -> None:

@@ -6,7 +6,7 @@ While the transaction holds a row in ``sync_apply_guard`` the capture triggers m
 
 - A marked object (an unconfirmed local change) is not overwritten: its base advances and the
   document the change was made on stays as its edit base, so the next batch merges the local edit
-  against it.
+  against it. One that turns out unchanged loses its mark and follows the base (``reconcile``).
 - A tombstone that replaces a live base while local changes are pending keeps that base as prior
   document; batches send it for changes that reference the object (``state.keep_prior``).
 - An unmarked object whose local projection already equals the document only gets the new base;
@@ -147,8 +147,9 @@ def reconcile(connection: Connection, objects: Iterable[tuple[str, str]], suppor
 
     After a batch the server may keep its confirmed state for a proposed change (withheld into a case,
     which keeps the proposed alternative) without publishing anything; the local rows then follow the
-    confirmed state. An object the server never confirmed is deleted locally. Runs inside the caller's
-    write transaction; returns how many objects changed.
+    confirmed state. So does an object that was marked during a remote apply but is unchanged. An
+    object the server never confirmed is deleted locally. Runs inside the caller's write transaction;
+    returns how many objects changed.
     """
     applied = Applied()
     now = timestamp()
