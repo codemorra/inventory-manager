@@ -31,6 +31,8 @@
 !backend/python/inventory_domain/**
 !backend/python/inventory_local/
 !backend/python/inventory_local/**
+!backend/python/inventory_server/
+!backend/python/inventory_server/**
 
 # Exclude generated or sensitive files even inside an allowed source directory.
 **/.env
