@@ -696,7 +696,10 @@ the server, and so does every original an opened case lists. If any is
 missing, the batch is refused with `missing-file` and `files`, the sorted
 SHA-256 values to upload; the device uploads them and sends the same operation
 again. An attachment deleted through sync keeps its original until the feed
-entry of its deletion is compacted.
+entry of its deletion is compacted. An opened case may therefore need an
+original that only `base` names: the device uploads it if it still holds it,
+and otherwise sends the sequence again with a batch whose `base` leaves that
+attachment out.
 
 Answer (`status` `ok`): `position` (the head after the commit), `changed`
 (`kind`, `id` and new `revision` of every published object) and `cases` (`id`

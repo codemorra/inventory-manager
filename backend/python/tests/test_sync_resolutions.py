@@ -6,6 +6,7 @@ import json
 import unittest
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
+from unittest import mock
 
 from sqlalchemy import text
 
@@ -309,6 +310,70 @@ class ResolutionTests(ComparisonFixture):
                     self.assertEqual((device.paths.attachments / f"{attachment}.blob").read_bytes(), b"original")
                 # Rows nobody edited stay deleted with the inventory's deletion.
                 self.assertNotIn(untouched, self.live_items(self.a))
+
+    def released_original(self) -> tuple[str, str, str, str]:
+        """B edited a row with a file offline until the server had released the original: A deleted the row
+        and the deletion left the feed. Returns the inventory, text field, row and attachment IDs."""
+        inventory, text_field, files = self.bound()
+        item = self.with_file(self.a, inventory, text_field, files, "x", b"original")
+        self.a.run()
+        self.b.run()
+        (attachment,) = self.values(self.b, inventory, item)[files]
+        self.save(self.b, inventory, item, {text_field: "offline", files: [attachment]})
+        self.a.call("DELETE", f"/inventories/{inventory}/items/{item}", {"expected_revision": 1}, 204)
+        self.a.run()
+        later = datetime.now(UTC) + timedelta(days=100)
+        sync_compaction.compact_account(self.db, self.home.id, 0, later)
+        with mock.patch("inventory_server.files._now", return_value=later):
+            self.files.cleanup()
+        with self.db.connect() as connection:
+            self.assertEqual(connection.execute(text("SELECT count(*) FROM file_instances")).scalar_one(), 0)
+        return inventory, text_field, item, attachment
+
+    def assert_original_restored(self, item: str, attachment: str) -> None:
+        case = self.case(self.b)
+        self.assertEqual((case["document"]["kind"], case["document"]["root"]["id"]), ("deletion", item))
+        self.decide(self.b, case["id"], "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case["id"])
+        for device in (self.a, self.b):
+            self.assertEqual((device.paths.attachments / f"{attachment}.blob").read_bytes(), b"original")
+        self.assert_account_goes_on()
+
+    def test_an_original_the_server_released_is_sent_again_for_the_case_that_needs_it(self) -> None:
+        _inventory, _text_field, item, attachment = self.released_original()
+        # The run ends between reading the deletion and sending the change; cleanup runs meanwhile.
+        self.b.transport.before.append("/sync/operations")
+        self.assertEqual(self.b.run().outcome, "interrupted")
+        self.b.originals.cleanup()
+        self.assertEqual((self.b.run().outcome, self.b.binding().state), ("synchronized", "active"))
+        self.assert_original_restored(item, attachment)
+
+    def test_an_original_kept_for_a_pending_change_is_removed_once_nothing_needs_it(self) -> None:
+        _inventory, _text_field, _item, attachment = self.released_original()
+        self.b.run()
+        self.decide(self.b, self.case(self.b)["id"], "confirmed")
+        self.b.run()
+        self.a.run()
+        self.assert_converged()
+        self.b.originals.cleanup()
+        self.assertFalse((self.b.paths.attachments / f"{attachment}.blob").exists())
+
+    def test_an_original_nobody_holds_any_more_does_not_stop_sync(self) -> None:
+        inventory, text_field, item, attachment = self.released_original()
+        (self.b.paths.attachments / f"{attachment}.blob").unlink()
+        self.assertEqual((self.b.run().outcome, self.b.binding().state), ("synchronized", "active"))
+        case = self.case(self.b)
+        self.assertEqual((case["document"]["kind"], case["document"]["root"]["id"], case["document"]["files"]), ("deletion", item, []))
+        self.decide(self.b, case["id"], "proposed")
+        self.b.run()
+        self.a.run()
+        self.assert_resolved(case["id"])
+        # The row comes back with everything but the file.
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "offline"})
+        self.assert_account_goes_on()
 
     def test_a_cell_edited_offline_whose_field_was_deleted_elsewhere_restores_the_field(self) -> None:
         inventory, text_field, _files = self.bound()
