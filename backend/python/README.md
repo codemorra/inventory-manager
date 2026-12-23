@@ -602,8 +602,8 @@ one.
   are dropped once no change is pending. Remote apply marks nothing. Absence from a page or
   snapshot never deletes.
 - **Batches** (`sync/units.py`) hold at most `max_batch_objects` objects and `max_message_bytes`:
-  live changes in kind order (an item with its new attachments), then deletions children first. An
-  object that exceeds one batch with its attachments is reported (`batch-limit`) and held back. The
+  live changes in kind order (an item with its new attachments, a new field with its options), then
+  deletions children first. An object that exceeds one batch with its attachments is reported (`batch-limit`) and held back. The
   server refuses a batch after which a live object refers to a deleted one, so a deletion goes out
   only when no live confirmed object outside it needs what it deletes. If such an object is held back
   here, the deletion waits. If the server kept it against this device's proposal (in a case), the

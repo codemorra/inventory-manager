@@ -249,6 +249,22 @@ class ComparisonTests(ComparisonFixture):
         self.assertEqual(self.b.run().outcome, "synchronized")
         self.assertEqual(self.a.sql("SELECT count(*) FROM sync_marks"), [(0,)])
 
+    def test_a_row_the_server_deleted_can_be_decided_after_a_merge(self) -> None:
+        ids = self.diverged()
+        self.assertEqual(self.confirm(self.a, "merge").run["outcome"], "synchronized")
+        case = next(case for case in self.a.call("GET", "/sync/cases") if case["document"]["kind"] == "deletion")
+        self.assertEqual((case["document"]["root"]["id"], case["document"]["deleted"]), (ids["deleted_on_server"], []))
+        offered = self.a.call("GET", f"/sync/cases/{case['id']}/choices")
+        self.assertEqual([(entry["choice"], entry.get("error")) for entry in offered["choices"]], [("confirmed", None), ("proposed", None)])
+        self.a.call("POST", f"/sync/cases/{case['id']}/resolution", {
+            "case_version": offered["case_version"], "choice": "proposed", "numbers": {},
+        }, 202)
+        self.a.run()
+        self.b.run()
+        for device in (self.a, self.b):
+            rows = device.call("GET", f"/inventories/{ids['inventory']}/items")
+            self.assertIn(ids["deleted_on_server"], [row["id"] for row in rows])
+
     def test_a_deletion_right_after_a_merge_is_a_deletion_case(self) -> None:
         for content in (None, b"original bytes"):
             with self.subTest(attachment=content is not None):

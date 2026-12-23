@@ -867,6 +867,87 @@ class SyncClientTests:
         self.assertEqual({case["kind"] for case in self.b.cases()}, {"deletion"})
         self.assertTrue(any('"second"' in json.dumps(case) for case in self.b.cases()))
 
+    # New objects that need something deleted elsewhere
+
+    def assert_kept_as_alternative(self, root: str) -> dict:
+        """Every device runs on, is settled and holds one open case for ``root``, deleted elsewhere."""
+        for device in (self.b, self.a, self.b):
+            self.assertEqual(device.run().outcome, "synchronized", device.paired.device.name)
+        self.assert_settled()
+        (case,) = self.b.cases()
+        self.assertEqual((case["kind"], case["deleted_by"], case["root"]["id"]), ("deletion", "confirmed", root))
+        self.assertEqual(self.a.cases(), [case])
+        return case
+
+    def test_a_new_row_loses_only_its_value_in_a_field_deleted_elsewhere(self) -> None:
+        inventory, text_field, _files = self.bind_both()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.delete_field(self.a, inventory, text_field)
+        self.a.run()
+        item = self.b.call("POST", f"/inventories/{inventory}/items", {"values": [
+            {"field_id": text_field, "value": "alternative"}, {"field_id": note, "value": "kept"},
+        ]}, 201)["id"]
+        case = self.assert_kept_as_alternative(text_field)
+        self.assertEqual(self.row(self.a, inventory, item)[1], {note: "kept"})
+        self.assertEqual(case["withheld"], [
+            {"object": {"kind": "item", "id": item}, "path": ["cells", text_field], "proposed": "alternative"},
+        ])
+        self.decide(self.b, case, "proposed")
+        self.assertEqual(self.row(self.a, inventory, item)[1], {text_field: "alternative", note: "kept"})
+
+    def test_a_new_inventory_loses_only_its_group_deleted_elsewhere(self) -> None:
+        self.bind_both()
+        group = self.a.call("POST", "/inventory-groups", {"name": "Home"}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        self.a.call("DELETE", f"/inventory-groups/{group}", status=204)
+        self.a.run()
+        inventory = self.b.call("POST", "/inventories", {"name": "Lamps", "group_id": group}, 201)["id"]
+        self.assert_kept_as_alternative(group)
+        self.assertIsNone(self.a.call("GET", f"/inventories/{inventory}")["group_id"])
+
+    def test_a_new_select_field_is_withheld_with_its_options(self) -> None:
+        inventory, _text, _files = self.bind_both()
+        self.a.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.a.run()
+        # Without room for everything the options still travel with their field.
+        sent = self.limit_batches(self.b, 6)
+        revision = self.b.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+        for name in ("State", "Colour"):
+            field = self.b.call("POST", f"/inventories/{inventory}/fields", {
+                "name": name, "field_type": "select", "options": [{"name": "x"}, {"name": "y"}], "expected_revision": revision,
+            }, 201)
+            revision = self.b.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+            self.assertEqual(len(field["options"]), 2)
+        for device in (self.b, self.a, self.b):
+            self.assertEqual(device.run().outcome, "synchronized", device.paired.device.name)
+        self.assert_settled()
+        self.assertEqual([len(batch) for batch in sent], [3, 3])
+        self.assertEqual([sorted(unit["object"]["kind"] for unit in case["withheld"]) for case in self.a.cases()], [["field", "option", "option"]] * 2)
+
+    def test_an_inventory_moved_out_of_a_group_deleted_with_it_keeps_the_group_when_the_new_one_is_gone(self) -> None:
+        inventory, _text, _files = self.bind_both()
+        old, new = (self.a.call("POST", "/inventory-groups", {"name": name}, 201)["id"] for name in ("Old", "New"))
+
+        def move(device: Device, group: str) -> None:
+            revision = device.call("GET", f"/inventories/{inventory}")["configuration_revision"]
+            device.call("PATCH", f"/inventories/{inventory}", {"group_id": group, "expected_revision": revision})
+
+        move(self.a, old)
+        self.a.run()
+        self.b.run()
+        self.a.call("DELETE", f"/inventory-groups/{new}", status=204)
+        self.a.run()
+        move(self.b, new)
+        self.b.call("DELETE", f"/inventory-groups/{old}", status=204)
+        for device in (self.b, self.a, self.b):
+            self.assertEqual(device.run().outcome, "synchronized", device.paired.device.name)
+        self.assert_settled()
+        self.assertEqual({(case["deleted_by"], case["root"]["id"]) for case in self.a.cases()}, {("proposed", old), ("confirmed", new)})
+        self.assertEqual(self.a.call("GET", f"/inventories/{inventory}")["group_id"], old)
+
     # Ambiguous commits and aborts
 
     def test_a_lost_answer_is_resolved_by_replay_even_after_another_device_reverted_the_value(self) -> None:

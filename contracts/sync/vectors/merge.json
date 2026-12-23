@@ -3650,6 +3650,1077 @@
         }
       ],
       "cases": []
+    },
+    {
+      "name": "field deleted, row with a value in it created offline",
+      "base": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Ort",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Farbe",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000002",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "b",
+          "cells": {
+            "20000000-0000-4000-8000-000000000001": "neu",
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "merged": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Farbe",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000002",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "b",
+          "cells": {
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "confirmed",
+          "deleted": [
+            {
+              "object": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "base": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "name": "Ort",
+                "field_type": "text",
+                "max_length": null,
+                "is_required": false,
+                "is_sortable": true,
+                "reuse_deleted_ids": false,
+                "last_assigned_id": 0,
+                "order_key": "a"
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002"
+              },
+              "path": ["cells", "20000000-0000-4000-8000-000000000001"],
+              "proposed": "neu"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "group deleted, inventory in it created offline",
+      "base": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "Keller"
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000002",
+          "name": "Lampen",
+          "description": null,
+          "group_id": "60000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "merged": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000002",
+          "name": "Lampen",
+          "description": null,
+          "group_id": null
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "confirmed",
+          "deleted": [
+            {
+              "object": {
+                "kind": "group",
+                "id": "60000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "base": {
+                "kind": "group",
+                "id": "60000000-0000-4000-8000-000000000001",
+                "name": "Keller"
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000002"
+              },
+              "path": ["group_id"],
+              "proposed": "60000000-0000-4000-8000-000000000001"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "inventory deleted, select field with an option created offline",
+      "base": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000006",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Zustand",
+          "field_type": "select",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        },
+        {
+          "kind": "option",
+          "id": "40000000-0000-4000-8000-000000000001",
+          "field_id": "20000000-0000-4000-8000-000000000006",
+          "name": "gut",
+          "order_key": "a"
+        }
+      ],
+      "merged": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "inventory",
+            "id": "10000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "confirmed",
+          "deleted": [
+            {
+              "object": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "base": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000001",
+                "name": "Kabel",
+                "description": null,
+                "group_id": null
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000006"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000006",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "name": "Zustand",
+                "field_type": "select",
+                "max_length": null,
+                "is_required": false,
+                "is_sortable": true,
+                "reuse_deleted_ids": false,
+                "last_assigned_id": 0,
+                "order_key": "b"
+              }
+            },
+            {
+              "object": {
+                "kind": "option",
+                "id": "40000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "option",
+                "id": "40000000-0000-4000-8000-000000000001",
+                "field_id": "20000000-0000-4000-8000-000000000006",
+                "name": "gut",
+                "order_key": "a"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "row and its field deleted offline, the row edited on the confirmed side",
+      "base": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Ort",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Farbe",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000001": "A"
+          }
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000001": "A",
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "merged": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Ort",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Farbe",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000001": "A",
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "proposed",
+          "confirmed": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001"
+              },
+              "path": ["cells", "20000000-0000-4000-8000-000000000001"],
+              "confirmed": "A"
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001",
+                "deleted": true
+              }
+            }
+          ]
+        },
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "proposed",
+          "confirmed": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "confirmed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "order_key": "a",
+                "cells": {
+                  "20000000-0000-4000-8000-000000000001": "A",
+                  "20000000-0000-4000-8000-000000000005": "rot"
+                }
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001",
+                "deleted": true
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "inventory moved offline out of a deleted group into one deleted on the confirmed side",
+      "base": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "Keller"
+        },
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "name": "Dach"
+        },
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": "60000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "deleted": true
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": "60000000-0000-4000-8000-000000000002"
+        }
+      ],
+      "merged": [
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000001",
+          "name": "Keller"
+        },
+        {
+          "kind": "group",
+          "id": "60000000-0000-4000-8000-000000000002",
+          "deleted": true
+        },
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": "60000000-0000-4000-8000-000000000001"
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "proposed",
+          "confirmed": [
+            {
+              "object": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000001"
+              },
+              "path": ["group_id"],
+              "confirmed": "60000000-0000-4000-8000-000000000001"
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "group",
+                "id": "60000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "group",
+                "id": "60000000-0000-4000-8000-000000000001",
+                "deleted": true
+              }
+            }
+          ]
+        },
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "group",
+            "id": "60000000-0000-4000-8000-000000000002"
+          },
+          "deleted_by": "confirmed",
+          "deleted": [
+            {
+              "object": {
+                "kind": "group",
+                "id": "60000000-0000-4000-8000-000000000002"
+              },
+              "path": [],
+              "base": {
+                "kind": "group",
+                "id": "60000000-0000-4000-8000-000000000002",
+                "name": "Dach"
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000001"
+              },
+              "path": ["group_id"],
+              "proposed": "60000000-0000-4000-8000-000000000002"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "row deleted offline whose reassigned number a new row holds",
+      "base": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Nr.",
+          "field_type": "id",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 2,
+          "order_key": "c"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000003": 1
+          }
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Nr.",
+          "field_type": "id",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 3,
+          "order_key": "c"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000003": 3
+          }
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Nr.",
+          "field_type": "id",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 3,
+          "order_key": "c"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000002",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "b",
+          "cells": {
+            "20000000-0000-4000-8000-000000000003": 3
+          }
+        }
+      ],
+      "merged": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000003",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Nr.",
+          "field_type": "id",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 3,
+          "order_key": "c"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000003": 3
+          }
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "proposed",
+          "confirmed": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "confirmed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "order_key": "a",
+                "cells": {
+                  "20000000-0000-4000-8000-000000000003": 3
+                }
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001",
+                "deleted": true
+              }
+            }
+          ]
+        },
+        {
+          "kind": "number",
+          "object": {
+            "kind": "item",
+            "id": "30000000-0000-4000-8000-000000000002"
+          },
+          "collisions": [
+            {
+              "field_id": "20000000-0000-4000-8000-000000000003",
+              "number": 3,
+              "holders": ["30000000-0000-4000-8000-000000000001"]
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000002",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "order_key": "b",
+                "cells": {
+                  "20000000-0000-4000-8000-000000000003": 3
+                }
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "deleted on the confirmed side, live on the proposed side, no common base",
+      "base": [],
+      "confirmed": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Ort",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        }
+      ],
+      "merged": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "inventory",
+            "id": "10000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "confirmed",
+          "deleted": [],
+          "withheld": [
+            {
+              "object": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "inventory",
+                "id": "10000000-0000-4000-8000-000000000001",
+                "name": "Kabel",
+                "description": null,
+                "group_id": null
+              }
+            },
+            {
+              "object": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "proposed": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "name": "Ort",
+                "field_type": "text",
+                "max_length": null,
+                "is_required": false,
+                "is_sortable": true,
+                "reuse_deleted_ids": false,
+                "last_assigned_id": 0,
+                "order_key": "a"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "field deleted, row differing only in it on both sides, no common base",
+      "base": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Ort",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "a"
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Farbe",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        }
+      ],
+      "confirmed": [
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "proposed": [
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000001": "A",
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "merged": [
+        {
+          "kind": "inventory",
+          "id": "10000000-0000-4000-8000-000000000001",
+          "name": "Kabel",
+          "description": null,
+          "group_id": null
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000001",
+          "deleted": true
+        },
+        {
+          "kind": "field",
+          "id": "20000000-0000-4000-8000-000000000005",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "name": "Farbe",
+          "field_type": "text",
+          "max_length": null,
+          "is_required": false,
+          "is_sortable": true,
+          "reuse_deleted_ids": false,
+          "last_assigned_id": 0,
+          "order_key": "b"
+        },
+        {
+          "kind": "item",
+          "id": "30000000-0000-4000-8000-000000000001",
+          "inventory_id": "10000000-0000-4000-8000-000000000001",
+          "order_key": "a",
+          "cells": {
+            "20000000-0000-4000-8000-000000000005": "rot"
+          }
+        }
+      ],
+      "cases": [
+        {
+          "kind": "deletion",
+          "root": {
+            "kind": "field",
+            "id": "20000000-0000-4000-8000-000000000001"
+          },
+          "deleted_by": "confirmed",
+          "deleted": [
+            {
+              "object": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001"
+              },
+              "path": [],
+              "base": {
+                "kind": "field",
+                "id": "20000000-0000-4000-8000-000000000001",
+                "inventory_id": "10000000-0000-4000-8000-000000000001",
+                "name": "Ort",
+                "field_type": "text",
+                "max_length": null,
+                "is_required": false,
+                "is_sortable": true,
+                "reuse_deleted_ids": false,
+                "last_assigned_id": 0,
+                "order_key": "a"
+              }
+            }
+          ],
+          "withheld": [
+            {
+              "object": {
+                "kind": "item",
+                "id": "30000000-0000-4000-8000-000000000001"
+              },
+              "path": ["cells", "20000000-0000-4000-8000-000000000001"],
+              "proposed": "A"
+            }
+          ]
+        }
+      ]
     }
   ]
 }

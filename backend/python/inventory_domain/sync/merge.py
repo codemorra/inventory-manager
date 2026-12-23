@@ -173,6 +173,22 @@ class _Merge:
                         for option in sorted(_options(new) - _options(old)):
                             yield unit, option
 
+    @staticmethod
+    def references(doc: Document | None) -> Iterator[tuple[Path, str]]:
+        """Yield what a live document needs to stay live, as (path, object): its parents, group and cell fields.
+
+        Attachments are left out: their deletion follows their cell (:meth:`attachments`).
+        """
+        if not _live(doc):
+            return
+        for key in PARENTS.get(str(doc.get("kind")), ()):
+            if isinstance(doc.get(key), str):
+                yield (), doc[key]
+        if isinstance(doc.get("group_id"), str):
+            yield ("group_id",), doc["group_id"]
+        for field_id in sorted(_cells(doc)):
+            yield ("cells", field_id), field_id
+
     def concurrently_deleted(self, side: dict[str, Document | None], object_id: str) -> bool:
         """Deleted on this side since the base while the other side still has it live."""
         other = self.p if side is self.c else self.c
@@ -226,6 +242,11 @@ class _Merge:
                 root = self.root(self.c, target)
                 self.case("deletion", root, root=self.ref(root), deleted_by="confirmed")
                 self.withhold(unit, ("deletion", root))
+        # What depends on a withheld object that is not live goes into the same case: applied alone, it
+        # would name an object nobody else has. Parents come first in ``ids``, so one pass is enough.
+        for unit, target in list(self.changes(self.p)):
+            if (target, ()) in self.withheld and not _live(self.c[target]):
+                self.withhold(unit, self.withheld[(target, ())])
         self.restorable()
         # Proposed deletions of objects the confirmed side changed or newly depends on.
         groups: dict[str, list[Unit]] = {}
@@ -244,6 +265,20 @@ class _Merge:
                 conflicts.setdefault(member_of[target], [])
                 if unit not in conflicts[member_of[target]]:
                     conflicts[member_of[target]].append(unit)
+        # What the confirmed side keeps, because its deletion or change is withheld, still needs what it names.
+        while True:
+            needed: dict[str, list[Unit]] = {}
+            for i in self.ids:
+                kept = (i, ()) in self.withheld or member_of.get(i) in conflicts
+                for path, target in self.references(self.c[i]):
+                    root = member_of.get(target)
+                    if root is None or root in conflicts or not (kept or (i, path) in self.withheld):
+                        continue
+                    if (i, path) not in needed.setdefault(root, []):
+                        needed[root].append((i, path))
+            if not needed:
+                break
+            conflicts |= needed
         for root, units in groups.items():
             if root not in conflicts:
                 continue
@@ -266,7 +301,8 @@ class _Merge:
             if kind != "deletion" or case.get("deleted_by") != "confirmed":
                 continue
             subtree = {i for i in self.ids if self.concurrently_deleted(self.c, i) and self.root(self.c, i) == root}
-            deleted = [{"object": self.ref(i), "path": [], "base": self.b[i]} for i in subtree]
+            # An object the base lacks (compared states without a common base) has nothing to restore.
+            deleted = [{"object": self.ref(i), "path": [], "base": self.b[i]} for i in subtree if self.b[i] is not None]
             for i in self.ids:
                 c, b = self.c[i], self.b[i]
                 if not _live(c) or not _live(b):
@@ -289,6 +325,7 @@ class _Merge:
                     raise AssertionError(f"Unchecked deletion of changed object {i}.")
                 self.merged[i] = p
             elif b is None:
+                p = self.without_withheld(i, p)
                 if c is None:
                     self.merged[i] = p
                 elif not self.documents_equal(c, p):
@@ -298,6 +335,17 @@ class _Merge:
                 raise AssertionError(f"Unchecked change of deleted object {i}.")
             else:
                 self.merged[i] = self.members(i, b, c, p)
+
+    def without_withheld(self, object_id: str, doc: Document) -> Document:
+        """A new object's document without its withheld group and cells."""
+        if (object_id, ("group_id",)) in self.withheld:
+            doc = {**doc, "group_id": None}
+        if any((object_id, ("cells", field_id)) in self.withheld for field_id in _cells(doc)):
+            doc = {**doc, "cells": {
+                field_id: value for field_id, value in _cells(doc).items()
+                if (object_id, ("cells", field_id)) not in self.withheld
+            }}
+        return doc
 
     def members(self, object_id: str, b: Document, c: Document, p: Document) -> Document:
         kind = self.kinds[object_id]
@@ -370,7 +418,9 @@ class _Merge:
                     continue
                 for i in items:
                     proposed = _cells(self.p[i]).get(field_id, MISSING)
-                    if _same(proposed, _cells(self.b[i]).get(field_id, MISSING)):
+                    if _same(proposed, _cells(self.b[i]).get(field_id, MISSING)) or not _same(
+                        proposed, _cells(self.merged[i])[field_id]
+                    ):
                         continue  # Not assigned by the proposed side.
                     unit = (i, ()) if self.b[i] is None else (i, ("cells", field_id))
                     entry = self.case("number", i, object=self.ref(i), collisions=[])

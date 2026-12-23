@@ -284,7 +284,8 @@ field, option, template, item, attachment and then by ID:
 
 1. **New object** (no base): applied if the confirmed side lacks it; if both
    sides created it with equal content, nothing changes; otherwise a
-   `creation` case.
+   `creation` case. Withheld cells and a withheld `group_id` (section 9.3)
+   are left out of it (`group_id` becomes `null`), also for this comparison.
 2. **Deletion** (proposed tombstone): applied unless section 9.3 withholds it.
 3. **Change of a live object**: each member, and for items each cell, merges
    on its own. With `b`, `c`, `p` the base, confirmed and proposed value
@@ -319,11 +320,20 @@ attachment → inventory, item and field. Groups are no structural parent.
   rooted at the topmost structural ancestor (or the object itself) that the
   confirmed side deleted, so one decision covers a deleted inventory and all
   rows edited in it (`deletion`, `deleted_by: "confirmed"`).
+- **Dependency on a withheld object:** a proposed change that depends on an
+  object that is withheld itself and not live on the confirmed side is
+  withheld into the same case (the options of a new field in a deleted
+  inventory, for example). A device SHOULD send a new field and its options
+  in one batch.
 - **Deleted on the proposed side:** proposed deletions are grouped under
   their topmost deleted ancestor, together with the proposed cell changes
   that depend on a deleted field. If any confirmed change since the base
   depends on an object of the group, the whole group is withheld; the case
-  lists the confirmed changes (`deletion`, `deleted_by: "proposed"`).
+  lists the confirmed changes (`deletion`, `deleted_by: "proposed"`). The
+  whole group is also withheld if an object the confirmed side keeps, because
+  its deletion or the change concerned is withheld, still names an object of
+  the group as parent, `group_id` or cell field; the case then lists these
+  references of the confirmed side.
 - Otherwise a deletion applies and cascades as in section 5.9: deleting a
   group detaches inventories; cells keep references to deleted options,
   unless a proposed change newly selects one.
@@ -336,6 +346,8 @@ After the members are merged, two live items of one `id` field must not hold
 the same number. A proposed item whose number collides with another item is
 withheld (a new item completely, an existing item's number cell only) in a
 `number` case that names the field, the number and the items holding it.
+Only a number the proposed side assigned and the merge took counts as
+proposed.
 Numbers that neither side changed since the base are never checked, so
 historical duplicates stay valid.
 
@@ -387,7 +399,7 @@ references them. The other members come from the merge:
 | `number`    | `object`, `collisions` (`field_id`, `number`, `holders`), `withheld`                                                                                                                |
 
 Units in `deleted` and `confirmed` have the shape of withheld units with the
-value in `base` or `confirmed`. The server increments `version` on every
+value in `base` or `confirmed`; `deleted` leaves out objects the base lacks. The server increments `version` on every
 change of a case: when a later merge adds to it, when a confirmed change
 touches an object it lists, and when it is resolved.
 
