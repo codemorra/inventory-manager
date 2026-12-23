@@ -90,8 +90,9 @@ class PostgresDatabase:
 @contextmanager
 def serving(
     profile: str, root: Path, environment: dict[str, str] | None = None, earlier: list[dict] | None = None,
+    port: int = 0,
 ) -> Iterator[dict]:
-    """Run ``python -m inventory_server.<profile>`` on a free port and yield its readiness event.
+    """Run ``python -m inventory_server.<profile>`` on ``port`` (0: a free one) and yield its readiness event.
 
     The process is stopped on exit and must end through the SIGTERM it was sent.
 
@@ -99,7 +100,7 @@ def serving(
         earlier: Receives the events printed before readiness; without it there must be none.
     """
     process = subprocess.Popen(
-        [sys.executable, "-m", f"inventory_server.{profile}", "--data-root", str(root), "--port", "0"],
+        [sys.executable, "-m", f"inventory_server.{profile}", "--data-root", str(root), "--port", str(port)],
         cwd=PYTHON, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env={**os.environ, **(environment or {})},
     )
     try:
