@@ -359,7 +359,7 @@ class SyncEngine:
 
     def _answered(
         self, connection: Connection, operation: state.Operation, answer: dict[str, Any],
-        alternative: Collection[Document] = (),
+        alternative: list[Document] | None = None,
     ) -> None:
         connection.exec_driver_sql(
             "UPDATE sync_operations SET state = 'answered', answer = ?, answered_at = ? WHERE sequence = ?",
@@ -376,6 +376,7 @@ class SyncEngine:
         )
         if alternative:
             self.result.applied += write_local(connection, alternative)
+            resolutions.propose_restored(connection, operation.payload, alternative)
 
     def _retire_refused(self, connection: Connection, operation: state.Operation) -> None:
         connection.exec_driver_sql("DELETE FROM sync_operations WHERE sequence = ?", (operation.sequence,))

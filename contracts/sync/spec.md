@@ -403,7 +403,10 @@ references them. The other members come from the merge:
 Units in `deleted` and `confirmed` have the shape of withheld units with the
 value in `base` or `confirmed`; `deleted` leaves out objects the base lacks. The server increments `version` on every
 change of a case: when a later merge adds to it, when a confirmed change
-touches an object it lists, and when it is resolved.
+touches an object it lists, and when it is resolved. For a `deletion` case
+with `deleted_by` `proposed` it does so also when a confirmed change depends
+(section 9.3) on the root or an object below it: deleting the root would now
+remove something the deciding device may not have seen.
 
 ### 10.2 Resolution
 
@@ -493,7 +496,10 @@ version unchanged.
   is answered `superseded`. The device then keeps its alternative and
   proposes it again as a change against the current state, so a conflicting
   late decision ends in a new case instead of being lost or overwriting the
-  first.
+  first. Objects a superseded restore brings back are proposed on their base
+  in `deleted` (or on none, section 11.5), which gives a new `deletion` case.
+  An attachment the alternative had to leave out is left out of that base
+  too: the late decision did not remove it.
 - Any other version mismatch is answered `stale-case` with the current
   version; the device reloads the case and decides again.
 - A resolution naming another case is `invalid-resolution`; a choice not
