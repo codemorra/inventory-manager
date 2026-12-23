@@ -290,6 +290,10 @@ class AttachmentRepository(Protocol):
         """Return deleted files whose stored original has not been removed yet."""
         ...
 
+    def purgeable(self, attachment_id: str) -> bool:
+        """Whether the attachment is still deleted, unpurged and not protected by sync."""
+        ...
+
     def mark_purged(self, attachment_id: str) -> None:
         """Record that the original is gone, keeping the deletion timestamps."""
         ...

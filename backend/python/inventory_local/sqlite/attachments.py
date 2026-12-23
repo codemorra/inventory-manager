@@ -98,6 +98,13 @@ class SqliteAttachments:
             AND id NOT IN (SELECT attachment_id FROM sync_protected_originals)"""
         ).scalars())
 
+    def purgeable(self, attachment_id: str) -> bool:
+        """Whether the attachment is still deleted, unpurged and not protected by sync."""
+        return self.db.exec_driver_sql(
+            """SELECT 1 FROM inventory_attachments WHERE id = ? AND storage_purged = 0 AND deleted_at IS NOT NULL
+            AND id NOT IN (SELECT attachment_id FROM sync_protected_originals)""", (attachment_id,)
+        ).first() is not None
+
     def mark_purged(self, attachment_id: str) -> None:
         self.db.exec_driver_sql(
             "UPDATE inventory_attachments SET storage_purged = 1 WHERE id = ?", (attachment_id,)

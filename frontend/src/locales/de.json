@@ -1035,7 +1035,7 @@
         },
         "deletion-confirmed": {
           "confirmed": "Das Objekt bleibt gelöscht; die Änderungen werden verworfen.",
-          "proposed": "Das Objekt wird mit allem wiederhergestellt, was die Löschung entfernt hat, und die Änderungen werden übernommen."
+          "proposed": "Das Objekt wird mit den geänderten Einträgen und allem, was sie brauchen, wiederhergestellt, und die Änderungen werden übernommen. Andere gelöschte Einträge bleiben gelöscht."
         },
         "deletion-proposed": {
           "confirmed": "Das Objekt bleibt mit seinen Änderungen erhalten; die Löschung wird verworfen.",

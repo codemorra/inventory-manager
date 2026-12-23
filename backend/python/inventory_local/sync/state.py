@@ -229,10 +229,19 @@ def set_edit_base(connection: Connection, kind: str, object_id: str, document: D
 
 
 def clear_mark(connection: Connection, kind: str, object_id: str, counter: int) -> bool:
-    """Clear a mark unless the object changed again after ``counter``; whether it was cleared."""
-    return connection.exec_driver_sql(
+    """Clear a mark unless the object changed again after ``counter``; whether it was cleared.
+
+    An object without a mark has nothing left to send, so nothing holds it back any more.
+    """
+    cleared = connection.exec_driver_sql(
         "DELETE FROM sync_marks WHERE kind = ? AND object_id = ? AND counter = ?", (kind, object_id, counter)
     ).rowcount == 1
+    if cleared:
+        connection.exec_driver_sql(
+            "DELETE FROM sync_integrity_reports WHERE kind = ? AND object_id = ? AND problem IN ('batch-limit', 'original-missing')",
+            (kind, object_id),
+        )
+    return cleared
 
 
 def clock(connection: Connection) -> int:

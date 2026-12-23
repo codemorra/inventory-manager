@@ -9,7 +9,7 @@ import time
 import unittest
 import uuid
 import warnings
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -268,6 +268,31 @@ class AttachmentTest(unittest.TestCase):
 
         asyncio.run(start_and_stop())
         self.assertEqual((self.files(), self.rows("SELECT storage_purged FROM inventory_attachments")), ([], [(1,)]))
+
+    def test_cleanup_keeps_originals_that_are_needed_again(self) -> None:
+        retained, restored = self.upload(b"retained"), self.upload(b"restored")
+        with closing(connect(self.database)) as db:
+            db.execute("UPDATE inventory_attachments SET deleted_at = created_at")
+        store = self.originals.store
+        transaction, restore = store.transaction, [restored["id"]]
+
+        @contextmanager
+        def restored_meanwhile(*, write: bool = False):
+            with transaction(write=write) as tx:
+                yield tx
+            if not write and restore:
+                # Sync brings the record back after the pass listed it and before it removes the file.
+                with closing(connect(self.database)) as db:
+                    db.execute("UPDATE inventory_attachments SET deleted_at = NULL WHERE id = ?", (restore.pop(),))
+
+        with mock.patch.object(store, "transaction", restored_meanwhile), self.originals.retain([retained["id"]]):
+            self.originals.cleanup()
+        purged = "SELECT id FROM inventory_attachments WHERE storage_purged = 1"
+        self.assertEqual(self.files(), sorted(f"{file['id']}.blob" for file in (retained, restored)))
+        self.assertEqual(self.rows(purged), [])
+        # Once nothing needs it, the next pass removes the deleted original.
+        self.originals.cleanup()
+        self.assertEqual((self.files(), self.rows(purged)), ([f"{restored['id']}.blob"], [(retained["id"],)]))
 
     def test_expiry_and_sweep_spare_saved_recent_foreign_and_streaming_files(self) -> None:
         saved, abandoned = self.upload(b"saved"), self.upload(b"abandoned")
