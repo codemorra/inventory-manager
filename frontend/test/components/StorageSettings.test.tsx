@@ -1,5 +1,6 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { StorageSettings } from "../../src/components/StorageSettings";
 import { SettingsPage } from "../../src/pages/SettingsPage";
@@ -65,7 +66,7 @@ async function changeData() {
 }
 
 test("loads storage paths only when the settings section is selected", async () => {
-  render(<SettingsPage />);
+  render(<SettingsPage />, { wrapper: MemoryRouter });
   expect(api.getStorageLocations).not.toHaveBeenCalled();
   await userEvent.click(screen.getByRole("tab", { name: "Storage locations" }));
   expect(
@@ -171,7 +172,7 @@ test("blocks an overridden data path while still allowing backup changes and sho
 test("disables appearance controls until a storage request completes", async () => {
   const pending = deferred<StorageLocationState>();
   vi.mocked(api.changeStorageLocations).mockReturnValue(pending.promise);
-  render(<SettingsPage />);
+  render(<SettingsPage />, { wrapper: MemoryRouter });
   await userEvent.click(screen.getByRole("tab", { name: "Storage locations" }));
   await changeData();
   await userEvent.click(

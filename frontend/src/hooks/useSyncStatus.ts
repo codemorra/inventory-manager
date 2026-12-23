@@ -65,7 +65,8 @@ export function useSyncDataRefresh(status: SyncStatus | undefined) {
 
 /**
  * Read a query again when the status shows that what it lists changed without new data,
- * for example a stored answer to a decision or a new integrity report.
+ * for example a stored answer to a decision or a new integrity report. It is also read once
+ * more when nothing is left to list, so that the query does not keep what is gone.
  * @param refetch The query's refetch.
  * @param enabled Whether the query is enabled.
  * @param marker Status members whose change means the list may have changed.
@@ -75,11 +76,12 @@ function useRefetchOn(
   enabled: boolean,
   marker: string,
 ) {
-  const seen = useRef(marker);
+  const seen = useRef({ enabled, marker });
   useEffect(() => {
-    if (seen.current === marker) return;
-    seen.current = marker;
-    if (enabled) void refetch();
+    const before = seen.current;
+    if (before.marker === marker) return;
+    seen.current = { enabled, marker };
+    if (enabled || before.enabled) void refetch();
   }, [enabled, marker, refetch]);
 }
 

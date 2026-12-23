@@ -408,19 +408,49 @@ describe("sync in the navigation", () => {
     vi.mocked(readSyncStatus).mockImplementation(() => new Promise(() => {}));
   });
 
-  test("shows the state with the open conflicts on one button that stays on the page", async () => {
+  test("shows open conflicts instead of synchronized, synchronizes on the page and links to the settings", async () => {
     const user = userEvent.setup();
     mockedGetInventories.mockResolvedValue([]);
     vi.mocked(readSyncStatus).mockResolvedValue(connected(1));
     vi.mocked(runSync).mockResolvedValue(connected(1));
     renderAppShell();
-    const button = await screen.findByRole("button", {
-      name: /^Synchronized/,
-    });
-    expect(button).toHaveTextContent("2 open conflicts");
-    await user.click(button);
+    const link = await screen.findByRole("link", { name: "2 open conflicts" });
+    expect(screen.queryByText("Synchronized")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Synchronize now" }));
     expect(runSync).toHaveBeenCalled();
     expect(screen.getByRole("heading", { name: "Page content" })).toBeVisible();
+    await user.click(link);
+    expect(
+      screen.getByRole("tab", { name: "Synchronization", selected: true }),
+    ).toBeVisible();
+  });
+
+  test("keeps the state and adds the conflicts while it needs attention itself", async () => {
+    const user = userEvent.setup();
+    mockedGetInventories.mockResolvedValue([]);
+    vi.mocked(readSyncStatus).mockResolvedValue(
+      syncStatus({
+        binding: syncBinding({ state: "paused", rejoin: true }),
+        open_cases: 1,
+      }),
+    );
+    renderAppShell("/settings");
+    expect(screen.getByRole("tab", { name: "General" })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // From another section of the settings, too.
+    await user.click(
+      await screen.findByRole("link", {
+        name: /Comparison needed\s*1 open conflict/,
+      }),
+    );
+    expect(
+      screen.getByRole("tab", { name: "Synchronization", selected: true }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: /Retry|Synchronize now/ }),
+    ).not.toBeInTheDocument();
   });
 
   /**
@@ -470,23 +500,22 @@ describe("sync in the navigation", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    const button = await screen.findByRole("button", {
-      name: "Offline Synchronize now",
-    });
+    const link = await screen.findByRole("link", { name: "Offline" });
+    const button = screen.getByRole("button", { name: "Synchronize now" });
     await user.click(button);
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Synchronization is stopped. Resume it first.",
     );
     expect(button).toBeEnabled();
     await user.click(button);
-    await vi.waitFor(() => expect(button).toHaveTextContent("Synchronizing…"));
+    await vi.waitFor(() => expect(link).toHaveTextContent("Synchronizing…"));
     expect(button).toBeDisabled();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     vi.mocked(readSyncStatus).mockResolvedValue(
       ran("2030-01-01T10:01:00.000Z"),
     );
     await client.refetchQueries({ queryKey: ["sync-status"] });
-    await vi.waitFor(() => expect(button).toHaveTextContent("Synchronized"), {
+    await vi.waitFor(() => expect(link).toHaveTextContent("Synchronized"), {
       timeout: 3000,
     });
     expect(button).toBeEnabled();
@@ -508,15 +537,13 @@ describe("sync in the navigation", () => {
       </QueryClientProvider>,
     );
     // A run before the app opened is not news.
-    const button = await screen.findByRole("button", {
-      name: /^Synchronized/,
-    });
+    const link = await screen.findByRole("link", { name: "Synchronized" });
     vi.mocked(readSyncStatus).mockResolvedValue(
       ran("2030-01-01T10:05:00.000Z"),
     );
     await client.refetchQueries({ queryKey: ["sync-status"] });
-    await vi.waitFor(() => expect(button).toHaveTextContent("Synchronizing…"));
-    await vi.waitFor(() => expect(button).toHaveTextContent("Synchronized"), {
+    await vi.waitFor(() => expect(link).toHaveTextContent("Synchronizing…"));
+    await vi.waitFor(() => expect(link).toHaveTextContent("Synchronized"), {
       timeout: 3000,
     });
   });
@@ -529,9 +556,10 @@ describe("sync in the navigation", () => {
     vi.mocked(readSyncStatus).mockResolvedValue(paused("unauthorized"));
     vi.mocked(resumeSync).mockResolvedValue(paused("user"));
     renderAppShell();
-    await user.click(
-      await screen.findByRole("button", { name: "Sync stopped Retry" }),
-    );
+    expect(
+      await screen.findByRole("link", { name: "Sync stopped" }),
+    ).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "Retry" }));
     expect(resumeSync).toHaveBeenCalledOnce();
     expect(await screen.findByText("Synchronization paused")).toBeVisible();
     expect(
@@ -569,7 +597,7 @@ describe("sync in the navigation", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    await screen.findByRole("button", { name: /^Synchronized/ });
+    await screen.findByRole("link", { name: "2 open conflicts" });
     await vi.waitFor(() => expect(getInventories).toHaveBeenCalledOnce());
     // The same version changes nothing; a new one reloads every query but the status.
     await client.refetchQueries({ queryKey: ["sync-status"] });

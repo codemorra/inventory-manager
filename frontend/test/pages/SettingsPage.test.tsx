@@ -105,6 +105,9 @@ function show() {
         element: (
           <>
             <Link to="/inventories">Open inventories</Link>
+            <Link to="/settings" state={{ section: "sync", conflicts: false }}>
+              Open sync
+            </Link>
             <Outlet />
           </>
         ),
@@ -189,6 +192,25 @@ test("retains storage and backup drafts across section changes and guards leavin
   expect(router.state.location.pathname).toBe("/inventories");
   expect(storage.changeStorageLocations).not.toHaveBeenCalled();
   expect(schedules.updateBackupSchedule).not.toHaveBeenCalled();
+});
+
+test("a link to a section opens it without asking and keeps the drafts of the others", async () => {
+  const user = userEvent.setup();
+  show();
+  await user.click(screen.getByRole("tab", { name: "Storage locations" }));
+  const folder = await screen.findByLabelText(
+    "Data folder (inventories and attachments)",
+  );
+  await user.clear(folder);
+  await user.type(folder, "/elsewhere");
+  await user.click(screen.getByRole("link", { name: "Open sync" }));
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "Synchronization" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await user.click(screen.getByRole("tab", { name: "Storage locations" }));
+  expect(folder).toHaveValue("/elsewhere");
 });
 
 test("keeps a running backup mounted and blocks leaving until it completes", async () => {

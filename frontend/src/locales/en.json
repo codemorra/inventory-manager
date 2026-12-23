@@ -898,6 +898,7 @@
       "unsupported-requires": "The server's data uses features this application does not support yet. Update this application; your work on this device continues."
     },
     "indicator": {
+      "open": "Open the synchronization settings",
       "synchronized": "Synchronized",
       "syncing": "Synchronizing…",
       "offline": "Offline",
@@ -939,7 +940,8 @@
       "close": "Close",
       "decide": "Decide",
       "deciding": "Saving…",
-      "decided": "Decision saved. It is sent with the next run.",
+      "decided": "Decision saved. It is being sent…",
+      "resolved": "Conflict resolved.",
       "dismiss": "Dismiss",
       "dismissing": "Dismissing…",
       "dismissed": "Earlier conflict dismissed.",

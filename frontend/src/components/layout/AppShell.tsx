@@ -108,7 +108,12 @@ export function AppShell({ children }: AppShellProps) {
         }}
       />
       <div className="mt-auto grid shrink-0 gap-1 border-t border-shell px-3 py-3">
-        {syncStatus.data && <SyncIndicator status={syncStatus.data} />}
+        {syncStatus.data && (
+          <SyncIndicator
+            status={syncStatus.data}
+            onNavigate={() => setIsNavigationOpen(false)}
+          />
+        )}
         <NavLink
           to="/settings"
           onClick={() => setIsNavigationOpen(false)}

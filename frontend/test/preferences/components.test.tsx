@@ -2,6 +2,7 @@ import { chooseOptions } from "../helpers/choices";
 import { StrictMode, type ReactNode } from "react";
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { PreferenceBootstrap } from "../../src/components/PreferenceBootstrap";
 import { PreferenceStatus } from "../../src/components/PreferenceStatus";
@@ -50,7 +51,7 @@ afterEach(() => {
 });
 function renderPreferences(node: ReactNode) {
   void preferenceStore.initialize(api).catch(() => {});
-  return render(node);
+  return render(node, { wrapper: MemoryRouter });
 }
 function show() {
   return renderPreferences(

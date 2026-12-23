@@ -8,6 +8,7 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { BackupSettings } from "../../src/components/BackupSettings";
 import { SettingsPage } from "../../src/pages/SettingsPage";
@@ -68,7 +69,7 @@ afterEach(() => {
 });
 
 test("loads backups only when their settings section is selected", async () => {
-  render(<SettingsPage />);
+  render(<SettingsPage />, { wrapper: MemoryRouter });
   expect(api.listBackups).not.toHaveBeenCalled();
   await userEvent.click(screen.getByRole("tab", { name: "Backups" }));
   expect(await screen.findByText("No backups yet.")).toBeVisible();
@@ -96,7 +97,7 @@ test("shows metadata and unreadable entries and delegates downloads to the nativ
 test("keeps an accepted creation mounted and blocks section and appearance changes until it finishes", async () => {
   const pending = deferred<CreatedBackup>();
   vi.mocked(api.createBackup).mockReturnValue(pending.promise);
-  render(<SettingsPage />);
+  render(<SettingsPage />, { wrapper: MemoryRouter });
   await userEvent.click(screen.getByRole("tab", { name: "Backups" }));
   await screen.findByText("No backups yet.");
   await userEvent.dblClick(

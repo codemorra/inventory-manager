@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useCaseContext } from "../hooks/useCaseContext";
 import {
@@ -52,21 +52,83 @@ function CaseItem({ entry, onOpen }: { entry: SyncCase; onOpen: () => void }) {
   );
 }
 
+/** A decision made here and the end of the last run before it. */
+interface Decision {
+  id: string;
+  after: string | null;
+}
+
+/**
+ * Say what became of a decision made here.
+ * @param decision The decision.
+ * @param cases The stored conflicts.
+ * @param status The polled sync status.
+ * @returns A key below `sync.cases`, or null when the listed conflict itself says why it is still open.
+ */
+function decisionNotice(
+  decision: Decision,
+  cases: SyncCase[],
+  status: SyncStatus,
+): string | null {
+  const entry = cases.find((candidate) => candidate.id === decision.id);
+  if (!entry || entry.status !== "open") return "sync.cases.resolved";
+  if (entry.earlier || entry.resolution?.state !== "pending") return null;
+  const automatic = status.automatic;
+  const last = automatic?.last_run ?? null;
+  return automatic?.enabled &&
+    (last === null ||
+      last.finished_at === decision.after ||
+      last.outcome === "synchronized")
+    ? "sync.cases.decided"
+    : null;
+}
+
 /**
  * List the open conflicts of the connection and the earlier conflicts, and open their dialog.
  * @param status The polled sync status.
+ * @param link Identifies the followed link to the open conflicts; each one shows them once.
  * @returns The conflict lists, or nothing without conflicts.
  */
-export function SyncConflicts({ status }: { status: SyncStatus }) {
+export function SyncConflicts({
+  status,
+  link,
+}: {
+  status: SyncStatus;
+  link: string | null;
+}) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const cases = useSyncCases(status);
   const [shownId, setShownId] = useState<string | null>(null);
-  const [notice, setNotice] = useState("");
+  const [dismissed, setDismissed] = useState(false);
+  const [decision, setDecision] = useState<Decision | null>(null);
+  const openSection = useRef<HTMLElement>(null);
+  const followed = useRef<string | null>(null);
   const all = cases.data ?? [];
   const open = all.filter((entry) => !entry.earlier && entry.status === "open");
   const earlier = all.filter((entry) => entry.earlier);
   const shown = all.find((entry) => entry.id === shownId);
+  const notice = dismissed
+    ? "sync.cases.dismissed"
+    : decision && decisionNotice(decision, all, status);
+  const hasOpen = open.length > 0;
+
+  useEffect(() => {
+    if (!link || !hasOpen || followed.current === link) return;
+    followed.current = link;
+    openSection.current?.focus({ preventScroll: true });
+    openSection.current?.scrollIntoView?.({ block: "start" });
+  }, [link, hasOpen]);
+
+  /**
+   * Show a conflict; the notice about the one before is done.
+   * @param id The conflict.
+   */
+  function show(id: string) {
+    setDismissed(false);
+    setDecision(null);
+    setShownId(id);
+  }
 
   /**
    * Show a changed or removed conflict at once and the counts with the next status.
@@ -94,8 +156,13 @@ export function SyncConflicts({ status }: { status: SyncStatus }) {
           {t("sync.cases.loadFailed")}
         </p>
       )}
-      {open.length > 0 && (
-        <section aria-label={t("sync.cases.openTitle")} className="space-y-2">
+      {hasOpen && (
+        <section
+          ref={openSection}
+          tabIndex={-1}
+          aria-label={t("sync.cases.openTitle")}
+          className="scroll-mt-20 space-y-2 outline-none"
+        >
           <h3 className="text-base font-semibold text-heading">
             {t("sync.cases.openTitle")}
           </h3>
@@ -105,10 +172,7 @@ export function SyncConflicts({ status }: { status: SyncStatus }) {
               <CaseItem
                 key={entry.id}
                 entry={entry}
-                onOpen={() => {
-                  setNotice("");
-                  setShownId(entry.id);
-                }}
+                onOpen={() => show(entry.id)}
               />
             ))}
           </ul>
@@ -128,10 +192,7 @@ export function SyncConflicts({ status }: { status: SyncStatus }) {
               <CaseItem
                 key={entry.id}
                 entry={entry}
-                onOpen={() => {
-                  setNotice("");
-                  setShownId(entry.id);
-                }}
+                onOpen={() => show(entry.id)}
               />
             ))}
           </ul>
@@ -143,14 +204,17 @@ export function SyncConflicts({ status }: { status: SyncStatus }) {
           onClose={() => setShownId(null)}
           onDecided={(next) => {
             setShownId(null);
-            setNotice("sync.cases.decided");
+            setDecision({
+              id: next.id,
+              after: status.automatic?.last_run?.finished_at ?? null,
+            });
             update((list) =>
               list.map((entry) => (entry.id === next.id ? next : entry)),
             );
           }}
           onDismissed={() => {
             setShownId(null);
-            setNotice("sync.cases.dismissed");
+            setDismissed(true);
             update((list) => list.filter((entry) => entry.id !== shown.id));
           }}
         />
