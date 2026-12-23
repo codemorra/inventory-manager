@@ -660,7 +660,8 @@ class SyncEngine:
 
     def _units(self, connection: Connection, entries: list[_Entry], verified: set[tuple[str, str, int]]) -> list[_Unit]:
         """Batch units in send order: live changes by kind (an item with its new attachments), then
-        deletions children first."""
+        deletions children first (a deleted item with its deleted attachments: the server refuses a
+        deleted attachment whose live row still names it)."""
         live = [entry for entry in entries if entry.document.get("deleted") is not True]
         dead = [entry for entry in entries if entry.document.get("deleted") is True]
         items = {entry.document["id"]: _Unit([entry]) for entry in live if entry.document["kind"] == "item"}
@@ -688,7 +689,22 @@ class SyncEngine:
             if not missing:
                 sendable.append(unit)
         dead.sort(key=lambda entry: (-state.KINDS.index(entry.document["kind"]), entry.document["id"]))
-        return sendable + [_Unit([entry]) for entry in dead]
+        deleted_items = {entry.document["id"]: _Unit([entry]) for entry in dead if entry.document["kind"] == "item"}
+        deletions: list[_Unit] = []
+        for entry in dead:
+            kind, object_id = entry.document["kind"], entry.document["id"]
+            if kind == "item":
+                deletions.append(deleted_items[object_id])
+                continue
+            # A deleted attachment keeps its row's ID.
+            row = connection.exec_driver_sql(
+                "SELECT item_id FROM inventory_attachments WHERE id = ?", (object_id,)
+            ).scalar() if kind == "attachment" else None
+            if row in deleted_items:
+                deleted_items[row].entries.append(entry)
+            else:
+                deletions.append(_Unit([entry]))
+        return sendable + deletions
 
     def _persist_batch(self, connection: Connection, horizon: int, verified: set[tuple[str, str, int]]) -> state.Operation | None:
         current = state.binding(connection)
@@ -709,6 +725,9 @@ class SyncEngine:
                         VALUES (?, ?, 'batch-limit', ?, ?)""",
                         (entry.mark.kind, entry.mark.object_id, "The object with its attachments exceeds one batch.", timestamp()),
                     )
+                if unit.entries[0].document.get("deleted") is True:
+                    # The later deletions may be its parents, which the server refuses without it.
+                    break
                 continue
             if objects + unit.objects() > limit_objects or size + unit.size() > limit_bytes:
                 break
