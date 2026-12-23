@@ -407,6 +407,9 @@ class SyncClientTests:
         shown = device.call("GET", f"/inventories/{inventory}/items/{item}")
         return shown["revision"], {value["field_id"]: value["value"] for value in shown["values"]}
 
+    def item(self, device: Device, inventory: str, field: str, value: str) -> str:
+        return device.call("POST", f"/inventories/{inventory}/items", {"values": [{"field_id": field, "value": value}]}, 201)["id"]
+
     def save(self, device: Device, inventory: str, item: str, values: dict[str, object]) -> None:
         """Save the row as an editor does: every value the device shows, with ``values`` replacing some
         (``None`` removes one)."""
@@ -941,6 +944,36 @@ class SyncClientTests:
         self.assert_settled()
         self.assertEqual([len(batch) for batch in sent], [3, 3])
         self.assertEqual([sorted(unit["object"]["kind"] for unit in case["withheld"]) for case in self.a.cases()], [["field", "option", "option"]] * 2)
+
+    def test_a_new_object_in_an_inventory_deleted_before_its_answer_arrived_is_kept_as_alternative(self) -> None:
+        self.bind_both()
+        for renamed in (False, True):
+            with self.subTest(renamed=renamed):
+                known = len(self.a.cases())
+                inventory, text_field, _files = self.inventory(self.a, f"New {renamed}")
+                self.a.transport.lose.append("/sync/operations")
+                self.assertEqual(self.a.run().outcome, "interrupted")
+                self.b.run()
+                self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+                self.b.run()
+                # A never saw the inventory confirmed: with the answer it reads that it is deleted.
+                if renamed:
+                    self.rename(self.a, inventory, "Renamed")
+                note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+                item = self.item(self.a, inventory, text_field, "kept")
+                original = self.a.transport.request
+                # Room for one change with the prior documents it depends on.
+                sent = self.limit_batches(self.a, 3)
+                for device in (self.a, self.b, self.a):
+                    self.assertEqual(device.run().outcome, "synchronized", device.paired.device.name)
+                self.a.transport.request = original
+                self.assertLessEqual({(note,), (item,)}, set(map(tuple, sent)))
+                self.assert_settled()
+                self.assertEqual(self.a.cases(), self.b.cases())
+                cases = [case for case in self.a.cases() if inventory in json.dumps(case)]
+                self.assertEqual(len(cases), len(self.a.cases()) - known)
+                self.assertEqual({(case["kind"], case["deleted_by"]) for case in cases}, {("deletion", "confirmed")})
+                self.assertLessEqual({note, item}, {unit["object"]["id"] for case in cases for unit in case["withheld"]})
 
     def test_an_inventory_moved_out_of_a_group_deleted_with_it_keeps_the_group_when_the_new_one_is_gone(self) -> None:
         inventory, _text, _files = self.bind_both()
