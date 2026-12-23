@@ -602,7 +602,10 @@ one.
   are dropped once no change is pending. Remote apply marks nothing. Absence from a page or
   snapshot never deletes.
 - **Batches** hold at most `max_batch_objects` objects and `max_message_bytes`: live changes in
-  kind order (an item with its new attachments), then deletions children first. A local object is
+  kind order (an item with its new attachments), then deletions children first (a deleted item with
+  its attachments). An object that exceeds one batch with its attachments is reported (`batch-limit`)
+  and held back; if it is a deletion, the deletions after it wait too, because its parents cannot be
+  deleted without it. A local object is
   projected from its rows plus the members of its base this version does not know, byte-exact. An
   `ok` answer is stored and clears every mark not changed again since the batch was built (a
   newer change keeps the proposed document as its edit base). A proposal the server withheld into

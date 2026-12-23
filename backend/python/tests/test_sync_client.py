@@ -573,6 +573,88 @@ class SyncClientTests:
         self.assertEqual((result.outcome, result.downloaded), ("synchronized", 1))
         self.assert_restored(inventory, text_field, item, staged)
 
+    # Batch limits
+
+    def limit_batches(self, device: Device, objects: int) -> list[list[str]]:
+        """The handshake announces ``objects`` objects per batch from now on; returns the object IDs of every
+        batch the device sends."""
+        sent: list[list[str]] = []
+        original = device.transport.request
+
+        def limited(method, path, *, headers=None, body=None, limit):
+            if path == "/api/v1/sync/operations":
+                sent.append([change["id"] for change in json.loads(body)["payload"]["changes"]])
+            response = original(method, path, headers=headers, body=body, limit=limit)
+            if path != "/api/v1/sync/hello":
+                return response
+            answer = json.loads(response.body)
+            answer["limits"]["max_batch_objects"] = objects
+            return Response(response.status, response.headers, json.dumps(answer).encode())
+
+        device.transport.request = limited
+        return sent
+
+    def rows_with_files(self, rows: int, originals: int) -> tuple[str, dict[str, set[str]]]:
+        """A synchronized inventory; returns its ID and the attachment IDs of each row."""
+        inventory, text_field, files = self.bind_both()
+        found: dict[str, set[str]] = {}
+        for row in range(rows):
+            staged = [self.a.upload(inventory, files, f"{row} {number}".encode()) for number in range(originals)]
+            item = self.a.call("POST", f"/inventories/{inventory}/items", {"values": [
+                {"field_id": text_field, "value": str(row)}, {"field_id": files, "value": staged},
+            ]}, 201)["id"]
+            found[item] = set(staged)
+        self.a.run()
+        self.b.run()
+        self.assert_settled()
+        return inventory, found
+
+    def test_deleted_rows_are_split_between_batches_only_with_their_attachments(self) -> None:
+        inventory, rows = self.rows_with_files(3, 2)
+        sent = self.limit_batches(self.b, 4)
+        for item in rows:
+            self.remove(self.b, inventory, item)
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(sorted(map(sorted, sent)), sorted(sorted({item, *staged}) for item, staged in rows.items()))
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual(self.a.call("GET", f"/inventories/{inventory}/items"), [])
+        self.assertEqual((self.a.cases(), self.b.cases()), ([], []))
+
+    def test_a_deleted_inventory_is_split_between_batches_with_its_rows_first(self) -> None:
+        inventory, rows = self.rows_with_files(3, 2)
+        sent = self.limit_batches(self.b, 4)
+        self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertGreater(len(sent), 3)
+        self.assertLessEqual(max(map(len, sent)), 4)
+        self.assertEqual(sent[-1][-1], inventory)
+        for item, staged in rows.items():
+            self.assertTrue(any({item, *staged} <= set(batch) for batch in sent))
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual(self.a.call("GET", "/inventories"), [])
+        self.assertEqual((self.a.cases(), self.b.cases()), ([], []))
+
+    def test_a_deletion_larger_than_a_batch_is_reported_and_its_parents_wait(self) -> None:
+        inventory, rows = self.rows_with_files(1, 3)
+        ((item, staged),) = rows.items()
+        self.b.call("DELETE", f"/inventories/{inventory}", status=204)
+        original = self.b.transport.request
+        sent = self.limit_batches(self.b, 3)
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.assertEqual(sent, [])
+        self.assertEqual(self.b.binding().state, "active")
+        reports = self.b.sql("SELECT object_id, problem FROM sync_integrity_reports")
+        self.assertEqual(sorted(reports), sorted((object_id, "batch-limit") for object_id in {item, *staged}))
+        self.assertIn((inventory,), self.b.sql("SELECT object_id FROM sync_marks"))
+        # Nothing is lost: with room for the row the whole deletion goes out.
+        self.b.transport.request = original
+        self.assertEqual(self.b.run().outcome, "synchronized")
+        self.a.run()
+        self.assert_settled()
+        self.assertEqual(self.a.call("GET", "/inventories"), [])
+
     # Ambiguous commits and aborts
 
     def test_a_lost_answer_is_resolved_by_replay_even_after_another_device_reverted_the_value(self) -> None:
