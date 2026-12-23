@@ -117,12 +117,19 @@ def _references(document: Document | None) -> set[str]:
     return found
 
 
-def _unchanged(document: Document, real: Document | None) -> bool:
-    """Whether a marked object needs no proposal: equal to the document its change was made on, or
-    created and deleted here."""
-    if real is None:
-        return document.get("deleted") is True
-    return canonical_text(document) == canonical_text(real)
+def _unchanged(connection: Connection, document: Document, real: Document | None) -> bool:
+    """Whether a marked object needs no proposal: equal to the document its change was made on (``real``),
+    or deleted here without one while the server does not hold it live.
+
+    A live server version the deletion was not made on (deleted right after a merge) was never seen
+    here: the deletion is proposed without a base, and the server opens a ``deletion`` case.
+    """
+    if real is not None:
+        return canonical_text(document) == canonical_text(real)
+    if document.get("deleted") is not True:
+        return False
+    confirmed = state.base_document(connection, document["kind"], document["id"])
+    return confirmed is None or confirmed.get("deleted") is True
 
 
 def _dependencies(document: Document, base: Document | None, priors: dict[str, Document]) -> dict[str, Document]:
@@ -598,7 +605,7 @@ class SyncEngine:
                 document = project(connection, mark.kind, mark.object_id, real, self.supported)
             except Unpublishable:
                 continue
-            if document is not None and _unchanged(document, real):
+            if document is not None and _unchanged(connection, document, real):
                 found.append((mark.kind, mark.object_id))
         return found
 
@@ -643,7 +650,7 @@ class SyncEngine:
                 if reported is None:
                     clear(mark)
                 continue
-            if _unchanged(document, real):
+            if _unchanged(connection, document, real):
                 clear(mark)
                 continue
             entries.append(_Entry(

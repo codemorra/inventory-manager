@@ -663,7 +663,8 @@ transaction that creates the new binding.
   (earlier marks, base and operations retired with their protected originals; stored cases kept),
   every active local object marked, then the snapshot applied. Objects equal on both sides get their
   base and lose their mark; differing ones keep the local version with an absent edit base, so the
-  server opens a `creation` case (or a `deletion` case against its tombstone); server-only objects
+  server opens a `creation` case (or a `deletion` case against its tombstone, or when the object is
+  deleted here before the first run sent it); server-only objects
   and server-live objects deleted locally are written. Then a run sends the marks. Merge needs no
   re-check and no backup.
 - **Take server** re-checks the server (account data and head unchanged since the preview) and the

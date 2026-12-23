@@ -249,6 +249,61 @@ class ComparisonTests(ComparisonFixture):
         self.assertEqual(self.b.run().outcome, "synchronized")
         self.assertEqual(self.a.sql("SELECT count(*) FROM sync_marks"), [(0,)])
 
+    def test_a_deletion_right_after_a_merge_is_a_deletion_case(self) -> None:
+        for content in (None, b"original bytes"):
+            with self.subTest(attachment=content is not None):
+                inventory, text_field, files = self.inventory(self.a, f"Merged {content is not None}")
+                if content is None:
+                    item = self.item(self.a, inventory, text_field, "x")
+                    self.a.bind()
+                    self.b.bind()
+                else:
+                    item = self.with_file(self.a, inventory, text_field, files, "x", content)
+                    self.a.run()
+                    self.b.run()
+                attached = self.a.sql("SELECT id FROM inventory_attachments WHERE item_id = ?", (item,))
+                for device, value in ((self.a, "local"), (self.b, "server")):
+                    if device is self.a:
+                        self.pause(self.a, "generation-changed")
+                    shown = device.call("GET", f"/inventories/{inventory}/items/{item}")
+                    values = {entry["field_id"]: entry["value"] for entry in shown["values"]} | {text_field: value}
+                    device.call("PATCH", f"/inventories/{inventory}/items/{item}", {
+                        "expected_revision": shown["revision"],
+                        "values": [{"field_id": key, "value": entry} for key, entry in values.items()],
+                    })
+                self.assertEqual(self.b.run().outcome, "synchronized")
+                # The merge binds, but its run ends before anything is sent; then the row is deleted.
+                self.a.transport.before.append("/sync/feed")
+                job = self.confirm(self.a, "merge")
+                self.assertEqual((job.state, job.run["outcome"]), ("succeeded", "interrupted"), job)
+                self.assertIn((item,), self.a.sql("SELECT object_id FROM sync_marks WHERE edit_base LIKE '%absent%'"))
+                revision = self.a.call("GET", f"/inventories/{inventory}/items/{item}")["revision"]
+                self.a.call("DELETE", f"/inventories/{inventory}/items/{item}", {"expected_revision": revision}, 204)
+                self.a.originals.cleanup()
+
+                result = self.a.run()
+                self.assertEqual((result.outcome, result.cases), ("synchronized", 1))
+                self.b.run()
+                (case,) = [case for case in self.a.call("GET", "/sync/cases") if case["status"] == "open"]
+                self.assertEqual((case["document"]["kind"], case["document"]["deleted_by"]), ("deletion", "proposed"))
+                for device in (self.a, self.b):
+                    values = device.call("GET", f"/inventories/{inventory}/items/{item}")["values"]
+                    self.assertIn("server", [entry["value"] for entry in values])
+                    for (attachment,) in attached:
+                        self.assertEqual((device.paths.attachments / f"{attachment}.blob").read_bytes(), content)
+                self.assertEqual(self.a.sql("SELECT kind, object_id FROM sync_marks"), [])
+
+                self.a.call("POST", f"/sync/cases/{case['id']}/resolution", {
+                    "case_version": case["document"]["version"], "choice": "proposed", "numbers": {},
+                }, 202)
+                self.a.run()
+                self.b.run()
+                gone = {item, *(attachment for (attachment,) in attached)}
+                self.assertFalse(gone & self.server_live())
+                for device in (self.a, self.b):
+                    self.assertNotIn(item, self.live_items(device))
+                    self.assertEqual(device.sql("SELECT id FROM inventory_attachments WHERE deleted_at IS NULL"), [])
+
     # Take server
 
     def test_take_server_backs_up_replaces_the_local_data_and_catches_up(self) -> None:
