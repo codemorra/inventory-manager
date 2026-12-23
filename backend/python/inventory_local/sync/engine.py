@@ -368,9 +368,15 @@ class SyncEngine:
                 "sequence": operation.sequence, "outcome": answer.get("error") or answer.get("status"),
             })
             if answer.get("status") == "superseded" and payload.get("choice") in resolutions.ALTERNATIVES:
-                alternative = self._read(lambda connection: resolutions.alternative(connection, payload))
+                alternative = self._read(lambda connection: resolutions.alternative(connection, payload, self.supported))
+
+        def store(connection: Connection) -> None:
+            # Decided again on the state it is written to: a change made meanwhile wins.
+            written = resolutions.alternative(connection, payload, self.supported) if alternative else []
+            self._answered(connection, operation, answer, written)
+
         with self.provided(alternative, kept=()):
-            self._write(lambda connection: self._answered(connection, operation, answer, alternative))
+            self._write(store)
 
     def _answered(
         self, connection: Connection, operation: state.Operation, answer: dict[str, Any],

@@ -730,6 +730,78 @@ class ResolutionTests(ComparisonFixture):
             self.assertEqual(self.values(device, inventory, row), {text_field: "two", files: [third]})
         self.assert_account_goes_on()
 
+    # Superseded decisions on a device that went on
+
+    def superseded(self, case_id: str, choice: str, other: str = "confirmed") -> None:
+        """A decides ``other`` first; B, which decided ``choice`` before its last changes, runs and goes on."""
+        self.decide(self.a, case_id, other)
+        self.a.run()
+        self.assertEqual((self.b.run().outcome, self.b.binding().state), ("synchronized", "active"), choice)
+        self.a.run()
+        self.b.run()
+        self.assert_resolved(case_id)
+        self.assert_account_goes_on()
+
+    def test_a_superseded_field_deletion_gives_way_to_a_newer_value_in_the_field(self) -> None:
+        inventory, text_field, _files = self.bound()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        item = self.item(self.a, inventory, text_field, "x")
+        self.a.run()
+        self.b.run()
+        self.save(self.a, inventory, item, {text_field: "x", note: "edited"})
+        self.a.run()
+        self.b.call("DELETE", f"/inventories/{inventory}/fields/{note}", status=204)
+        self.b.run()
+        self.a.run()
+        case_id = self.case(self.b)["id"]
+        self.decide(self.b, case_id, "proposed")
+        added = self.item(self.b, inventory, note, "newer")
+        self.superseded(case_id, "proposed")
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "x", note: "edited"})
+            self.assertEqual(self.values(device, inventory, added), {note: "newer"})
+
+    def test_a_superseded_copy_leaves_out_a_field_deleted_here_meanwhile(self) -> None:
+        inventory, text_field, _files = self.bound()
+        note = self.a.call("POST", f"/inventories/{inventory}/fields", {"name": "Note", "field_type": "text"}, 201)["id"]
+        item = self.a.call("POST", f"/inventories/{inventory}/items", {"values": [
+            {"field_id": text_field, "value": "x"}, {"field_id": note, "value": "note"},
+        ]}, 201)["id"]
+        self.a.run()
+        self.b.run()
+        for device, value in ((self.a, "a"), (self.b, "b")):
+            self.save(device, inventory, item, {text_field: value, note: "note"})
+            device.run()
+        self.a.run()
+        case_id = self.case(self.b)["id"]
+        self.decide(self.b, case_id, "both")
+        self.b.call("DELETE", f"/inventories/{inventory}/fields/{note}", status=204)
+        self.superseded(case_id, "both")
+        for device in (self.a, self.b):
+            rows = device.call("GET", f"/inventories/{inventory}/items")
+            self.assertEqual(sorted(value["value"] for row in rows for value in row["values"]), ["a", "b"])
+
+    def test_a_superseded_file_change_gives_way_to_a_newer_version_of_the_row(self) -> None:
+        inventory, text_field, files = self.bound()
+        item = self.with_file(self.a, inventory, text_field, files, "x", b"first")
+        self.a.run()
+        self.b.run()
+        (first,) = self.values(self.b, inventory, item)[files]
+        for device, content in ((self.a, b"a"), (self.b, b"b")):
+            self.save(device, inventory, item, {text_field: "x", files: [first, device.upload(inventory, files, content)]})
+            device.run()
+        self.a.run()
+        shown = self.values(self.b, inventory, item)[files]
+        case_id = self.case(self.b)["id"]
+        self.decide(self.b, case_id, "proposed")
+        self.save(self.b, inventory, item, {text_field: "newer", files: shown})
+        self.superseded(case_id, "proposed")
+        for device in (self.a, self.b):
+            self.assertEqual(self.values(device, inventory, item), {text_field: "newer", files: shown})
+            for attachment in shown:
+                self.assertTrue((device.paths.attachments / f"{attachment}.blob").exists())
+        self.assertEqual(self.server_live() & {key for key, doc in self.server_documents().items() if '"kind":"attachment"' in doc}, set(shown))
+
     def test_delete_now_is_asked_again_when_another_device_added_a_row(self) -> None:
         inventory, text_field, _item, case_id = self.inventory_deletion_kept()
         added = self.item(self.a, inventory, text_field, "added meanwhile")

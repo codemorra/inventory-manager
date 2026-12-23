@@ -8,10 +8,11 @@ operation and none pauses the binding; the latest resolution of an open case kee
 the user acts on until a later resolution or the resolved case replaces it. A ``superseded`` answer
 to ``proposed`` or ``both`` writes that alternative as a local change (``apply.write_local``), so the
 next batch proposes it again; objects it restores are proposed on their state before the deletion.
+Changes made on the device since the decision win over that alternative.
 """
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from sqlalchemy.engine import Connection
@@ -23,6 +24,7 @@ from inventory_domain.sync.order import key_between
 from inventory_domain.sync.projection import UUID, Document
 
 from . import state
+from .projection import Unpublishable, project
 
 # Decision answers of a resolution (spec section 12): stored as its answer, never a refusal.
 DECISION_ERRORS = ("stale-case", "invalid-choice", "invalid-resolution", "number-changed", "number-exhausted")
@@ -231,16 +233,53 @@ def propose_restored(connection: Connection, payload: Mapping[str, Any], documen
         state.keep_edit_base(connection, kind, object_id, base or {"kind": kind, "id": object_id, "absent": True})
 
 
-def alternative(connection: Connection, payload: Mapping[str, Any]) -> list[Document]:
-    """The documents of a superseded ``proposed`` or ``both`` decision, decided over the confirmed base
-    as if the case were still open at the version it was decided on; empty when that is not possible."""
+def _shown_documents(
+    connection: Connection, case: Mapping[str, Any], supported: Collection[str],
+) -> tuple[dict[str, Document], set[str]]:
+    """The confirmed base with this device's unsent changes on top, except those of the case's own object
+    and its attachments (the decision was made on their confirmed state), and the IDs of all changed objects."""
+    documents = confirmed_documents(connection)
+    decided = (case.get("object") or {}).get("id")
+    changed = set()
+    for mark in state.marks(connection):
+        confirmed = documents.get(mark.object_id)
+        changed.add(mark.object_id)
+        try:
+            local = project(connection, mark.kind, mark.object_id, confirmed, supported)
+        except Unpublishable:
+            continue
+        if local is None:
+            continue
+        own = decided is not None and decided in (mark.object_id, local.get("item_id"), (confirmed or {}).get("item_id"))
+        if not own:
+            documents[mark.object_id] = local
+    return documents, changed
+
+
+def alternative(connection: Connection, payload: Mapping[str, Any], supported: Collection[str]) -> list[Document]:
+    """The documents of a superseded ``proposed`` or ``both`` decision, decided over what the device shows
+    as if the case were still open at the version it was decided on; empty when that is not possible.
+
+    Newer local changes win: their objects and the attachments of their rows are left out, and nothing is
+    deleted when the deletion would take one of them along.
+    """
     text = connection.exec_driver_sql("SELECT document FROM sync_cases WHERE id = ?", (payload["case_id"],)).scalar()
     if text is None:
         return []
     case = state.parse(text)
     opened = {**case, "status": "open", "version": payload["case_version"]}
-    decision = _decide(opened, {key: value for key, value in payload.items() if key != "type"}, confirmed_documents(connection))
+    documents, changed = _shown_documents(connection, case, supported)
+    decision = _decide(opened, {key: value for key, value in payload.items() if key != "type"}, documents)
     if decision["status"] != "applied":
         logger.info("Sync alternative not proposed again", extra={"error": decision.get("error", decision["status"])})
         return []
-    return decision["documents"]
+    found: list[Document] = decision["documents"]
+    if case["kind"] == "deletion" and case["deleted_by"] == "proposed":
+        if any(doc["id"] in changed for doc in found):
+            logger.info("Sync alternative not proposed again", extra={"error": "changed-since"})
+            return []
+        return found
+    return [
+        doc for doc in found
+        if not {doc["id"], doc.get("item_id"), documents.get(doc["id"], {}).get("item_id")} & changed
+    ]
